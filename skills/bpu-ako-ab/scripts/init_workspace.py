@@ -1,0 +1,480 @@
+#!/usr/bin/env python3
+"""Create or lock an AKO experiment workspace for the unified `bpu-ako-ab` skill.
+
+Supports BOTH optimization backends under the same CORR / NOISE / HACK gates:
+  - `--backend pytorch` (default): Level A PyTorch / HBIR Python rewrites + Level B compile options
+  - `--backend qat_bc`: Export-free QAT `.bc` optimization orchestrated via `bpu-qat-bc-hpc-opt`
+    (Graph Passes G1-G4, L1M/L2M block-level HpcContext, compile options, and stage `.hbo link`)
+
+Supports all 4 J6P & S6P development boards in `~/.horizon/.env.board` and dynamically scales
+compute peak TOPS from live on-board BPU clock frequency (`--freq-hz` / `--probe-live-freq`).
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+from typing import NoReturn, Optional
+
+SKILL_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TEMPLATES = os.path.join(SKILL_ROOT, "templates")
+
+HWPERF_SCRIPTS = os.path.abspath(
+    os.path.join(SKILL_ROOT, "..", "bpu-hwperf-analyzer", "scripts")
+)
+if os.path.isdir(HWPERF_SCRIPTS) and HWPERF_SCRIPTS not in sys.path:
+    sys.path.insert(0, HWPERF_SCRIPTS)
+
+try:
+    import chip_specs as _chip_specs  # type: ignore
+except ImportError:
+    _chip_specs = None
+
+BOARDS = {
+    "10.64.61.147": {
+        "chip": "J6P",
+        "march_perf": "nash-p",
+        "march_compile": "nash_p",
+        "clock_ghz": 1.5,
+        "ddr_peak_gbps": 204.0,
+        "whole_chip_l2m_mb": 24.0,
+        "is_shared": False,
+        "workdir": "/map/oe-skill-test",
+    },
+    "10.68.6.101": {
+        "chip": "J6P",
+        "march_perf": "nash-p",
+        "march_compile": "nash_p",
+        "clock_ghz": 1.5,
+        "ddr_peak_gbps": 204.0,
+        "whole_chip_l2m_mb": 24.0,
+        "is_shared": False,
+        "workdir": "/userdata/oe-skill-test",
+    },
+    "10.64.61.25": {
+        "chip": "J6P",
+        "march_perf": "nash-p",
+        "march_compile": "nash_p",
+        "clock_ghz": 1.5,
+        "ddr_peak_gbps": 204.0,
+        "whole_chip_l2m_mb": 24.0,
+        "is_shared": True,
+        "workdir": "/tmp",
+    },
+    "10.103.122.120": {
+        "chip": "S6P",
+        "march_perf": "nash-starry-p",
+        "march_compile": "nash_starry_p",
+        "clock_ghz": 1.8,
+        "ddr_peak_gbps": 273.0,
+        "whole_chip_l2m_mb": 12.0,
+        "is_shared": True,
+        "workdir": "/tmp",
+    },
+}
+
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+
+
+def die(msg) -> NoReturn:
+    print(f"ERROR: {msg}", file=sys.stderr)
+    sys.exit(2)
+
+
+def compute_tops_from_ghz(clock_ghz: float):
+    # 4 TAE * 4096 MAC/cycle * 2 ops/MAC * freq_ghz / 1e3 = 32.768 * freq_ghz
+    return round(32.768 * clock_ghz, 1), round(16.384 * clock_ghz, 1)
+
+
+def resolve_board_and_clock(board_ip: str, chip_arg: str, freq_hz: Optional[int] = None, probe_live: bool = False):
+    info = dict(BOARDS[board_ip]) if board_ip in BOARDS else None
+    if info is None and _chip_specs is not None:
+        bcfg = _chip_specs.resolve_board_config(board_ip)
+        ck = bcfg["chip_key"].upper()
+        base = _chip_specs.CHIP_BASE_SPECS[bcfg["chip_key"]]
+        info = {
+            "chip": ck,
+            "march_perf": base["march_perf"],
+            "march_compile": base["march_compile"],
+            "clock_ghz": base["ref_freq_hz"] / 1e9,
+            "ddr_peak_gbps": base["ddr_peak_gbps"],
+            "whole_chip_l2m_mb": base["whole_chip_l2m_mb"],
+            "is_shared": bcfg["is_shared"],
+            "workdir": bcfg["workdir"],
+        }
+    if info is None:
+        die(f"--board must be one of {', '.join(sorted(BOARDS))} (or configured in ~/.horizon/.env.board)")
+    if chip_arg.upper() != info["chip"]:
+        die(f"board {board_ip} is a {info['chip']}, not {chip_arg}")
+
+    freq_source = "chip_default"
+    if freq_hz and freq_hz > 0:
+        info["clock_ghz"] = round(freq_hz / 1e9, 4)
+        freq_source = "explicit"
+    elif probe_live and _chip_specs is not None:
+        live = _chip_specs.probe_board_live_freq(board_ip)
+        if live and live.get("bpu_freq_hz"):
+            info["clock_ghz"] = round(live["bpu_freq_hz"] / 1e9, 4)
+            freq_source = "live_board_sysfs"
+
+    int8_t, int16_t = compute_tops_from_ghz(info["clock_ghz"])
+    info["int8_tops"] = int8_t
+    info["int16_tops"] = int16_t
+    info["freq_source"] = freq_source
+    return info
+
+
+def read_template(name):
+    with open(os.path.join(TEMPLATES, name), encoding="utf-8") as fh:
+        return fh.read()
+
+
+def render(name, mapping):
+    text = read_template(name)
+    for k, v in mapping.items():
+        text = text.replace(f"@@{k}@@", str(v))
+    left = re.findall(r"@@[A-Z0-9_]+@@", text)
+    if left:
+        die(f"unrendered placeholder(s) in {name}: {sorted(set(left))}")
+    return text
+
+
+def write_file(path, text, mode=0o644):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    os.chmod(path, mode)
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def manifest_entries(root):
+    rels = []
+    shared = os.path.join(root, "shared")
+    for dirpath, dirnames, filenames in os.walk(shared):
+        dirnames[:] = sorted(d for d in dirnames if d not in ("__pycache__",))
+        for f in sorted(filenames):
+            if f == "MANIFEST.sha256":
+                continue
+            rels.append(os.path.relpath(os.path.join(dirpath, f), root))
+    bench = os.path.join(root, "scripts", "bench.sh")
+    if os.path.isfile(bench):
+        rels.append(os.path.join("scripts", "bench.sh"))
+    return sorted(rels)
+
+
+def lock_shared(root):
+    if not os.path.isdir(os.path.join(root, "shared")):
+        die(f"{root} has no shared/; run create mode first")
+    entries = manifest_entries(root)
+    if not entries:
+        die("shared/ is empty; stage the workloads and reference first")
+    mpath = os.path.join(root, "shared", "MANIFEST.sha256")
+    with open(mpath, "w", encoding="utf-8") as fh:
+        for rel in entries:
+            fh.write(f"{sha256_file(os.path.join(root, rel))}  {rel}\n")
+    for dirpath, dirnames, filenames in os.walk(os.path.join(root, "shared")):
+        for d in dirnames:
+            p = os.path.join(dirpath, d)
+            os.chmod(p, os.stat(p).st_mode & ~stat.S_IWUSR & ~stat.S_IWGRP & ~stat.S_IWOTH)
+        for f in filenames:
+            p = os.path.join(dirpath, f)
+            if os.path.islink(p):
+                continue
+            os.chmod(p, os.stat(p).st_mode & ~stat.S_IWUSR & ~stat.S_IWGRP & ~stat.S_IWOTH)
+    bench = os.path.join(root, "scripts", "bench.sh")
+    os.chmod(bench, os.stat(bench).st_mode & ~stat.S_IWUSR & ~stat.S_IWGRP & ~stat.S_IWOTH)
+    print(f"locked shared/ and scripts/bench.sh over {len(entries)} files")
+    print(f"manifest: {mpath}")
+    return entries
+
+
+def git_init(root):
+    if os.path.isdir(os.path.join(root, ".git")):
+        return False
+    try:
+        subprocess.run(["git", "init", "-q", root], check=True)
+        return True
+    except (OSError, subprocess.CalledProcessError) as e:
+        print(f"WARN: git init failed: {e}", file=sys.stderr)
+        return False
+
+
+def parse_cores(text):
+    cores = []
+    try:
+        cores = [int(x) for x in text.split(",") if x.strip() != ""]
+    except ValueError:
+        die(f"--cores must look like 0,1 (got {text!r})")
+    if not cores or len(set(cores)) != len(cores) or min(cores) < 0:
+        die(f"--cores must be distinct non-negative integers (got {text!r})")
+    return cores
+
+
+def create(args):
+    root = os.path.abspath(os.path.expanduser(args.dir))
+    if not NAME_RE.match(args.name):
+        die("--name must match [A-Za-z0-9][A-Za-z0-9_.-]*")
+    info = resolve_board_and_clock(
+        args.board, args.chip, freq_hz=args.freq_hz, probe_live=args.probe_live_freq
+    )
+
+    cores = parse_cores(args.cores)
+    runner = os.path.abspath(os.path.expanduser(args.runner_dir))
+    if not os.path.isdir(runner):
+        die(f"--runner-dir not found: {runner}")
+
+    perf_dir = os.path.abspath(os.path.expanduser(args.perf_skill_dir))
+    if not os.path.isdir(perf_dir):
+        fallback = os.path.abspath(os.path.expanduser("~/.claude/skills/bpu-offchip-perf"))
+        if os.path.isdir(fallback):
+            perf_dir = fallback
+        else:
+            die(f"--perf-skill-dir not found: {perf_dir}")
+    bench_tool = os.path.join(perf_dir, "scripts", "board_bench.sh")
+    if not os.path.isfile(bench_tool):
+        die(f"companion board_bench.sh not found at {bench_tool}")
+
+    qat_bc_skill = os.path.abspath(os.path.expanduser(args.qat_bc_skill_dir))
+    qat_bc_equiv_skill = os.path.abspath(os.path.expanduser(args.qat_bc_equiv_skill_dir))
+    if args.backend == "qat_bc":
+        if not os.path.isdir(qat_bc_skill):
+            die(f"--qat-bc-skill-dir not found: {qat_bc_skill}")
+        if not os.path.isdir(qat_bc_equiv_skill):
+            die(f"--qat-bc-equiv-skill-dir not found: {qat_bc_equiv_skill}")
+
+    if os.path.isdir(root) and os.listdir(root):
+        if not args.force:
+            die(f"{root} exists and is not empty; pass --force to write into it")
+        if os.path.exists(os.path.join(root, "shared", "MANIFEST.sha256")):
+            for dirpath, dirnames, filenames in os.walk(os.path.join(root, "shared")):
+                for d in dirnames:
+                    p = os.path.join(dirpath, d)
+                    os.chmod(p, os.stat(p).st_mode | stat.S_IWUSR)
+                for f in filenames:
+                    p = os.path.join(dirpath, f)
+                    if not os.path.islink(p):
+                        os.chmod(p, os.stat(p).st_mode | stat.S_IWUSR)
+            bench = os.path.join(root, "scripts", "bench.sh")
+            if os.path.exists(bench):
+                os.chmod(bench, os.stat(bench).st_mode | stat.S_IWUSR)
+    os.makedirs(root, exist_ok=True)
+
+    if args.compile_jobs < 1 or args.compile_jobs > 256:
+        die("--compile-jobs must be between 1 and 256")
+    if args.batch_cap < 1 or args.batch_cap > 256:
+        die("--batch-cap must be between 1 and 256")
+
+    if args.defined_bytes is not None and args.defined_bytes < 0:
+        die("--defined-bytes must be non-negative")
+    if args.total_macs is not None and args.total_macs < 0:
+        die("--total-macs must be non-negative")
+
+    n_cores = len(cores)
+    mem_floor = (args.defined_bytes / (info["ddr_peak_gbps"] * 1e3)
+                 if args.defined_bytes else None)
+    compute_floor = (2.0 * args.total_macs / (info["int8_tops"] * n_cores * 1e6)
+                     if args.total_macs else None)
+    if mem_floor is not None and compute_floor is not None:
+        floor_us = max(mem_floor, compute_floor)
+    else:
+        floor_us = mem_floor if mem_floor is not None else compute_floor
+
+    def jnum(x):
+        return "null" if x is None else json.dumps(round(x, 6))
+
+    mapping = {
+        "EXP": args.name,
+        "BOARD": args.board,
+        "CHIP": info["chip"],
+        "CORES": ",".join(str(c) for c in cores),
+        "DDR_PEAK": info["ddr_peak_gbps"],
+        "INT8_PEAK": info["int8_tops"],
+        "INT16_PEAK": info["int16_tops"],
+        "DEFINED_BYTES": "null" if args.defined_bytes is None else args.defined_bytes,
+        "TOTAL_MACS": "null" if args.total_macs is None else args.total_macs,
+        "MEMORY_FLOOR_US": jnum(mem_floor),
+        "COMPUTE_FLOOR_US": jnum(compute_floor),
+        "FLOOR_US": jnum(floor_us),
+        "MARCH_COMPILE": info["march_compile"],
+        "MARCH_PERF": info["march_perf"],
+        "COMPILE_JOBS": args.compile_jobs,
+        "RUNNER_DIR": runner,
+        "PERF_SKILL_DIR": perf_dir,
+        "BATCH_CAP": args.batch_cap,
+        "IFACE_CHANGED": "true" if args.allow_iface_change else "false",
+        "BENCH_VERSION": "bench-v2",
+    }
+
+    levels = ["A", "B"] if args.backend == "pytorch" else ["BC_EQUIV", "BC_HPC", "B", "BC_STAGE_HBO"]
+    plan = {
+        "exp": args.name,
+        "model_name": args.name,
+        "backend": args.backend,
+        "bench_version": "bench-v2",
+        "board": args.board,
+        "chip": info["chip"],
+        "march_perf": info["march_perf"],
+        "march_compile": info["march_compile"],
+        "clock_ghz": info["clock_ghz"],
+        "freq_source": info["freq_source"],
+        "whole_chip_l2m_mb": info["whole_chip_l2m_mb"],
+        "ddr_peak_gbps": info["ddr_peak_gbps"],
+        "int8_peak_tops_per_core": info["int8_tops"],
+        "cores": cores,
+        "levels": levels,
+        "allow_iface_change": bool(args.allow_iface_change),
+        "forbid_post_convert_bc_edit": True,
+        "require_e0_bitwise": bool(args.require_e0_bitwise),
+        "batch_cap": args.batch_cap,
+        "compile_jobs": args.compile_jobs,
+        "eval_seed": 1234,
+        "runner_dir": runner,
+        "perf_skill_dir": perf_dir,
+        "qat_bc_equiv_skill_dir": qat_bc_equiv_skill if args.backend == "qat_bc" else None,
+        "qat_bc_skill_dir": qat_bc_skill if args.backend == "qat_bc" else None,
+        "iface": {"changed": False, "change": "", "upstream_cost_us": 0.0},
+        "stop": {"max_stall_iterations": 3},
+        "note": "march_perf is the hbdk4-perf spelling; march_compile is the Python compile() spelling.",
+    }
+    write_file(os.path.join(root, "plan.json"), json.dumps(plan, indent=2) + "\n")
+
+    iface_spec = json.loads(render("iface_spec.json.tmpl", mapping))
+    write_file(os.path.join(root, "shared", "workloads", "iface_spec.json"),
+               json.dumps(iface_spec, indent=2) + "\n")
+    floor = json.loads(render("floor.json.tmpl", mapping))
+    per_workload = []
+    for wl in iface_spec.get("workloads", []):
+        db = wl.get("defined_bytes")
+        macs = wl.get("macs")
+        if not db and not macs:
+            continue
+        wf = db / (info["ddr_peak_gbps"] * 1e3) if db else None
+        cf = 2.0 * macs / (info["int8_tops"] * n_cores * 1e6) if macs else None
+        per_workload.append({
+            "role": wl.get("role", "main"), "defined_bytes": db, "macs": macs,
+            "memory_floor_us": round(wf, 6) if wf is not None else None,
+            "compute_floor_us": round(cf, 6) if cf is not None else None,
+            "floor_us": round(max([x for x in (wf, cf) if x is not None]), 6),
+        })
+    floor["workloads"] = per_workload
+    floor["clock_ghz"] = info["clock_ghz"]
+    floor["freq_source"] = info["freq_source"]
+    floor["whole_chip_l2m_mb"] = info["whole_chip_l2m_mb"]
+    write_file(os.path.join(root, "shared", "floor.json"),
+               json.dumps(floor, indent=2) + "\n")
+    write_file(os.path.join(root, "shared", "reference", "reference_runner.py"),
+               render("reference_runner.py.tmpl", mapping), mode=0o755)
+
+    if args.backend == "qat_bc":
+        qsrc_dir = os.path.join(root, "shared", "qat_source")
+        os.makedirs(qsrc_dir, exist_ok=True)
+        if args.qat_bc:
+            src_bc = os.path.abspath(os.path.expanduser(args.qat_bc))
+            if not os.path.isfile(src_bc):
+                die(f"--qat-bc not found: {src_bc}")
+            shutil.copy2(src_bc, os.path.join(qsrc_dir, "model_qat.bc"))
+        if args.ref_hbm:
+            src_ref = os.path.abspath(os.path.expanduser(args.ref_hbm))
+            if not os.path.isfile(src_ref):
+                die(f"--ref-hbm not found: {src_ref}")
+            shutil.copy2(src_ref, os.path.join(qsrc_dir, "ref_deploy.hbm"))
+        write_file(os.path.join(root, "solution", "build.py"),
+                   render("solution_build_qat_bc.py.tmpl", mapping), mode=0o755)
+        write_file(os.path.join(root, "solution", "qat_bc_equiv_spec.json"),
+                   render("qat_bc_equiv_spec.json.tmpl", mapping))
+        write_file(os.path.join(root, "solution", "bc_patch.py"),
+                   render("solution_bc_patch.py.tmpl", mapping))
+        write_file(os.path.join(root, "solution", "qat_bc_recipe.json"),
+                   render("qat_bc_recipe.json.tmpl", mapping))
+    else:
+        write_file(os.path.join(root, "solution", "build.py"),
+                   render("solution_build.py.tmpl", mapping), mode=0o755)
+        write_file(os.path.join(root, "solution", "model_patch.py"),
+                   render("solution_model_patch.py.tmpl", mapping))
+
+    write_file(os.path.join(root, "solution", "compile_opts.json"),
+               render("compile_opts.json.tmpl", mapping))
+    meta = json.loads(read_template("solution_meta.json"))
+    meta["exp"] = args.name
+    meta["backend"] = args.backend
+    meta["chip"] = info["chip"]
+    meta["board"] = args.board
+    write_file(os.path.join(root, "solution", "solution_meta.json"),
+               json.dumps(meta, indent=2) + "\n")
+
+    write_file(os.path.join(root, "scripts", "bench.sh"),
+               render("bench.sh.tmpl", mapping), mode=0o755)
+    write_file(os.path.join(root, "ITERATIONS.md"), render("ITERATIONS.md.tmpl", mapping))
+    write_file(os.path.join(root, ".gitignore"), render("gitignore.tmpl", mapping))
+
+    os.makedirs(os.path.join(root, "trajectory"), exist_ok=True)
+    os.makedirs(os.path.join(root, "state"), exist_ok=True)
+    write_file(os.path.join(root, "state", "seed"), "0\n")
+
+    made_git = git_init(root)
+    print(f"workspace: {root}")
+    print(f"experiment: {args.name}  backend: {args.backend}  board: {args.board} ({info['chip']} @ {info['clock_ghz']} GHz [{info['freq_source']}])  cores: {mapping['CORES']}")
+    print(f"march: perf={info['march_perf']} compile={info['march_compile']}  L2M={info['whole_chip_l2m_mb']} MiB")
+    print(f"levels: {', '.join(levels)}  batch_cap: {args.batch_cap}  compile_jobs: {args.compile_jobs}")
+    print(f"floor: memory={jnum(mem_floor)} us compute={jnum(compute_floor)} us floor={jnum(floor_us)} us")
+    if made_git:
+        print("git: initialized")
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--dir", required=True, help="experiment directory")
+    ap.add_argument("--name", help="experiment id, for example layernorm-cut")
+    ap.add_argument("--backend", choices=("pytorch", "qat_bc"), default="pytorch",
+                    help="optimization backend: pytorch (Level A/B) or qat_bc (export-free QAT .bc via bpu-qat-bc-hpc-opt)")
+    ap.add_argument("--qat-bc", default=None, help="pre-convert QAT .bc path to stage when --backend qat_bc")
+    ap.add_argument("--ref-hbm", default=None, help="optional reference deployment .hbm for IO contract alignment")
+    ap.add_argument("--board", help="10.64.61.147 / 10.68.6.101 / 10.64.61.25 (J6P) or 10.103.122.120 (S6P)")
+    ap.add_argument("--chip", help="J6P or S6P")
+    ap.add_argument("--freq-hz", type=int, default=None, help="explicit BPU clock in Hz (e.g. 1650000000 for boosted J6P)")
+    ap.add_argument("--probe-live-freq", action="store_true", help="query live BPU devfreq from --board over SSH")
+    ap.add_argument("--cores", default="0,1", help="BPU cores to use, for example 0,1")
+    ap.add_argument("--runner-dir", help="hbdk4 aarch64_unknown_linux_gnu/nash runtime dir")
+    ap.add_argument("--perf-skill-dir", default="~/.claude/skills/bpu-hwperf-analyzer",
+                    help="companion bpu-hwperf-analyzer skill directory")
+    ap.add_argument("--qat-bc-equiv-skill-dir", default="~/.claude/skills/bpu-qat-bc-equiv-opt",
+                    help="companion bpu-qat-bc-equiv-opt skill directory (decoupled Level A BC_EQUIV)")
+    ap.add_argument("--qat-bc-skill-dir", default="~/.claude/skills/bpu-qat-bc-hpc-opt",
+                    help="companion bpu-qat-bc-hpc-opt skill directory (decoupled BC_HPC)")
+    ap.add_argument("--compile-jobs", type=int, default=32, help="compile parallelism")
+    ap.add_argument("--batch-cap", type=int, default=16, help="iterations per batch")
+    ap.add_argument("--allow-iface-change", action="store_true")
+    ap.add_argument("--require-e0-bitwise", action="store_true",
+                    help="enforce strict 0-byte bitwise equality in check_gates.py")
+    ap.add_argument("--defined-bytes", type=int, default=None)
+    ap.add_argument("--total-macs", type=int, default=None)
+    ap.add_argument("--lock-shared", action="store_true")
+    ap.add_argument("--force", action="store_true")
+    args = ap.parse_args()
+
+    root = os.path.abspath(os.path.expanduser(args.dir))
+    if args.lock_shared:
+        lock_shared(root)
+        return
+    missing = [f"--{k}" for k, v in (("name", args.name), ("board", args.board),
+                                     ("chip", args.chip), ("runner-dir", args.runner_dir))
+               if not v]
+    if missing:
+        die("create mode needs " + ", ".join(missing))
+    create(args)
+
+
+if __name__ == "__main__":
+    main()

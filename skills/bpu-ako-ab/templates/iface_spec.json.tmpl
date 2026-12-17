@@ -1,0 +1,15 @@
+{
+  "note": "One entry per workload. Replace the sample shapes with the real cut. Input files live under shared/workloads and are listed by file name. Output files are what the board runner writes into its output directory; the reference runner writes the same names as .npy. min_external_input_bytes caps the data that must be read from DDR; a run that reads less is treated as skipped work.",
+  "workloads": [
+    {
+      "role": "main",
+      "inputs": [
+        {"name": "input_0", "file": "input_0.bin", "shape": [1, 1024], "dtype": "float32", "bytes": 4096}
+      ],
+      "outputs": [
+        {"name": "output_0", "file": "output_0.bin", "shape": [1, 1024], "dtype": "float32", "bytes": 4096}
+      ],
+      "min_external_input_bytes": 4096
+    }
+  ]
+}

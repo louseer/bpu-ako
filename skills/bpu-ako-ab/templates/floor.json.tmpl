@@ -1,0 +1,14 @@
+{
+  "chip": "@@CHIP@@",
+  "ddr_peak_gbps": @@DDR_PEAK@@,
+  "compute_peak_tops": {"int8": @@INT8_PEAK@@, "int16": @@INT16_PEAK@@},
+  "definition": "Per workload: defined_bytes = input + output + weight bytes that the model must read or write once; macs = sum of matmul and convolution MACs. memory_floor_us = defined_bytes / (ddr_peak_gbps * 1e3). compute_floor_us = 2 * macs / (compute_peak_tops * 1e6). floor_us is the larger. Sum across workloads for the aggregate.",
+  "workloads": [],
+  "aggregate": {
+    "defined_bytes": @@DEFINED_BYTES@@,
+    "total_macs": @@TOTAL_MACS@@,
+    "memory_floor_us": @@MEMORY_FLOOR_US@@,
+    "compute_floor_us": @@COMPUTE_FLOOR_US@@,
+    "floor_us": @@FLOOR_US@@
+  }
+}

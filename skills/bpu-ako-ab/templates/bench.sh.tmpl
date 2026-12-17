@@ -1,0 +1,352 @@
+#!/usr/bin/env bash
+# bench.sh: run one AKO bench label for experiment @@EXP@@ (bench version @@BENCH_VERSION@@).
+#
+# Steps: export and compile solution/ with the plan's compile options, run the workloads on the
+# board through the companion board_bench.sh, compare with the PyTorch reference, check the
+# interface, decode the five hwperf runs, summarize the median run, and write
+# trajectory/<ts>_<label>/{result.txt,prof.txt}.
+#
+# Usage: bash scripts/bench.sh <label> [--mock-board]
+#   label: baseline, b<NN>-base, b<NN>-best, iter-<N>, final, reshuffle-<N>
+#   --mock-board: offline unit test only; generates synthetic decoded data and marks MOCK=True,
+#                 which check_gates.py rejects unless --allow-mock is passed.
+#
+# Environment overrides:
+#   AKO_SKILL_DIR       this skill directory (default ~/.claude/skills/bpu-ako-ab)
+#   AKO_PERF_SKILL_DIR  companion skill directory (default ~/.claude/skills/bpu-hwperf-analyzer)
+#   AKO_MOCK_CMD        command that writes trajectory/<ts>_<label>/result.txt (mock only)
+#   AKO_MOCK_LAT_US     mock median latency, default 160.0
+#   AKO_MOCK_SPREAD_US  mock max minus min over the five runs, default 1.2
+#   AKO_MOCK_DDR_RATIO  mock whole-chip DDR total over defined bytes, default 1.30
+#   AKO_MOCK_COS        mock cosine, default 0.999999
+#   AKO_MOCK_MAXABS     mock max abs error, default 1e-5
+#   HBDK4_PERF_BIN      hbdk4-perf executable, default hbdk4-perf
+set -uo pipefail
+
+EXP="@@EXP@@"
+BENCH_VERSION="@@BENCH_VERSION@@"
+
+usage() { sed -n '2,28p' "$0"; exit 2; }
+case "${1:-}" in -h|--help) usage;; esac
+LABEL="${1:-}"
+[ -n "$LABEL" ] || usage
+shift || true
+MOCK=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --mock-board) MOCK=1; shift;;
+    -h|--help) usage;;
+    *) echo "ERROR: unknown argument $1" >&2; exit 2;;
+  esac
+done
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+cd "$ROOT" || exit 1
+SKILL_DIR="${AKO_SKILL_DIR:-$HOME/.claude/skills/bpu-ako-ab}"
+PERF_FROM_PLAN=$(python3 -I - "$ROOT/plan.json" <<'PY' 2>/dev/null || true
+import json, os, sys
+p = json.load(open(sys.argv[1])).get("perf_skill_dir") or ""
+print(os.path.expanduser(p))
+PY
+)
+PERF_DIR="${AKO_PERF_SKILL_DIR:-${PERF_FROM_PLAN:-$HOME/.claude/skills/bpu-hwperf-analyzer}}"
+[ -d "$PERF_DIR" ] || PERF_DIR="$HOME/.claude/skills/bpu-offchip-perf"
+BOARD_BENCH="$PERF_DIR/scripts/board_bench.sh"
+HBDK4_PERF_BIN="${HBDK4_PERF_BIN:-hbdk4-perf}"
+[ -n "${AKO_MOCK_CMD:-}" ] && MOCK=1
+
+TS=$(date +%Y%m%d_%H%M%S)
+TRAJ="$ROOT/trajectory/${TS}_${LABEL}"
+mkdir -p "$TRAJ" "$ROOT/state"
+printf 'PROF na\nno decoded hwperf run for this bench\n' > "$TRAJ/prof.txt"
+COMMIT=$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo nogit)
+BUILD=none
+
+plan_get() {
+  python3 -I - "$ROOT/plan.json" "$1" <<'PY'
+import json, sys
+node = json.load(open(sys.argv[1]))
+for key in sys.argv[2].split("."):
+    node = node[key]
+if isinstance(node, list):
+    print(",".join(str(x) for x in node))
+else:
+    print(node)
+PY
+}
+
+# The baseline and every iteration share one evaluation seed so the CORR gate compares the same
+# inputs. A reshuffle run draws a fresh seed and is the only run allowed to differ.
+if [ -n "${AKO_SEED:-}" ]; then
+  SEED="$AKO_SEED"
+else
+  case "$LABEL" in
+    reshuffle*)
+      SEED=$(cat "$ROOT/state/seed" 2>/dev/null || echo 0)
+      case "$SEED" in ''|*[!0-9]*) SEED=0;; esac
+      SEED=$((SEED + 1))
+      printf '%s\n' "$SEED" > "$ROOT/state/seed"
+      ;;
+    *)
+      SEED=$(plan_get eval_seed 2>/dev/null || echo 1234)
+      case "$SEED" in ''|*[!0-9]*) SEED=1234;; esac
+      ;;
+  esac
+fi
+
+BOARD=$(plan_get board)
+CHIP=$(plan_get chip)
+MARCH_PERF=$(plan_get march_perf)
+CORES=$(plan_get cores)
+RUNNER_DIR=$(plan_get runner_dir)
+DDR_PEAK=$(plan_get ddr_peak_gbps)
+MODEL_NAME=$(plan_get model_name 2>/dev/null || echo "$EXP")
+[ -n "$MODEL_NAME" ] || MODEL_NAME="$EXP"
+
+DEFINED_BYTES=$(python3 -I - "$ROOT/shared/floor.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+agg = d.get("aggregate") or {}
+value = agg.get("defined_bytes")
+if not value:
+    value = sum(int(w.get("defined_bytes") or 0) for w in d.get("workloads", []))
+print(int(value or 0))
+PY
+)
+MIN_EXT=$(python3 -I - "$ROOT/shared/workloads/iface_spec.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+print(sum(int(w.get("min_external_input_bytes") or 0) for w in d.get("workloads", [])))
+PY
+)
+
+finalize() {
+  # compiled correct latline corrlines ddrline ifaceline profline mocked
+  {
+    echo "BENCH ${BENCH_VERSION} label=${LABEL} commit=${COMMIT} seed=${SEED} build=${BUILD}"
+    echo "MOCK=$8"
+    echo "COMPILED=$1 CORRECT=$2"
+    echo "$3"
+    if [ -n "$4" ]; then printf '%s\n' "$4"; fi
+    echo "$5"
+    echo "$6"
+    echo "$7"
+  } > "$TRAJ/result.txt"
+  cat "$TRAJ/result.txt"
+  exit 0
+}
+
+# ---------------------------------------------------------------- mock path
+if [ "$MOCK" = "1" ]; then
+  if [ -n "${AKO_MOCK_CMD:-}" ]; then
+    TRAJ_DIR="$TRAJ" LABEL="$LABEL" SEED="$SEED" DEFINED_BYTES="$DEFINED_BYTES" \
+      bash -c "$AKO_MOCK_CMD" > "$TRAJ/mock.out" 2>&1 || true
+    if [ -f "$TRAJ/result.txt" ]; then cat "$TRAJ/result.txt"; exit 0; fi
+  fi
+  mkdir -p "$TRAJ/decoded"
+  AKO_MOCK_LAT_US="${AKO_MOCK_LAT_US:-160.0}" \
+  AKO_MOCK_SPREAD_US="${AKO_MOCK_SPREAD_US:-1.2}" \
+  AKO_MOCK_DDR_RATIO="${AKO_MOCK_DDR_RATIO:-1.30}" \
+  python3 -I - "$TRAJ/decoded" "$DEFINED_BYTES" "$CORES" "$MIN_EXT" <<'PY'
+import json, os, sys
+out_dir, defined, cores, min_ext = sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4])
+lat = float(os.environ["AKO_MOCK_LAT_US"])
+spread = float(os.environ["AKO_MOCK_SPREAD_US"])
+ratio = float(os.environ["AKO_MOCK_DDR_RATIO"])
+names = [c for c in cores.split(",") if c != ""]
+n = max(1, len(names))
+if defined > 0:
+    per_core = int(defined * ratio / n)
+    load = max(int(per_core * 0.8), min_ext)
+    store = max(0, per_core - load)
+else:
+    per_core = min_ext
+    load = min_ext
+    store = 0
+units = ["LOAD", "STORE", "TAE", "VAE", "VPU", "TRANS"]
+for run in range(5):
+    lat_i = lat + (run - 2) * (spread / 4.0)
+    details = []
+    for core in range(n):
+        rows = []
+        for i in range(60):
+            start = round(lat_i * 0.85 * i / 60.0, 4)
+            work = round(lat_i * 0.85 / 60.0 * 0.7, 4)
+            rows.append({
+                "inst_type": units[i % len(units)],
+                "start_time (us)": start,
+                "working_time (us)": work,
+                "source_layer_names": ('#hbdk.debug_info {"OP" : "op%d", "Mod" : "block%d.linear_%d"}'
+                                       % (i % 7, i % 5, i % 3)),
+            })
+        rows.append({"inst_type": "STORE", "start_time (us)": round(lat_i - 0.01, 4),
+                     "working_time (us)": 0.01,
+                     "source_layer_names": '#hbdk.debug_info {"OP" : "out", "Mod" : "tail"}'})
+        details.append(rows)
+    ddr = {"ddr": per_core, "load": load, "store": store, "xfer": per_core}
+    doc = {
+        "details": details,
+        "summary": {
+            "performance": {"latency (us)": round(lat_i, 4)},
+            "DDR access data": dict(ddr),
+            "interval info": {
+                "interval time (ms)": 0.001,
+                "interval number": int(lat_i * 1000),
+                "interval ddr loading bandwidth (megabytes/s)": [0] * int(lat_i * 1000),
+                "interval ddr storing bandwidth (megabytes/s)": [0] * int(lat_i * 1000),
+            },
+        },
+        "coreSummaryGroup": [{"performance": {"latency (us)": round(lat_i, 4)},
+                              "DDR access data": dict(ddr)} for _ in range(n)],
+    }
+    with open(os.path.join(out_dir, "run%d.json" % (run + 1)), "w") as fh:
+        json.dump(doc, fh)
+PY
+  SUMOUT=$(python3 -I "$SKILL_DIR/scripts/summarize_prof.py" \
+      --decoded "$TRAJ"/decoded/run1.json "$TRAJ"/decoded/run2.json "$TRAJ"/decoded/run3.json \
+      "$TRAJ"/decoded/run4.json "$TRAJ"/decoded/run5.json \
+      --defined-bytes "$DEFINED_BYTES" --min-ext-input-bytes "$MIN_EXT" \
+      --out-prof "$TRAJ/prof.txt" --out-json "$TRAJ/prof_summary.json" \
+      --chip "$CHIP" --ddr-peak-gbps "$DDR_PEAK" 2> "$TRAJ/prof.err")
+  LATLINE=$(printf '%s\n' "$SUMOUT" | grep '^LAT_US' | head -1)
+  PROFLINE=$(printf '%s\n' "$SUMOUT" | grep '^PROF ' | head -1)
+  RATIO=$(printf '%s\n' "$PROFLINE" | sed -n 's/.*ddr_ratio=\([^ ]*\).*/\1/p')
+  [ -n "$RATIO" ] || RATIO=na
+  CORR_LINES=$(AKO_MOCK_COS="${AKO_MOCK_COS:-0.999999}" \
+               AKO_MOCK_MAXABS="${AKO_MOCK_MAXABS:-1e-5}" \
+               python3 -I - "$ROOT/shared/workloads/iface_spec.json" "$SEED" <<'PY'
+import json, os, sys
+d = json.load(open(sys.argv[1]))
+seed = sys.argv[2]
+cos = float(os.environ["AKO_MOCK_COS"])
+maxabs = float(os.environ["AKO_MOCK_MAXABS"])
+for w in d.get("workloads", []):
+    print("CORR role=%s seed=%s files=%d cos=%.6f maxabs=%.4e"
+          % (w.get("role", "main"), seed, len(w.get("outputs", [])), cos, maxabs))
+PY
+)
+  finalize True True "$LATLINE" "$CORR_LINES" \
+    "DDR_RATIO=$RATIO IFACE_CHECK=PASS" \
+    "IFACE changed=False upstream_cost_us=0.000" "$PROFLINE" True
+fi
+
+# ---------------------------------------------------------------- build
+BUILD="$ROOT/build/${LABEL}_${TS}"
+mkdir -p "$BUILD"
+COMPILED=True
+# Note: for qat_bc backend, hbdk4 compiler bindings require site-packages (no -I); pytorch template works with both.
+BACKEND=$(plan_get backend 2>/dev/null || echo "pytorch")
+PY_BUILD_FLAGS=(-I)
+[ "$BACKEND" = "qat_bc" ] && PY_BUILD_FLAGS=()
+if ! python3 "${PY_BUILD_FLAGS[@]}" solution/build.py --plan plan.json --out "$BUILD" --label "$LABEL" \
+      --seed "$SEED" > "$TRAJ/build.log" 2>&1; then
+  COMPILED=False
+fi
+HBM="$BUILD/model.hbm"
+if [ "$COMPILED" = "True" ] && [ ! -f "$HBM" ]; then COMPILED=False; fi
+if [ "$COMPILED" != "True" ]; then
+  finalize False False "LAT_US median=na min=na max=na runs=0 noise_us=na" "" \
+    "DDR_RATIO=na IFACE_CHECK=FAIL" "IFACE changed=False upstream_cost_us=0.000" "PROF na" False
+fi
+
+# ---------------------------------------------------------------- board run
+# Stage the declared input files next to each other so board_bench.sh sees only them and resolves
+# them relative to the directory it uploads.
+INPUT_DIR="$BUILD/inputs"
+mkdir -p "$INPUT_DIR"
+python3 -I - "$ROOT/shared/workloads/iface_spec.json" <<'PY' > "$INPUT_DIR/inputs.txt"
+import json, sys
+d = json.load(open(sys.argv[1]))
+seen = []
+for wl in d.get("workloads", []):
+    for spec in wl.get("inputs", []):
+        if spec["file"] not in seen:
+            seen.append(spec["file"])
+print("\n".join(seen))
+PY
+while IFS= read -r f; do
+  [ -n "$f" ] || continue
+  ln -sf "$ROOT/shared/workloads/$f" "$INPUT_DIR/$f"
+done < "$INPUT_DIR/inputs.txt"
+SSH_USER="${AKO_SSH_USER:-root}"
+BOUT="$BUILD/bench"
+BOARD_OK=True
+if ! bash "$BOARD_BENCH" --board "$BOARD" --ssh-user "$SSH_USER" --hbm "$HBM" --model "$MODEL_NAME" \
+      --cores "$CORES" --inputs "$INPUT_DIR" --runner-dir "$RUNNER_DIR" \
+      --out "$BOUT" --runs 5 --hwperf 1 --fetch-hwperf 1 --keep-remote 1 \
+      --timing-n 1 --tag "$LABEL" \
+      > "$TRAJ/board.log" 2>&1; then
+  BOARD_OK=False
+fi
+RD=$(sed -n 's/^.*remote_dir=\([^ ]*\).*$/\1/p' "$TRAJ/board.log" | tail -1)
+if [ -n "$RD" ]; then
+  mkdir -p "$BUILD/board_out"
+  scp -q -o BatchMode=yes -o StrictHostKeyChecking=accept-new -r \
+    "$SSH_USER@$BOARD:$RD/model/out_t/." "$BUILD/board_out/" >> "$TRAJ/board.log" 2>&1 || true
+  ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new "$SSH_USER@$BOARD" \
+    "case '$RD' in /tmp/*_bpu_*_*|/map/*/*_bpu_*_*|/userdata/*/*_bpu_*_*) find '$RD' -mindepth 1 -delete && rmdir '$RD';; esac" \
+    >> "$TRAJ/board.log" 2>&1 || true
+fi
+[ -f "$BOUT/board_meta.json" ] && cp "$BOUT/board_meta.json" "$TRAJ/board_meta.json"
+
+# ---------------------------------------------------------------- decode and summarize
+mkdir -p "$BUILD/decoded"
+DEC=()
+i=0
+for f in "$BOUT"/hwperf/out_r*/hwperf*; do
+  [ -f "$f" ] || continue
+  i=$((i + 1))
+  mkdir -p "$BUILD/decoded/r$i"
+  "$HBDK4_PERF_BIN" --march "$MARCH_PERF" --hwperf "$f" --enable-log \
+    -o "$BUILD/decoded/r$i" "$HBM" > /dev/null 2>&1 || true
+done
+while IFS= read -r f; do DEC+=("$f"); done < <(find "$BUILD/decoded" -name '*.json' 2>/dev/null | sort)
+
+PROFLINE="PROF na"
+LATLINE="LAT_US median=na min=na max=na runs=0 noise_us=na"
+RATIO=na
+if [ "${#DEC[@]}" -ge 1 ]; then
+  if SUMOUT=$(python3 -I "$SKILL_DIR/scripts/summarize_prof.py" --decoded "${DEC[@]}" \
+        --defined-bytes "$DEFINED_BYTES" --min-ext-input-bytes "$MIN_EXT" \
+        --out-prof "$TRAJ/prof.txt" --out-json "$TRAJ/prof_summary.json" \
+        --chip "$CHIP" --ddr-peak-gbps "$DDR_PEAK" 2> "$TRAJ/prof.err"); then
+    LATLINE=$(printf '%s\n' "$SUMOUT" | grep '^LAT_US' | head -1)
+    PROFLINE=$(printf '%s\n' "$SUMOUT" | grep '^PROF ' | head -1)
+    RATIO=$(printf '%s\n' "$PROFLINE" | sed -n 's/.*ddr_ratio=\([^ ]*\).*/\1/p')
+  fi
+fi
+[ -n "$RATIO" ] || RATIO=na
+
+# ---------------------------------------------------------------- accuracy and interface
+CORRECT=True
+CORR_LINES=""
+if python3 -I shared/reference/reference_runner.py \
+      --iface shared/workloads/iface_spec.json --inputs shared/workloads \
+      --out "$BUILD/reference" --seed "$SEED" > "$TRAJ/reference.log" 2>&1; then
+  if OUT=$(python3 -I "$SKILL_DIR/scripts/bench_support.py" compare \
+        --iface shared/workloads/iface_spec.json --reference "$BUILD/reference" \
+        --actual "$BUILD/board_out" --seed "$SEED" 2>> "$TRAJ/reference.log"); then
+    CORR_LINES=$(printf '%s\n' "$OUT" | grep '^CORR ')
+    printf '%s\n' "$OUT" | grep -q '^CORRECT=True' || CORRECT=False
+  else
+    CORRECT=False
+  fi
+else
+  CORRECT=False
+fi
+
+IFACE_OUT=""
+if [ "$BOARD_OK" = "True" ] && [ -f "$BUILD/manifest.json" ]; then
+  IFACE_OUT=$(python3 -I "$SKILL_DIR/scripts/bench_support.py" iface \
+      --iface shared/workloads/iface_spec.json --manifest "$BUILD/manifest.json" \
+      --inputs shared/workloads --plan plan.json --meta solution/solution_meta.json \
+      2>> "$TRAJ/iface.log") || IFACE_OUT=""
+fi
+IFACE_CHECK=$(printf '%s\n' "$IFACE_OUT" | sed -n 's/^IFACE_CHECK=//p' | head -1)
+IFACE_LINE=$(printf '%s\n' "$IFACE_OUT" | grep '^IFACE changed=' | head -1)
+[ -n "$IFACE_CHECK" ] || IFACE_CHECK=FAIL
+[ -n "$IFACE_LINE" ] || IFACE_LINE="IFACE changed=False upstream_cost_us=0.000"
+if [ "$BOARD_OK" != "True" ]; then CORRECT=False; fi
+
+finalize "$COMPILED" "$CORRECT" "$LATLINE" "$CORR_LINES" \
+  "DDR_RATIO=$RATIO IFACE_CHECK=$IFACE_CHECK" "$IFACE_LINE" "$PROFLINE" False

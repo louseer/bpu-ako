@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""Export the cut to HBIR and compile it to model.hbm for one bench label.
+
+This file is the stage P0 wiring. Edit export_model() for your model and compile_hbir() for your
+hbdk4 version once, then leave it alone unless the cut itself changes. Level A rewrites go in
+solution/model_patch.py; Level B options go in solution/compile_opts.json. bench.sh calls:
+
+  python3 -I solution/build.py --plan plan.json --out build/<label>_<ts> \
+      --label iter-3 --seed 7
+
+Expected side effects in --out:
+  model.hbm             deployment artifact for the board
+  model_convert.bc      deployment BC for the companion HTML pipeline (optional but recommended)
+  manifest.json         declared input and output tensors for the interface check
+  build.json            record of the label, seed, options and artifact hashes
+"""
+import argparse
+import hashlib
+import json
+import os
+import sys
+
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def export_model(model, inputs, out_dir, opts):
+    """Export the PyTorch model to HBIR.
+
+    Return the export object your hbdk4 version compiles. A typical body imports
+    horizon_plugin_pytorch, runs the quantized or float export, and calls the hbdk4 converter with
+    the shapes in the interface spec. Replace the body with the real export and keep the declared
+    input names and shapes equal to shared/workloads/iface_spec.json.
+    """
+    raise SystemExit(
+        "configure export_model() in solution/build.py: run the real PyTorch export and return "
+        "the HBIR object to compile")
+
+
+def compile_hbir(hbir, out_dir, opts):
+    """Compile HBIR to model.hbm and, when available, save model_convert.bc.
+
+    Read march, jobs and the Level B options from solution/compile_opts.json (passed in opts) and
+    pass them to your hbdk4 compile call. Return (hbm_path, bc_path_or_None).
+    """
+    raise SystemExit(
+        "configure compile_hbir() in solution/build.py: call the hbdk4 compile API with "
+        "solution/compile_opts.json and write model.hbm")
+
+
+def interface_manifest(model, iface):
+    """Describe the interface that build.py exported, for the IFACE_CHECK gate.
+
+    The default copies shared/workloads/iface_spec.json, which is correct when the exported cut
+    keeps exactly the staged interface. Fill it from the real graph if you need to detect drift.
+    """
+    tensors_in = []
+    tensors_out = []
+    for wl in iface["workloads"]:
+        for spec in wl["inputs"]:
+            tensors_in.append({"name": spec["name"], "shape": list(spec["shape"]),
+                               "dtype": spec["dtype"]})
+        for spec in wl["outputs"]:
+            tensors_out.append({"name": spec["name"], "shape": list(spec["shape"]),
+                                "dtype": spec["dtype"]})
+    return {"inputs": tensors_in, "outputs": tensors_out}
+
+
+def main():
+    ap = argparse.ArgumentParser(description="export and compile one AKO bench label")
+    ap.add_argument("--plan", default=os.path.join(HERE, "plan.json"))
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--label", required=True)
+    ap.add_argument("--seed", type=int, default=0)
+    args = ap.parse_args()
+
+    with open(args.plan, encoding="utf-8") as fh:
+        plan = json.load(fh)
+    with open(os.path.join(HERE, "solution", "compile_opts.json"), encoding="utf-8") as fh:
+        opts = json.load(fh)
+    with open(os.path.join(HERE, "shared", "workloads", "iface_spec.json"), encoding="utf-8") as fh:
+        iface = json.load(fh)
+
+    os.makedirs(args.out, exist_ok=True)
+    sys.path.insert(0, os.path.join(HERE, "solution"))
+    import model_patch  # noqa: E402  (workspace-local module)
+
+    model = model_patch.build_model()
+    model.eval()
+    inputs = {"workloads": iface["workloads"], "inputs_dir":
+              os.path.join(HERE, "shared", "workloads")}
+    hbir = export_model(model, inputs, args.out, opts)
+    hbm, bc = compile_hbir(hbir, args.out, opts)
+    if not hbm or not os.path.isfile(hbm):
+        raise SystemExit("compile_hbir() did not write model.hbm")
+
+    manifest = interface_manifest(model, iface)
+    with open(os.path.join(args.out, "manifest.json"), "w", encoding="utf-8") as fh:
+        json.dump(manifest, fh, indent=2)
+    record = {
+        "label": args.label, "seed": args.seed, "chip": plan.get("chip"),
+        "march": plan.get("march_compile"), "compile_jobs": plan.get("compile_jobs"),
+        "options": opts,
+        "hbm": hbm, "hbm_sha256": sha256_file(hbm),
+        "bc": bc, "bc_sha256": sha256_file(bc) if bc and os.path.isfile(bc) else None,
+    }
+    with open(os.path.join(args.out, "build.json"), "w", encoding="utf-8") as fh:
+        json.dump(record, fh, indent=2)
+    print(f"built {hbm} ({record['hbm_sha256'][:16]})")
+
+
+if __name__ == "__main__":
+    main()

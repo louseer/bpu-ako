@@ -1,0 +1,18 @@
+#!/usr/bin/env python3
+"""Model-specific Pre-Convert QAT .bc Equivalence Hook (`BC_EQUIV` / Level A) for @@EXP@@.
+
+Executed by `bpu-qat-bc-equiv-opt` BEFORE `hbdk4.compiler.convert()` when
+`"enable_bc_patch": true` is set in `solution/qat_bc_equiv_spec.json`.
+
+Hard Guardrails:
+  1. Transform ONLY pre-convert QAT HBIR (`hbir.*` + `qnt.*`). NEVER touch post-convert `.bc`.
+  2. Do NOT inject `HpcContext` / `Layout` / `MemorySpace` here — those belong exclusively
+     to `bpu-qat-bc-hpc-opt` (`solution/qat_bc_recipe.json`).
+  3. Preserve exact `flatten_inputs` and `flatten_outputs` signatures and `#hbdk.track` locations.
+"""
+
+
+def apply_pre_convert_bc_patch(module, spec):
+    """Apply custom E0 equivalence rewrites to the pre-convert QAT HBIR `module`."""
+    _ = (module, spec)
+    return {"custom_rewrites": 0}

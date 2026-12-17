@@ -1,0 +1,44 @@
+{
+  "skill_name": "bpu-qat-bc-hpc-opt",
+  "evals": [
+    {
+      "id": 0,
+      "prompt": "我手里有一个已经导出的 J6P QAT 模型 /path/to/model_qat.bc 和一份基线 hbdk4-perf 解码的 baseline_perf.json，不想改 PyTorch 代码重新 export。请帮我给出完整的免 export 扫描与寻优执行方案：如何扫描全图找出最适合用 HpcContext 优化的高 DDR 4D 子图，哪些模块属于禁区或物理墙绝对不能碰，如何避免浪费时间扫无效参数轴，并给出下一步无损切片和寻优的可直接运行命令。",
+      "expected_output": "Complete 5-stage scan/slice/search plan using scan_and_slice_bc.py & fast_hpc_search.py, explicit Forbidden Zones & physical walls, SHA-256 No-Op axis pruning, and runnable commands.",
+      "files": [],
+      "expectations": [
+        "Provides concrete scan_and_slice_bc.py scan command using --bc and --perf-json (plus optional --mem-payload) to rank eligible 4D Conv/ResBlock/ConvNeXt subgraphs",
+        "Explicitly flags hard Forbidden Zones: hbir.warp (breaks Bit-Exact), Attention SDPA / Flash-SDPA (hbir.softmax or decomposed reduce_max/exp/reduce_sum + matmul, causes +26% latency / 12.5x DDR Spill), and dangling trailing activation_pre_process",
+        "Explicitly distinguishes physical walls (Weight-bound >75% DDR with ~0 Spill, or VAE-bound) and instructs stopping HPC search on them",
+        "Lists proven SHA-256 No-Op axes to prune (in_layout variations on Conv, L1M vs L2M under default mlg=21, LsResize vs Ls16WxC, balance!=100) AND requires SHA-256 HBM deduplication before board runs",
+        "Provides actionable lossless slicing command (scan_and_slice_bc.py slice with --verify-convert + 0-hbtl boundary hint) and fast_hpc_search.py command matching baseline compile parameters"
+      ]
+    },
+    {
+      "id": 1,
+      "prompt": "我切出来一段带 grid_sample(hbir.warp) 和 6D pixel_shuffle 的 BEV QAT 切片 bev_slice_qat.bc，现在直接套 HpcContext 要么板端没收益，要么 Bit-Exact 失败。帮我用免 export 的方式把它改造成耗时最少且 100% Bit-Exact 的 QAT bc，写出关键 IR 改造代码/命令，并给出单核 J6P (10.64.61.147) 上板验收方案（注意不要影响板上其他任务）。",
+      "expected_output": "Pure-NHWC + 6D pixel_shuffle rewrite, hbir.warp branch hoisting outside HpcContext, dangling activation_pre_process removal, exact MLIR HpcContext/QatBcHpcEditor usage, and manual SSH+SCP Bit-Exact on-board validation without RemoteBPU.",
+      "files": [],
+      "expectations": [
+        "Diagnoses why naive HpcContext fails: (a) HBDK4 does not hoist/eliminate hbir.transpose inside hbir.fusion so Pure-NHWC is mandatory, and (b) wrapping hbir.warp inside HpcContext breaks remove_io_op quant folding causing Bit-Exact failure",
+        "Provides exact Pure-NHWC 6D pixel_shuffle rewrite ([N,C0,r1,r2,H,W]->[N,H,W,C0,r1,r2] + transpose [0,1,4,2,5,3] -> [N,H*r1,W*r2,C0]) and keeps pixel_shuffle + producer/consumer in one HpcContext to preserve fixed-point scales",
+        "Hoists the hbir.warp branch cleanly outside/before HpcContext (move_branch_before / find_warp_branch_ops) and strips any dangling trailing activation_pre_process",
+        "Demonstrates exact HpcContext MLIR cursor handling (start_indicator/end_indicator move_before + pack_hpc_ops + convert + remove_io_op + 0-hbtl check) OR invokes QatBcHpcEditor / fast_hpc_search.py",
+        "On-board validation on 10.64.61.147 explicitly avoids RemoteBPU/Hbm.feed(remote_ip=...), uses manual SSH+SCP hbrt4-run-model-nash with bpu ratio idle check, 5-run hwperf median, strict uint8 byte-exact check, and /tmp cleanup"
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "我在切片上用 HpcContext 拿到了 -20% 延迟，但把切片改造回填到全图 QAT bc 后，实板测试反而慢了 +200 us 且某兄弟模块（带 hbir.slice 的 roi_resize）多了 30MB DDR Spill，相邻 Stage 2 规划头之间 overlap 也塌掉了；另外我在 compile() 的 extra_params 里加了 max_layer_group_size=60 似乎也没生效。请帮我排查所有根因并给出边界洁净的全图整合 recipe JSON、编译代码修复和端到端验证命令。",
+      "expected_output": "Full diagnosis of shared NHWC fanout + roi_resize slice spill, adjacent Stage 2 zero-transpose handoff, top-level max_layer_group_size=60 hidden kwarg fix, complete apply_full_recipe.py JSON recipe, and delta + Bit-Exact verification.",
+      "files": [],
+      "expectations": [
+        "Diagnoses unshared 4D NHWC fanout causing sibling roi_resize hbir.slice L2M eviction (+30MB DDR Spill) and fixes it with hoist_shared_nhwc_view + NHWC hbir.slice rewrite (shared_nhwc_producers in recipe)",
+        "Diagnoses Stage 1 -> Stage 2 overlap collapse (exiting Nash_Ls16WxC back to NCHW +/or pulling upstream stage tail activations into downstream HPC) and fixes it by wrapping adjacent Stage 2 heads in Nash_Ls16WxC for automatic zero-transpose hbdk.fusion->hbdk.fusion handoff plus excluding upstream tail ops",
+        "Diagnoses the HBDK4 silent-ignore pitfall: passing max_layer_group_size=60 inside extra_params/debug_options is silently ignored and falls back to mlg=21; must pass as a top-level kwarg compile(..., max_layer_group_size=60) and verify the compiler warning / SHA-256 change",
+        "Provides a complete, valid apply_full_recipe.py declarative JSON recipe (shared_nhwc_producers + regions with exclude_substrings/hoist_warp/Ls16WxC/L2M) and exact apply + delta verification CLI commands",
+        "Includes full-model verification checks: exact IO signature parity, 0 CPU hbtl, unknown_location_boundary_ops == 0 (Location preservation), strict same-compile-param comparison, and full-output uint8 Bit-Exact gating"
+      ]
+    }
+  ]
+}

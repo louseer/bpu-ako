@@ -1,0 +1,16 @@
+{
+  "enable_bc_patch": false,
+  "enable_redundancy_elim": false,
+  "enable_cse": false,
+  "enable_sibling_fusion": false,
+  "fuse_conv": true,
+  "fuse_linear": true,
+  "protect_attention_qkv": true,
+  "max_conv_out_channels": 512,
+  "max_linear_out_channels": 18432,
+  "allow_e1_commute": false,
+  "replace_index_type": false,
+  "cse_exclude_ops": [],
+  "cse_exclude_mod_substrings": [],
+  "notes": "Decoupled Level A (`BC_EQUIV`) spec consumed by `bpu-qat-bc-equiv-opt` strictly on pre-convert QAT .bc (never touches post-convert .bc)."
+}

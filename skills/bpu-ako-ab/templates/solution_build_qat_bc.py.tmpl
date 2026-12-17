@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+"""Decoupled Export-Free QAT .bc build driver for AKO (`--backend qat_bc`).
+
+Invoked by `scripts/bench.sh`:
+  python3 solution/build.py --plan plan.json --out build/<label>_<ts> --label iter-N --seed 1234
+
+Two-stage decoupled pipeline (strictly pre-convert QAT HBIR; post-convert `.bc` is NEVER edited):
+  Stage 1 (`BC_EQUIV` via `bpu-qat-bc-equiv-opt`):
+    Reads `solution/qat_bc_equiv_spec.json` + optional `solution/bc_patch.py` to execute
+    pre-convert E0 equivalence transforms (`E-CSE`, `E-REDUND`, `E-FUSE`, `bc_patch`).
+  Stage 2 (`BC_HPC` + `B` via `bpu-qat-bc-hpc-opt`):
+    Reads `solution/qat_bc_recipe.json` + `solution/compile_opts.json` to apply block-level
+    `HpcContext`, standard IO port alignment (`--forbid-post-convert-edit`), and `compile()`.
+"""
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def interface_manifest(iface):
+    tensors_in = []
+    tensors_out = []
+    for wl in iface.get("workloads", []):
+        for spec in wl.get("inputs", []):
+            tensors_in.append({"name": spec["name"], "shape": list(spec["shape"]), "dtype": spec["dtype"]})
+        for spec in wl.get("outputs", []):
+            tensors_out.append({"name": spec["name"], "shape": list(spec["shape"]), "dtype": spec["dtype"]})
+    return {"inputs": tensors_in, "outputs": tensors_out}
+
+
+def _has_active_equiv_stage(equiv_spec):
+    return any(
+        bool(equiv_spec.get(k))
+        for k in (
+            "enable_bc_patch",
+            "enable_redundancy_elim",
+            "enable_cse",
+            "enable_sibling_fusion",
+            "allow_e1_commute",
+        )
+    )
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Compile one export-free QAT .bc AKO candidate")
+    ap.add_argument("--plan", default=os.path.join(HERE, "plan.json"))
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--label", required=True)
+    ap.add_argument("--seed", type=int, default=0)
+    args = ap.parse_args()
+
+    with open(args.plan, encoding="utf-8") as fh:
+        plan = json.load(fh)
+    with open(os.path.join(HERE, "solution", "compile_opts.json"), encoding="utf-8") as fh:
+        opts = json.load(fh)
+    with open(os.path.join(HERE, "solution", "qat_bc_recipe.json"), encoding="utf-8") as fh:
+        recipe = json.load(fh)
+    equiv_spec_path = os.path.join(HERE, "solution", "qat_bc_equiv_spec.json")
+    equiv_spec = (
+        json.load(open(equiv_spec_path, encoding="utf-8"))
+        if os.path.isfile(equiv_spec_path)
+        else {}
+    )
+    with open(os.path.join(HERE, "shared", "workloads", "iface_spec.json"), encoding="utf-8") as fh:
+        iface = json.load(fh)
+
+    os.makedirs(args.out, exist_ok=True)
+    out_hbm = os.path.join(args.out, "model.hbm")
+    out_conv = os.path.join(args.out, "model_convert.bc")
+    march_cli = plan.get("march_perf") or "nash-p"
+    jobs = int(opts.get("jobs") or plan.get("compile_jobs") or 16)
+
+    # Optional prebuilt HBM shortcut for standard reference baseline benchmarking
+    prebuilt_hbm = opts.get("prebuilt_hbm") or os.environ.get("AKO_PREBUILT_HBM")
+    if prebuilt_hbm:
+        prebuilt_hbm = os.path.expanduser(str(prebuilt_hbm))
+        if not os.path.isabs(prebuilt_hbm):
+            prebuilt_hbm = os.path.join(HERE, prebuilt_hbm)
+        if not os.path.isfile(prebuilt_hbm):
+            raise SystemExit(f"Configured prebuilt_hbm does not exist: {prebuilt_hbm}")
+        import shutil
+        shutil.copy2(prebuilt_hbm, out_hbm)
+        manifest = interface_manifest(iface)
+        with open(os.path.join(args.out, "manifest.json"), "w", encoding="utf-8") as fh:
+            json.dump(manifest, fh, indent=2)
+        record = {
+            "label": args.label,
+            "seed": args.seed,
+            "backend": "qat_bc",
+            "prebuilt_hbm": prebuilt_hbm,
+            "chip": plan.get("chip"),
+            "march": march_cli,
+            "compile_jobs": jobs,
+            "options": opts,
+            "equiv_spec": equiv_spec,
+            "recipe": recipe,
+            "post_convert_bc_edited": False,
+            "hbm": out_hbm,
+            "hbm_sha256": sha256_file(out_hbm),
+            "bc": None,
+            "bc_sha256": None,
+        }
+        with open(os.path.join(args.out, "build.json"), "w", encoding="utf-8") as fh:
+            json.dump(record, fh, indent=2)
+        print(f"staged prebuilt HBM {out_hbm} ({record['hbm_sha256'][:16]})")
+        return
+
+    equiv_skill = os.path.expanduser(plan.get("qat_bc_equiv_skill_dir") or "~/.claude/skills/bpu-qat-bc-equiv-opt")
+    equiv_script = os.path.join(equiv_skill, "scripts", "run_qat_bc_equiv.py")
+    qat_hpc_skill = os.path.expanduser(plan.get("qat_bc_skill_dir") or "~/.claude/skills/bpu-qat-bc-hpc-opt")
+    apply_script = os.path.join(qat_hpc_skill, "scripts", "apply_full_recipe.py")
+    if not os.path.isfile(apply_script):
+        raise SystemExit(f"bpu-qat-bc-hpc-opt script not found: {apply_script}")
+
+    src_bc = os.path.join(HERE, "shared", "qat_source", "model_qat.bc")
+    if not os.path.isfile(src_bc):
+        raise SystemExit(f"Staged QAT .bc missing at {src_bc}; stage your pre-convert QAT .bc before locking shared/")
+
+    stage1_bc = src_bc
+    equiv_rep = os.path.join(args.out, "qat_equiv_report.json")
+    patch_py = os.path.join(HERE, "solution", "bc_patch.py")
+
+    # Stage 1: Decoupled Pre-Convert QAT .bc Equivalence Optimization (`bpu-qat-bc-equiv-opt`)
+    if _has_active_equiv_stage(equiv_spec):
+        if not os.path.isfile(equiv_script):
+            raise SystemExit(f"bpu-qat-bc-equiv-opt script not found: {equiv_script}")
+        stage1_bc = os.path.join(args.out, "model_equiv_qat.bc")
+        cmd_eq = [
+            sys.executable,
+            equiv_script,
+            "apply",
+            "--bc", src_bc,
+            "--out-bc", stage1_bc,
+            "--spec", equiv_spec_path,
+            "--march", march_cli,
+            "--out-report", equiv_rep,
+        ]
+        if equiv_spec.get("verify_convert_preflight"):
+            cmd_eq.append("--verify-convert-preflight")
+            if equiv_spec.get("expected_max_hbtl") is not None:
+                cmd_eq.extend(["--expected-max-hbtl", str(int(equiv_spec["expected_max_hbtl"]))])
+        if os.path.isfile(patch_py) and equiv_spec.get("enable_bc_patch"):
+            cmd_eq.extend(["--patch-py", patch_py])
+        subprocess.run(cmd_eq, check=True)
+
+    # Stage 2: Decoupled HpcContext + IO Contract Alignment + Compile (`bpu-qat-bc-hpc-opt`)
+    ref_hbm = os.path.join(HERE, "shared", "qat_source", "ref_deploy.hbm")
+    out_qat = os.path.join(args.out, "model_opt_qat.bc")
+    out_rep = os.path.join(args.out, "qat_apply_report.json")
+    cache_dir = os.path.join(HERE, "state", "hbdk_compile_cache")
+    os.makedirs(cache_dir, exist_ok=True)
+
+    opt_lv = int(opts.get("opt", 2))
+    balance = int(opts.get("balance", 100))
+    legacy_gp = recipe.get("graph_passes") or {}
+    do_replace_idx = bool(
+        recipe.get("replace_index_type")
+        or equiv_spec.get("replace_index_type")
+        or legacy_gp.get("replace_index_type")
+    )
+
+    cmd = [
+        sys.executable,
+        apply_script,
+        "apply",
+        "--bc", stage1_bc,
+        "--recipe", os.path.join(HERE, "solution", "qat_bc_recipe.json"),
+        "--out-qat", out_qat,
+        "--out-conv", out_conv,
+        "--out-hbm", out_hbm,
+        "--out-report", out_rep,
+        "--march", march_cli,
+        "--opt", str(opt_lv),
+        "--balance", str(balance),
+        "--jobs", str(jobs),
+        "--cache-dir", cache_dir,
+        "--forbid-post-convert-edit",
+    ]
+    if os.path.isfile(ref_hbm):
+        cmd.extend(["--ref-hbm", ref_hbm])
+    if do_replace_idx:
+        cmd.append("--replace-index-type")
+    skip_regs = recipe.get("skip_regions") or []
+    if skip_regs:
+        cmd.extend(["--skip-regions", ",".join(str(r) for r in skip_regs)])
+    if opts.get("enable_hpc") is False:
+        cmd.append("--disable-hpc")
+    else:
+        cmd.append("--enable-hpc")
+    if opts.get("max_layer_group_size") is not None:
+        cmd.extend(["--max-layer-group-size", str(int(opts["max_layer_group_size"]))])
+    if opts.get("max_l2m_mb") is not None:
+        cmd.extend(["--max-l2m-mb", str(float(opts["max_l2m_mb"]))])
+    elif opts.get("max_l2m_size") is not None:
+        cmd.extend(["--max-l2m-mb", str(float(opts["max_l2m_size"]) / (1024.0 * 1024.0))])
+    if opts.get("input_no_padding"):
+        cmd.append("--input-no-padding")
+    if opts.get("output_no_padding"):
+        cmd.append("--output-no-padding")
+
+    subprocess.run(cmd, check=True)
+    if not os.path.isfile(out_hbm):
+        raise SystemExit("apply_full_recipe.py did not produce model.hbm")
+
+    manifest = interface_manifest(iface)
+    with open(os.path.join(args.out, "manifest.json"), "w", encoding="utf-8") as fh:
+        json.dump(manifest, fh, indent=2)
+    record = {
+        "label": args.label,
+        "seed": args.seed,
+        "backend": "qat_bc",
+        "chip": plan.get("chip"),
+        "march": march_cli,
+        "compile_jobs": jobs,
+        "options": opts,
+        "equiv_spec": equiv_spec,
+        "recipe": recipe,
+        "post_convert_bc_edited": False,
+        "hbm": out_hbm,
+        "hbm_sha256": sha256_file(out_hbm),
+        "bc": out_conv if os.path.isfile(out_conv) else None,
+        "bc_sha256": sha256_file(out_conv) if os.path.isfile(out_conv) else None,
+    }
+    with open(os.path.join(args.out, "build.json"), "w", encoding="utf-8") as fh:
+        json.dump(record, fh, indent=2)
+    print(f"built QAT-BC {out_hbm} ({record['hbm_sha256'][:16]})")
+
+
+if __name__ == "__main__":
+    main()

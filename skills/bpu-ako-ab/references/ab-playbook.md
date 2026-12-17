@@ -1,0 +1,47 @@
+# Level A（`pytorch` 源码 / `qat_bc` 免 Export 等价变换）与 Level B 优化手册
+
+本手册对称覆盖 **`--backend pytorch`**（有 PyTorch 源码与导出脚本）与 **`--backend qat_bc`**（仅有 pre-convert QAT `.bc`，免重跑 `export`）双后端。
+
+> **关键认知与硬边界**：
+> 1. **绝不要因为「只有 `qat.bc`、没有 PyTorch 源码」就跳过 Level A 等价变换！** 在 `convert()` 之前的 pre-convert QAT `.bc`（`hbir.*` + `qnt.*`）上，通过独立解耦的 `bpu-qat-bc-equiv-opt`（`solution/qat_bc_equiv_spec.json` + `solution/bc_patch.py`），不仅免去了重跑 `export`，还能实施**比 PyTorch 源码层更多、更精准的 0-byte E0 等价图变换**（跨展开步全局 CSE、FakeQuant 感知同源投影静态合批、导出器隐式饱和 Clip 消除与 `tile` 前移降维）。
+> 2. **严禁触碰 `convert()` 后的 `.bc`**：一切图改写与 `HpcContext` 标注 **100% 在 `convert()` 之前的 pre-convert QAT HBIR 层完成**；`convert()` 之后仅做官方标准端口剥离对齐与 `statistics()` 零 CPU 检查。
+> 3. **职责解耦**：在 `qat_bc` 模式下，代数等价变换写 `solution/qat_bc_equiv_spec.json` / `solution/bc_patch.py`（由 `bpu-qat-bc-equiv-opt` 执行），片上存储驻留 `HpcContext` 写 `solution/qat_bc_recipe.json`（由 `bpu-qat-bc-hpc-opt` 执行），编译旋钮写 `solution/compile_opts.json`。
+
+## 0. 从 PROF 的 top 出发（双后端对称路由）
+
+| PROF top | 先看 | `--backend pytorch` 手段 | `--backend qat_bc` 解耦手段 |
+|---|---|---|---|
+| **LDDR** | 重复读取、同源小投影反复读激活 | Level A 合并兄弟 `Linear`/`Conv2d`；Level B 单点测 `lg=60`（L2M 默认锁死与 baseline 等同） | ① **`BC_EQUIV` (`E-CSE` + `E-FUSE`)** 消除跨步重复 K/V & 1.09 MB 重复 Mask 并静态合批同输入 `Linear`/`1×1 Conv`；② **`BC_HPC`** 块级 L1M/Adaptive `HpcContext`；③ Level B 单点评估 `max_layer_group_size=60`（默认取消 L2M 搜索，继承 baseline L2M） |
+| **TRANS** | layout 往返链、未对齐切片、冗余 reshape | Level A 合并相邻 `permute/reshape`；边界 `hbir.block` | ① **`BC_EQUIV` (`E-REDUND`)** 消除互逆 `transpose` 与恒等 `reshape`；② **`BC_HPC`** 子图 Pure-NHWC + `hoist_shared_nhwc_view` |
+| **STORE** | 激活溢出写回 DDR（Temp Spill Store） | Level A 融合逐元素链减少落盘 | ① **`BC_EQUIV` (`E-CSE` + `E-REDUND`)** 将运算移至 `hbir.tile` 之前消除大张量落盘；② **`BC_HPC`** `<=8` Conv 子块绑定 `MemorySpace.L1M` |
+| **TAE** | 退化小矩阵调度、重复跨步投影、高分辨率 1×1 Conv | Level A 合并相邻小矩阵、提升循环不变量 | ① **`BC_EQUIV` (`E-CSE`)** 跨去噪步复用循环不变投影；② **`BC_EQUIV` (`E-FUSE`)** 穿透 4D `reshape` 合并 `adaLN` / `QKV`；③ 可选 `--allow-e1` 开启 `E-COMMUTE` |
+| **VAE / VPU** | 逐元素冗余、导出器隐式 `clip(±65504)`、重复 LUT | Level A 用 `horizon_plugin_pytorch` 融合算子 | **`BC_EQUIV` (`E-REDUND` + `E-CSE` + `bc_patch.py`)**：消除有界 `f16 ±65504 clip`、下沉标量运算进 `concat(const, dyn)` 折叠常量半边、前移 `cast/sub/mul` 到 `hbir.tile` 之前、合并重复 `SiLU` LUT |
+| **idle** | CPU `hbtl` 回退切碎 BPU 图、跨核同步空档 | Level A 替换不支持算子 | **`BC_EQUIV` / 编译前置**：开启 `replace_index_type: true` 在 pre-convert 层消除 `si64` 索引回退，严守 `0 CPU hbtl` |
+
+## 1. 为什么 `qat_bc` 的 `BC_EQUIV` 能做比 PyTorch 更多的等价变换？
+
+1. **跨步/跨模块展开后的全局 SSA 视图（`E-CSE`）**：
+   - 在 PyTorch 源码中，多步迭代（例如 Diffusion 2-step `noise_pred_net.0` 与 `noise_pred_net.1`）或 16 个独立 `DiTBlock` 各自封装在模块内部，源码修改需要重构跨模块缓存签名并重跑量化导出；
+   - 在 pre-convert QAT `.bc` 中，所有步与 Block 已展开在同一个基本块内，`bpu-qat-bc-equiv-opt` 的 `E-CSE` 直接通过常量 SHA256 内容签名与属性精确匹配，一键消除跨步完全相同的 Cross-Attention `c_add`、`to_k_c`、`kc_norm`、`to_v_c`、15 套重复的 `1.09 MB` Attention Mask、16 个重复 `SiLU(t)` LUT 以及 Transformer Encoder 每层重复的 `add1 == add2`（`x + pos_emb`）。
+2. **穿透 4D 权重 Reshape 的量化精确同源合批（`E-FUSE`）**：
+   - QAT `.bc` 中线性层权重标准形态为 `hbir.constant [Out,In,1,1] -> qnt.const_fake_quant(axis=0) -> hbir.reshape [Out,In] -> hbir.linear`；
+   - 在 `E-CSE` 归一上游共享输入（如同一去噪步内 9 个 `adaLN` 共享同一个 `SiLU(t)` 输出）后，`E-FUSE` 自动验证输入 `FakeQuant` 一致且输出为 `no_out_fq`（如 `cast_type(f16)`）或同签名标量 `out_fq`，直接静态拼接权重数组与 `min/max` `ArrayAttr` 生成原生单算子，保证 **100% 0-byte E0 Bit-Exact**。
+3. **消除导出器隐式注入的算子膨胀（`E-REDUND` & `bc_patch.py`）**：
+   - 自动经静态区间分析 `[-65504, +65504]` 无损旁路 `horizon_plugin_pytorch` 注入的冗余 `f16 clip(-65504, +65504)`；
+   - 将 `(concat(const_mask, tile(dyn_mask)) - 1.0) * 65504.0` 的常量左半边在编译期直接折叠为 `f16` 常量，并将动态右半边前移到 `hbir.tile` 之前的小张量上计算，计算与访存骤降两个数量级。
+
+## 2. 单变量迭代顺序建议（`--backend qat_bc`）
+
+1. **Iter 1（`BC_EQUIV` 纯减法）**：开启 `enable_redundancy_elim: true` + `enable_cse: true`（零合批膨胀风险，纯削减冗余计算与 DDR 读写，只读预检确认 Flash-SDPA 数量不降）。
+2. **Iter 2（`BC_EQUIV` 横向合批）**：开启 `enable_sibling_fusion: true`（先 `protect_attention_qkv: true`，若模型 Q/KV 后有 `LayerNorm` 隔离可在下一轮单变量测试 `protect_attention_qkv: false` 并核验 SDPA 计数不变）。
+3. **Iter 3（`BC_EQUIV` 模型专属钩子）**：若 `prof.txt` 仍显示特定静态网格或重复代数链，在 `solution/bc_patch.py` 编写针对性 pre-convert HBIR 等价重写并置 `enable_bc_patch: true`。
+4. **Iter 4..K（`BC_HPC` 片上驻留）**：针对存在 4D Conv 激活 Spill 的子模块，在 `solution/qat_bc_recipe.json` 逐块添加 L1M/L2M `HpcContext`。
+5. **Iter K+1（`Level B` 编译旋钮收敛规范）**：
+   - **默认取消 L2M 搜索**：`max_l2m_mb` / `max_l2m_size` 必须保持与 baseline 模型完全等同（自动从 `ref_deploy.hbm` 继承），除非用户明确要求搜索 L2M；
+   - **`max_layer_group_size` 只搜索 `lg=60` 单一值**：不扫描 `32/48/80/84`，避免全图编译缓存 `0%` 命中的冷重编耗时黑洞。
+
+## 3. 迭代纪律
+
+- 每次只改一个变量，先在 `ITERATIONS.md` 写明瓶颈单元与目标指标前值；
+- E0 优化全程加 `--require-e0-bitwise` 校验逐字节 `diff_bytes == 0`；
+- 结果不改善时立即 `git checkout <best_sha> -- solution/` 回退到当前最佳，连续 3 轮无 `CANDIDATE` 必须切换层级或优化轴。

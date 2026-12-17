@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""PyTorch reference runner for an AKO experiment.
+
+Fill in load_model() and run_model() for the cut you are tuning. The runner reads the input files
+named in shared/workloads/iface_spec.json, runs the float PyTorch model with the same seed that
+bench.sh passes to the board run, and writes one .npy per declared output under
+<out>/<role>/<output stem>.npy.
+
+bench.sh calls it with:
+
+  python3 -I shared/reference/reference_runner.py \
+      --iface shared/workloads/iface_spec.json --inputs shared/workloads \
+      --out build/<label>_<ts>/reference --seed <n>
+
+Edit this file before you run init_workspace.py --lock-shared; shared/ becomes read-only after
+that.
+"""
+import argparse
+import json
+import os
+
+import numpy as np
+import torch
+
+
+def load_model(iface, inputs_dir):
+    """Return an eval-mode nn.Module for the cut.
+
+    Replace this body with the real export. Keep the model in float32 or float16 as the reference
+    precision and do not load the quantized deployment weights here.
+    """
+    raise SystemExit(
+        "configure load_model() in shared/reference/reference_runner.py before the first bench")
+
+
+def run_model(model, tensors):
+    """Run the model on a name-to-tensor dict and return a tuple of output tensors."""
+    with torch.no_grad():
+        out = model(*tensors.values())
+    if isinstance(out, (list, tuple)):
+        return tuple(out)
+    return (out,)
+
+
+def build_inputs(workload, inputs_dir, seed):
+    """Load the staged input files into contiguous torch tensors."""
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    tensors = {}
+    for spec in workload["inputs"]:
+        path = os.path.join(inputs_dir, spec["file"])
+        shape = tuple(int(x) for x in spec["shape"])
+        dtype = np.dtype(spec["dtype"])
+        count = int(np.prod(shape)) if shape else 1
+        if os.path.isfile(path):
+            raw = np.fromfile(path, dtype=dtype)
+            if raw.size != count:
+                raise SystemExit(f"{path}: {raw.size} elements, interface says {count}")
+            arr = raw.reshape(shape)
+        else:
+            arr = np.zeros(count, dtype=dtype).reshape(shape)
+        tensors[spec["name"]] = torch.from_numpy(arr.astype(np.float32)).contiguous()
+    return tensors
+
+
+def main():
+    ap = argparse.ArgumentParser(description="PyTorch reference runner")
+    ap.add_argument("--iface", required=True)
+    ap.add_argument("--inputs", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--seed", type=int, default=0)
+    args = ap.parse_args()
+
+    with open(args.iface, encoding="utf-8") as fh:
+        iface = json.load(fh)
+    model = load_model(iface, args.inputs)
+    model.eval()
+    for workload in iface["workloads"]:
+        role = workload["role"]
+        tensors = build_inputs(workload, args.inputs, args.seed)
+        outs = run_model(model, tensors)
+        if len(outs) != len(workload["outputs"]):
+            raise SystemExit(f"{role}: model returned {len(outs)} outputs, interface declares "
+                             f"{len(workload['outputs'])}")
+        out_dir = os.path.join(args.out, role)
+        os.makedirs(out_dir, exist_ok=True)
+        for spec, tensor in zip(workload["outputs"], outs):
+            stem = os.path.splitext(spec["file"])[0]
+            arr = tensor.detach().cpu().numpy().astype(np.dtype(spec["dtype"]))
+            np.save(os.path.join(out_dir, stem + ".npy"), arr)
+    print(f"reference written to {args.out} seed={args.seed}")
+
+
+if __name__ == "__main__":
+    main()

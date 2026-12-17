@@ -1,0 +1,28 @@
+# Pre-Convert QAT `.bc` 等价图变换目录与数学不变量
+
+## 1. 四大内置等价变换 Pass 家族
+
+| Pass 代号 | 精度等级 | 核心变换 | 严格数学与量化不变量 |
+|---|---|---|---|
+| `E-CSE` | **E0 (`0-byte`)** | 迭代量化感知全局 CSE 与展开循环不变量提升 | 算子同名、纯函数无副作用、输入 SSA 值相同（或 `hbir.constant` 形状/dtype/`sha256(bytes)` 完全一致）、全部语义属性一致（大 `ArrayAttr`/`DenseElementsAttr` 逐元素 SHA256 防截断碰撞） |
+| `E-REDUND` | **E0 (`0-byte`)** | ① 互逆 `transpose` 对消除；② 相邻同签名 `const_fake_quant` 消除；③ 恒等 `reshape`/`cast_type` 消除；④ 静态区间证明 `[-65504, +65504]` 内的 `f16 clip(-65504, +65504)` 消除；⑤ 标量二元算子下沉 `concat(const, dyn)` 编译期折叠常量半边；⑥ 单参/广播二元算子前移至单消费者 `hbir.tile` 之前 | 静态区间证明保证被消 `clip` 输入无 `NaN/±Inf`；`tile` 广播轴标量运算对每个坐标逐比特 IEEE-754 恒等 |
+| `E-FUSE` | **E0 (`0-byte`)** | 同输入激活与同输入 `FakeQuant` 的兄弟 `1x1 hbir.conv` / `hbir.linear`（支持 `constant [Out,In,1,1] -> fq(axis=0) -> reshape [Out,In] -> linear`）横向合批 + 顺序贪心分块 | 仅当各分支均为 `no_out_fq` 或共享完全相同的标量 `out_fq` 时合批；线性层直接静态拼接 `values` 与 `min/max` `ArrayAttr` 生成原生单权重 `const_fake_quant(axis=0)` |
+| `E-COMMUTE` | **E1 (`cos>=0.9999`)** | `hbir.resize2d` 上采样与 `1x1 hbir.conv(C_out <= C_in)` 交换顺序（低分辨率先算卷积） | 实数域仿射凸组合严格恒等，定点舍入顺序微调，必须显式开启 `--allow-e1` |
+
+## 2. 模型专属 `bc_patch.py` 编写规范
+
+当模型存在领域特定的代数化简机会（例如静态坐标网格预计算、多步去噪特定常量折叠）时，在 `bc_patch.py` 中实现：
+
+```python
+def apply_pre_convert_bc_patch(module, spec: dict) -> dict:
+    """仅改写 pre-convert QAT HBIR (`hbir.*` + `qnt.*`)，返回修改统计字典。"""
+    # 1. 使用 replace_all_uses_with 替换死支路，不要对 live overlay op 直接调 op.erase()
+    # 2. 新建算子务必使用原锚点算子的 op.location 保留 #hbdk.track 溯源信息
+    # 3. 严禁修改 flatten_inputs / flatten_outputs 签名
+    return {"custom_rewrites": 0}
+```
+
+## 3. 硬红线
+
+1. **绝不触碰 `convert()` 后的 `.bc`**：任何时候不得将 `convert()` 后的 backend `.bc` 送入本工具或手工编辑 backend `.bc` 算子。
+2. **保护自动 Flash-SDPA**：启用 `--verify-convert-preflight` 自动核验改写前后 `convert()` 展开统计中的 `sdpa` 算子数量不发生任何降级。

@@ -1,0 +1,318 @@
+#!/usr/bin/env bash
+# board_bench.sh: run one HBM safely on any of the 4 BPU boards in ~/.horizon/.env.board:
+#   - Dedicated J6P:      10.64.61.147 (/map/oe-skill-test)
+#   - Large-ION J6P:      10.68.6.101  (/userdata/oe-skill-test, >2 GiB models)
+#   - Shared Office J6P:  10.64.61.25  (/tmp, mandatory 120s idle guard)
+#   - Shared Office S6P:  10.103.122.120 (/tmp, mandatory 120s idle guard)
+#
+# Also queries live BPU clock frequency from /sys/devices/system/bpu/bpu*/devfreq/*/cur_freq
+# and writes structured `board_meta.json` into `--out` so higher-clock J6P variants and S6P
+# dynamically scale theoretical & microbenchmark TOPS ceilings.
+set -euo pipefail
+
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+BOARD=""; HBM=""; MODEL=""; CORES=""; INPUTS=""; RUNNER=""; OUT=""
+RUNS=5; HWPERF=1; TAG="bench"; SSH_USER=""; IDLE_WAIT=1800; IDLE_SPAN=""
+REMOTE_ROOT=""; KEEP_REMOTE=0; TIMING_N=22; FETCH_HWPERF=1
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+need() { [ -n "${!1:-}" ] || die "missing --$2"; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --board) BOARD=$2; shift 2;;
+    --hbm) HBM=$2; shift 2;;
+    --model) MODEL=$2; shift 2;;
+    --cores) CORES=$2; shift 2;;
+    --inputs) INPUTS=$2; shift 2;;
+    --runner-dir) RUNNER=$2; shift 2;;
+    --out) OUT=$2; shift 2;;
+    --runs) RUNS=$2; shift 2;;
+    --hwperf) HWPERF=$2; shift 2;;
+    --tag) TAG=$2; shift 2;;
+    --ssh-user) SSH_USER=$2; shift 2;;
+    --idle-wait) IDLE_WAIT=$2; shift 2;;
+    --idle-span) IDLE_SPAN=$2; shift 2;;
+    --remote-root) REMOTE_ROOT=$2; shift 2;;
+    --timing-n) TIMING_N=$2; shift 2;;
+    --keep-remote) KEEP_REMOTE=$2; shift 2;;
+    --fetch-hwperf) FETCH_HWPERF=$2; shift 2;;
+    -h|--help) sed -n '2,12p' "$0"; exit 0;;
+    *) die "unknown argument $1";;
+  esac
+done
+
+need BOARD board; need HBM hbm; need MODEL model; need CORES cores
+need INPUTS inputs; need RUNNER runner-dir; need OUT out
+[ -f "$HBM" ] || die "HBM not found: $HBM"
+[ -d "$RUNNER" ] || die "runner dir not found: $RUNNER"
+[ -d "$INPUTS" ] || [ -f "$INPUTS" ] || die "--inputs must be a directory or a list file"
+case "$MODEL$CORES" in *[!A-Za-z0-9_,.-]*) die "model/cores contain unexpected characters";; esac
+mkdir -p "$OUT"
+
+# Resolve board defaults from ~/.horizon/.env.board via chip_specs.py
+CHIP_KEY="j6p"; BOARD_SSH_USER="root"; BOARD_IS_SHARED="1"; BOARD_IDLE_SPAN="120"; BOARD_BASE_WORKDIR="/tmp"; MARCH_PERF="nash-p"
+if EXPORTS=$(python3 -I "$SCRIPT_DIR/chip_specs.py" --board "$BOARD" --shell-exports 2>/dev/null); then
+  eval "$EXPORTS"
+fi
+[ -n "$SSH_USER" ] || SSH_USER="$BOARD_SSH_USER"
+[ -n "$IDLE_SPAN" ] || IDLE_SPAN="$BOARD_IDLE_SPAN"
+[ -n "$REMOTE_ROOT" ] || REMOTE_ROOT="$BOARD_BASE_WORKDIR"
+
+SSH_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=15 -o ConnectTimeout=10)
+rssh() { ssh "${SSH_OPTS[@]}" "$SSH_USER@$BOARD" "$@"; }
+rscp() { scp "${SSH_OPTS[@]}" "$@"; }
+
+rssh true || die "cannot ssh to $SSH_USER@$BOARD (key auth required)"
+
+RUSER=$(rssh 'id -un')
+TS=$(date +%Y%m%d_%H%M%S)
+SAFE_TAG=$(printf '%s' "$TAG" | tr -c 'A-Za-z0-9_.-' '_')
+D="${REMOTE_ROOT%/}/${RUSER}_bpu_${SAFE_TAG}_${TS}"
+case "$D" in
+  /tmp/*_bpu_*_*|/map/*/*_bpu_*_*|/userdata/*/*_bpu_*_*) ;;
+  *) die "unsafe remote dir $D (expected under /tmp, /map/*, or /userdata/*)";;
+esac
+echo "board=$BOARD chip=$CHIP_KEY shared=$BOARD_IS_SHARED idle_span=${IDLE_SPAN}s remote_dir=$D"
+
+# ---------------------------------------------------------------- input list
+LIST="$OUT/inputs.list"
+if [ -d "$INPUTS" ]; then
+  if [ -f "$INPUTS/inputs.txt" ]; then cp "$INPUTS/inputs.txt" "$LIST"; else (cd "$INPUTS" && ls -1p | grep -v '/$' | grep -v '^inputs.txt$') > "$LIST"; fi
+  SRC_DIR="$INPUTS"
+else
+  cp "$INPUTS" "$LIST"; SRC_DIR=$(cd "$(dirname "$INPUTS")" && pwd)
+fi
+[ -s "$LIST" ] || die "input list is empty"
+while IFS= read -r f; do [ -f "$SRC_DIR/$f" ] || die "input not found: $SRC_DIR/$f"; done < "$LIST"
+
+# ---------------------------------------------------------------- runner layout
+if [ -x "$RUNNER/bin/hbrt4-run-model-nash" ]; then RBIN="$RUNNER/bin"; RLIB="$RUNNER/lib"
+elif [ -x "$RUNNER/hbrt4-run-model-nash" ]; then RBIN="$RUNNER"; RLIB="$RUNNER"
+else die "hbrt4-run-model-nash not found under $RUNNER"; fi
+RUNNER_FILES=("$RBIN/hbrt4-run-model-nash")
+for so in "$RLIB"/*.so*; do [ -e "$so" ] && RUNNER_FILES+=("$so"); done
+
+# ---------------------------------------------------------------- free space & mkdir
+rssh "mkdir -p '$REMOTE_ROOT'" || die "cannot create base workdir $REMOTE_ROOT on board"
+NEED_KB=$(( $(du -sk "$HBM" | cut -f1) + $(du -sk "$SRC_DIR" | cut -f1) + RUNS * 130000 + 1048576 ))
+FREE_KB=$(rssh "df -k '$REMOTE_ROOT' | awk 'NR==2{print \$4}'")
+[ "${FREE_KB:-0}" -ge "$NEED_KB" ] || die "board $REMOTE_ROOT free ${FREE_KB} KB < required ${NEED_KB} KB"
+echo "board $REMOTE_ROOT free ${FREE_KB} KB, required ${NEED_KB} KB"
+
+rssh "mkdir -p '$D/rt' '$D/model/in' '$D/logs'" || die "mkdir $D on board failed"
+
+# ---------------------------------------------------------------- remote helper scripts
+rssh "cat > '$D/idle_once.sh'" <<'EOS'
+#!/bin/sh
+busy=""; us=""
+for i in 0 1 2 3; do b=/sys/devices/system/bpu/bpu$i
+  r=$(cat $b/ratio 2>/dev/null); [ "$r" = "0" ] || busy="$busy bpu$i.ratio=$r"
+  u=$(awk '$1 ~ /^[0-9]+$/ {print $1":"$2}' $b/users 2>/dev/null | tr '\n' ' ')
+  us="$us bpu$i[${u% }]"
+  for pr in $u; do [ "${pr#*:}" = "0" ] || busy="$busy bpu$i.pid${pr%%:*}.ratio=${pr#*:}"; done
+done
+p=$(ps -eo pid,args 2>/dev/null | grep -E 'hbrt4|hrt_model|run-model|model_exec|ucp|dnn_|python' \
+    | grep -v -E 'grep|hobot-log|hrut_remoteproc|unattended-upgrade|fail2ban|networkd-dispatcher|^ *[0-9]+ \[' | head -3 | cut -c1-120 | tr '\n' ';')
+[ -n "$p" ] && busy="$busy procs=[$p]"
+if [ -z "$busy" ]; then echo "IDLE $(date +%T) users=$us"; else echo "BUSY $(date +%T)$busy users=$us"; fi
+EOS
+
+rssh "cat > '$D/mon.sh'" <<'EOS'
+#!/bin/sh
+D=$1
+case "$D" in /tmp/*_bpu_*_*|/map/*/*_bpu_*_*|/userdata/*/*_bpu_*_*) ;; *) echo "BAD DIR $D"; exit 9;; esac
+t0=$(cut -d' ' -f1 /proc/uptime | cut -d. -f1)
+while [ -d "$D" ] && [ ! -f "$D/.stopmon" ]; do
+  t=$(cut -d' ' -f1 /proc/uptime)
+  [ $(( ${t%.*} - t0 )) -gt 14400 ] && { echo "$t MON_SAFETY_EXIT_4H"; break; }
+  ph=$(cat "$D/.phase" 2>/dev/null)
+  for i in 0 1 2 3; do b=/sys/devices/system/bpu/bpu$i; tags=""
+    for pr in $(awk '$1 ~ /^[0-9]+$/ {print $1":"$2}' $b/users 2>/dev/null); do
+      pid=${pr%%:*}; rr=${pr#*:}
+      if grep -qx "$pid" "$D/.ourpids" 2>/dev/null; then tags="$tags $pr:ours"
+      elif tr "\0" " " < /proc/$pid/cmdline 2>/dev/null | grep -qF "$D"; then echo "$pid" >> "$D/.ourpids"; tags="$tags $pr:ours"
+      elif [ "$rr" = "0" ]; then tags="$tags $pr:foreign0"
+      else tags="$tags $pr:FOREIGN_ACTIVE"; fi
+    done
+    echo "$t $ph bpu$i $(cat $b/ratio 2>/dev/null) [$tags ]"
+  done
+  ps -eo pid,args 2>/dev/null | grep -E 'hbrt4|hrt_model|run-model|model_exec|ucp|dnn_|python' \
+    | grep -v -E 'grep|hobot-log|hrut_remoteproc|unattended-upgrade|fail2ban|networkd-dispatcher|^ *[0-9]+ \[' \
+    | grep -v "$D" | head -2 | sed "s/^/$t $ph FOREIGN_PROC /"
+  sleep 0.5
+done >> "$D/logs/mon.txt" 2>&1
+EOS
+
+rssh "cat > '$D/run_one.sh'" <<'EOS'
+#!/bin/sh
+D=$1; GR=$2; CO=$3; MODE=$4; NT=$5
+case "$D" in /tmp/*_bpu_*_*|/map/*/*_bpu_*_*|/userdata/*/*_bpu_*_*) ;; *) echo "BAD DIR $D"; exit 9;; esac
+case "$GR$CO$MODE" in *[!A-Za-z0-9_,.-]*) echo "BAD ARGS"; exit 9;; esac
+SUB=model
+ph="${SUB}_${MODE}"
+echo "$ph" > "$D/.phase"
+DM0=$(cat "$D/.dm0" 2>/dev/null)
+O="$D/$SUB/out_$MODE"; mkdir -p "$O"
+IN=""
+while IFS= read -r f; do [ -n "$f" ] && IN="$IN -i $D/$SUB/in/$f"; done < "$D/$SUB/in_list.txt"
+if [ "$MODE" = "t" ]; then EX="-t $NT"; else EX="-t 1 --hwperf-buffer-size 8388608 --hpm-cycle-unit 1"; fi
+t0=$(date +%s%N)
+env LD_LIBRARY_PATH="$D/rt:/usr/hobot/lib:${LD_LIBRARY_PATH:-}" timeout 300 \
+  "$D/rt/hbrt4-run-model-nash" -f "$D/$SUB/model.hbm" -n "$GR" -c "$CO" $EX \
+  --no-consistency-check --numpy -o "$O" $IN > "$D/logs/${MODE}.log" 2>&1 &
+pid=$!; echo "$pid" >> "$D/.ourpids"; wait $pid; rc=$?
+wall=$(( ($(date +%s%N) - t0) / 1000000 ))
+if [ -n "$DM0" ]; then dmesg | awk -v t0="$DM0" '{ s=$0; sub(/^\[ */,"",s); split(s,a,"]"); if (a[1]+0 > t0+0) print }' > "$D/logs/dmesg_$MODE.txt"; fi
+echo "RESULT $MODE rc=$rc wall_ms=$wall"
+sleep 1; echo "post_$ph" > "$D/.phase"; sleep 0.6; echo idle > "$D/.phase"
+EOS
+
+rssh "cat > '$D/end.sh'" <<'EOS'
+#!/bin/sh
+D=$1
+case "$D" in /tmp/*_bpu_*_*|/map/*/*_bpu_*_*|/userdata/*/*_bpu_*_*) ;; *) echo "BAD DIR $D"; exit 9;; esac
+touch "$D/.stopmon"; sleep 1.5
+{
+  for i in 0 1 2 3; do
+    echo "post bpu$i devfreq=$(cat /sys/devices/system/bpu/bpu$i/devfreq/*/cur_freq 2>/dev/null | head -1) max_freq=$(cat /sys/devices/system/bpu/bpu$i/devfreq/*/max_freq 2>/dev/null | head -1) gov=$(cat /sys/devices/system/bpu/bpu$i/devfreq/*/governor 2>/dev/null | head -1)"
+  done
+  echo "avail_freqs=$(cat /sys/devices/system/bpu/bpu0/devfreq/*/available_frequencies 2>/dev/null | head -1)"
+  DM0=$(cat "$D/.dm0" 2>/dev/null)
+  if [ -n "$DM0" ]; then
+    dmesg | awk -v t0="$DM0" '{ s=$0; sub(/^\[ */,"",s); split(s,a,"]"); if (a[1]+0 > t0+0) print }' > "$D/logs/fw_dmesg.txt"
+    echo "session dmesg new_lines=$(wc -l < "$D/logs/fw_dmesg.txt")"
+    for s in 'Unknown firmware features' 'Task failed' 'Incompatible' ' ERROR '; do
+      echo "session dmesg count '$s' = $(grep -a -c "$s" "$D/logs/fw_dmesg.txt")"
+    done
+  fi
+  for i in 0 1 2 3; do f=/log/bpu$i/message; [ -r "$f" ] || continue
+    n0=$(grep "^bpu$i " "$D/.fwl" 2>/dev/null | cut -d' ' -f2); n1=$(wc -l < "$f")
+    tail -n +$(( ${n0:-$n1} + 1 )) "$f" > "$D/logs/fwlog_bpu$i.txt"
+    k=0; for s in 'Unknown firmware features' 'Task failed' 'Incompatible' 'ERROR'; do k=$((k+$(grep -a -c "$s" "$D/logs/fwlog_bpu$i.txt"))); done
+    echo "fwlog bpu$i new_lines=$((n1-${n0:-$n1})) kw4=$k"
+  done
+  echo "== mon samples $(grep -c ' bpu' "$D/logs/mon.txt" 2>/dev/null || echo 0) ours $(grep -o ':ours' "$D/logs/mon.txt" 2>/dev/null | wc -l) foreign0 $(grep -o ':foreign0' "$D/logs/mon.txt" 2>/dev/null | wc -l) FOREIGN_ACTIVE $(grep -o ':FOREIGN_ACTIVE' "$D/logs/mon.txt" 2>/dev/null | wc -l) FOREIGN_PROC $(grep -c FOREIGN_PROC "$D/logs/mon.txt" 2>/dev/null || echo 0)"
+} > "$D/logs/session.txt" 2>&1
+EOS
+
+# ---------------------------------------------------------------- wait for idle
+REQ_SAMPLES=$(( IDLE_SPAN / 10 + 1 ))
+[ "$IDLE_SPAN" -le 10 ] && REQ_SAMPLES=1
+echo "waiting for >=${IDLE_SPAN}s idle (need ${REQ_SAMPLES} clean check(s), timeout ${IDLE_WAIT}s)..."
+IDLE_LOG="$OUT/idle.log"; : > "$IDLE_LOG"
+ok=0; start=$(date +%s); last=""
+while :; do
+  now=$(date +%s); el=$((now - start))
+  [ "$el" -ge "$IDLE_WAIT" ] && die "board did not become idle within ${IDLE_WAIT}s; last: $last"
+  line=$(rssh "sh '$D/idle_once.sh'" || echo "BUSY ssh_error")
+  echo "$(date +%T) $line" >> "$IDLE_LOG"; last="$line"
+  case "$line" in
+    IDLE*) ok=$((ok + 1));;
+    *) [ "$ok" -gt 0 ] && echo "  idle streak reset"; ok=0;;
+  esac
+  if [ "$ok" -ge "$REQ_SAMPLES" ]; then echo "idle confirmed"; break; fi
+  sleep 9
+done
+
+# ---------------------------------------------------------------- capture live board_meta.json (dynamic BPU clock)
+FREQ_RAW=$(rssh '
+  f0=$(cat /sys/devices/system/bpu/bpu0/devfreq/*/cur_freq 2>/dev/null | head -1)
+  fmax=$(cat /sys/devices/system/bpu/bpu0/devfreq/*/max_freq 2>/dev/null | head -1)
+  gov=$(cat /sys/devices/system/bpu/bpu0/devfreq/*/governor 2>/dev/null | head -1)
+  av=$(cat /sys/devices/system/bpu/bpu0/devfreq/*/available_frequencies 2>/dev/null | head -1)
+  printf "%s\n%s\n%s\n%s\n" "${f0:-0}" "${fmax:-0}" "${gov:-unknown}" "${av:-}"
+')
+python3 -I - "$OUT/board_meta.json" "$BOARD" "$CHIP_KEY" "$MARCH_PERF" "$FREQ_RAW" <<'PY'
+import json, sys
+out_file, board_ip, chip_key, march_perf, raw = sys.argv[1:6]
+lines = [x.strip() for x in raw.splitlines()]
+cur_hz = int(lines[0]) if lines and lines[0].isdigit() else 0
+max_hz = int(lines[1]) if len(lines) > 1 and lines[1].isdigit() else cur_hz
+gov = lines[2] if len(lines) > 2 and lines[2] else "unknown"
+avail = [int(x) for x in (lines[3].split() if len(lines) > 3 else []) if x.isdigit()]
+hz = max(cur_hz, max_hz) if gov not in ("userspace", "powersave") else cur_hz
+meta = {
+    "board_ip": board_ip,
+    "chip": chip_key,
+    "march_perf": march_perf,
+    "bpu_freq_hz": hz,
+    "bpu_cur_freq_hz": cur_hz,
+    "bpu_max_freq_hz": max_hz,
+    "bpu_freq_ghz": round(hz / 1e9, 4) if hz > 0 else None,
+    "governor": gov,
+    "available_frequencies_hz": avail,
+}
+with open(out_file, "w", encoding="utf-8") as fh:
+    json.dump(meta, fh, indent=2)
+print(f"recorded live BPU clock -> {out_file} ({meta['bpu_freq_ghz']} GHz, governor={gov})")
+PY
+
+# ---------------------------------------------------------------- upload & run
+echo "uploading runner, HBM and inputs..."
+DM0=$(rssh "dmesg | tail -1 | sed -n 's/^\\[ *\\([0-9.]*\\)\\].*/\\1/p'")
+rssh "printf '%s\\n' '$DM0' > '$D/.dm0'"
+rssh "for i in 0 1 2 3; do f=/log/bpu\$i/message; [ -r \$f ] && echo \"bpu\$i \$(wc -l < \$f)\"; done > '$D/.fwl'; : > '$D/.ourpids'; : > '$D/.phase'"
+
+for f in "${RUNNER_FILES[@]}"; do rscp "$f" "$SSH_USER@$BOARD:$D/rt/"; done
+rscp "$HBM" "$SSH_USER@$BOARD:$D/model/model.hbm"
+while IFS= read -r f; do rscp "$SRC_DIR/$f" "$SSH_USER@$BOARD:$D/model/in/$f"; done < "$LIST"
+rscp "$LIST" "$SSH_USER@$BOARD:$D/model/in_list.txt"
+rssh "chmod +x '$D'/*.sh '$D/rt/hbrt4-run-model-nash'"
+
+rssh "nohup sh '$D/mon.sh' '$D' </dev/null >/dev/null 2>&1 & echo \$! > '$D/.monpid'"
+sleep 1
+trap 'rssh "touch \"$D/.stopmon\"" 2>/dev/null || true' EXIT
+
+SUMMARY="$OUT/runs.tsv"
+printf "mode\trc\twall_ms\tverdict\tforeign_active\tforeign_proc\tkw4\n" > "$SUMMARY"
+
+run_mode() {
+  local mode=$1 attempt verdict line rc wall fa fp kw
+  for attempt in 1 2; do
+    line=$(rssh "sh '$D/run_one.sh' '$D' '$MODEL' '$CORES' '$mode' '$TIMING_N'")
+    rc=$(printf '%s\n' "$line" | sed -n 's/.*rc=\([0-9]*\).*/\1/p')
+    wall=$(printf '%s\n' "$line" | sed -n 's/.*wall_ms=\([0-9]*\).*/\1/p')
+    fa=$(rssh "grep -E ' model_${mode} | post_model_${mode} ' '$D/logs/mon.txt' 2>/dev/null | grep -c 'FOREIGN_ACTIVE' || true")
+    fp=$(rssh "grep -E ' model_${mode} | post_model_${mode} ' '$D/logs/mon.txt' 2>/dev/null | grep -c 'FOREIGN_PROC' || true")
+    kw=$(rssh "if [ -f '$D/logs/dmesg_$mode.txt' ]; then k=0; for s in 'Unknown firmware features' 'Task failed' 'Incompatible' ' ERROR '; do k=\$((k+\$(grep -a -c \"\$s\" '$D/logs/dmesg_$mode.txt'))); done; echo \$k; else echo 0; fi")
+    if [ "${rc:-99}" != "0" ]; then verdict="RC_FAIL"; else verdict="OK"; fi
+    if [ "${fa:-0}" -gt 0 ]; then
+      if [ "$attempt" = 1 ]; then echo "  $mode touched by a foreign task, retrying once"; continue; fi
+      verdict="VOID_TWICE"
+    fi
+    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$mode" "$rc" "$wall" "$verdict" "$fa" "$fp" "$kw" >> "$SUMMARY"
+    echo "  $mode: rc=$rc wall=${wall}ms $verdict foreign=$fa kw4=$kw"
+    [ "$verdict" = "RC_FAIL" ] && die "runner failed on $mode; see $OUT/logs/${mode}.log"
+    return 0
+  done
+  printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$mode" "$rc" "$wall" "VOID_TWICE" "$fa" "$fp" "$kw" >> "$SUMMARY"
+}
+
+echo "timing run..."
+run_mode t
+if [ "$HWPERF" = "1" ]; then
+  for i in $(seq 1 "$RUNS"); do echo "hwperf run $i/$RUNS..."; run_mode "r$i"; done
+fi
+
+rssh "sh '$D/end.sh' '$D'" || true
+mkdir -p "$OUT/logs"
+for f in session.txt mon.txt fw_dmesg.txt fwlog_bpu0.txt fwlog_bpu1.txt fwlog_bpu2.txt fwlog_bpu3.txt; do
+  rscp "$SSH_USER@$BOARD:$D/logs/$f" "$OUT/logs/" 2>/dev/null || true
+done
+for i in $(seq 1 "$RUNS"); do rscp "$SSH_USER@$BOARD:$D/logs/r$i.log" "$OUT/logs/" 2>/dev/null || true; done
+rscp "$SSH_USER@$BOARD:$D/logs/t.log" "$OUT/logs/" 2>/dev/null || true
+rscp "$SSH_USER@$BOARD:$D/logs/dmesg_*.txt" "$OUT/logs/" 2>/dev/null || true
+if [ "$FETCH_HWPERF" = "1" ]; then
+  mkdir -p "$OUT/hwperf"
+  rssh "cd '$D/model' && tar cf - out_r*/hwperf* 2>/dev/null" | tar xf - -C "$OUT/hwperf" 2>/dev/null || true
+fi
+rssh "sha256sum '$D/model/model.hbm'" > "$OUT/hbm_sha256.txt" 2>&1 || true
+
+if [ "$KEEP_REMOTE" = "0" ]; then
+  rssh "case '$D' in /tmp/*_bpu_*_*|/map/*/*_bpu_*_*|/userdata/*/*_bpu_*_*) find '$D' -mindepth 1 -delete && rmdir '$D';; esac" || true
+  echo "remote dir removed"
+else
+  echo "remote dir kept: $D"
+fi
+echo "done. board_meta.json, logs, and hwperf in $OUT"

@@ -1,0 +1,94 @@
+---
+name: bpu-hwperf-analyzer
+description: Unified Horizon BPU (J6P nash-p & S6P nash-starry-p) on-board benchmarking, multi-core HWPERF timeline & effective bandwidth / dual-denominator TOPS profiling, and 1:1 B30 ACU instruction disassembly for 1-us L1M (8 MiB/core) & L2M (24 MiB J6P / 12 MiB S6P) live-range occupancy + 5-way DDR spill classification, producing a single-file zero-dependency All-in-One interactive HTML report (published via OE-bucket + hviz). Dynamically queries live BPU clock frequency from board sysfs devfreq to support S6P and higher-frequency J6P variants. Trigger on: 上板测速, hwperf, BPU 性能剖析, 有效带宽, 定义字节, 双分母 TOPS, L1M/L2M occupancy, 片上活区水位, HBM 反汇编联动, 激活写 DDR / spill 分析, 四账合一报告, Tile 窗口下钻, 框选区间统计, 10.64.61.147, 10.68.6.101, 10.64.61.25, 10.103.122.120.
+---
+
+# bpu-hwperf-analyzer：BPU 整芯片与片上微架构四账合一性能剖析器
+
+合并统一原 `bpu-offchip-perf`（板端安全实测 + 多核整芯片有效带宽 + 双分母 TOPS + Tile 窗口下钻）与 `bpu-onchip-mem-occupancy`（B30 64-bit ACU 反汇编 1:1 对齐 + 1μs L1M/L2M 精确活区占用率 + DDR 五分类流量与 Spill 诊断），原生覆盖 **J6P (`nash-p`)** 与 **S6P (`nash-starry-p`)** 全部 4 块开发板，并支持从板端实时读取 BPU 运行频率自动换算峰值（兼容未来 J6P 提频版本）。
+
+## 核心能力速览
+
+1. **四板统一安全上板 + 实时频率采集（`scripts/board_bench.sh`）**：
+   - 自动解析 `~/.horizon/.env.board` 纳管全部 4 块开发板：
+     - 专属 J6P：`10.64.61.147`（`/map/oe-skill-test`）
+     - 大内存专属 J6P：`10.68.6.101`（`/userdata/oe-skill-test`，适用 `>2 GiB` 大模型）
+     - 办公室共用 J6P：`10.64.61.25`（`/tmp`，强制连续 `>=120s` 全核空闲守卫 + `0.5s` 异己进程监控）
+     - 办公室共用 S6P：`10.103.122.120`（`/tmp`，强制连续 `>=120s` 全核空闲守卫 + `0.5s` 异己进程监控）
+   - 自动读取板端 `/sys/devices/system/bpu/bpu0/devfreq/*/{cur_freq,max_freq,governor,available_frequencies}` 写出 `$OUT/board_meta.json`（当 `governor` 为 `performance`/`ondemand`/`simple_ondemand` 时自动取 `max(cur_freq, max_freq)` 防止闲时降频误判），下游无需手工传频率即可精准适配 1.50 GHz J6P、提频版 J6P 与 1.80 GHz S6P。
+   - **红线约束**：严禁使用 `RemoteBPU`、`Hbm.feed(remote_ip=...)`、`Graph.perf(remote_ip=...)`。
+2. **J6P + S6P 同构双层剖析（`scripts/run_hwperf_analyzer.py`）**：
+   - **Layer 1（整芯片多核宏观层）**：解析 1..N 次 `hbdk4-perf` JSON 取中位数运行，结合部署 `.bc` 去重（`repeat/split/onlycore`）计算整芯片有效带宽、流量放大比、动态频率双分母 TOPS（理论代价模型峰值 & 实测微基准上限），自动抽取忙碌占比 `>=3%` 阶段的 3-Tile 微秒窗口。
+   - **Layer 2（B30 ACU 64-bit 反汇编微观层，J6P 与 S6P 同时全开）**：提取 `.horizon.acu_elf`、`.horizon.debug_info` 与 `hbrt4-disas --internal` GPR 映射（自动探测并注入 `libbpu.so.2` 动态库搜索路径，自动跳过 `resizer_inst` 非 ACU 任务），与 `.core_0.log` 1:1 对齐（含 24-bit 时间戳反缠绕与多频时钟校准），输出 **1μs 连续时间 L1M（8 MiB/核，支持 VPU/SPU 三界切换）与 L2M（整芯片 J6P 24 MiB / S6P 12 MiB）精确活区曲线**、**离线任意 L2M 配额 What-If 占用率与 Spill 推演引擎（`scripts/l2m_whatif_simulator.py`，无需重编 HBM）**、**L2M `load_ratio` 复用率审计** 及 **DDR 五分类流量（Weight Load / Temp Spill Load / ModelInput / Temp Spill Store / ModelOutput）**。
+   - **离线设置不同 L2M 配额推演占用率曲线（`--sim-l2m-quotas`）**：合并 `region_5000`（DDR Heap）与 `region_6000`（L2M Heap）统一重建 64B 槽位生命周期与张量聚合单元，复刻 HBDK4 `HbdkPromoteL2mPass`（`allocScore = loaded_bytes / lifetime` + 64B 对齐 2D 地址感知 First-Fit），无论原 `.hbm` 编译时是 `0M / 4M / 6M / 12M / 24M`，均支持向下缩容与向上外推（J6P 默认 `0,2,4,6,8,12,16,20,24 MiB`；S6P 默认 `0,2,4,6,8,12 MiB`），同步产出对应配额的 **1μs L2M 占用率曲线、L2M 读写带宽曲线、DDR 激活 Spill 曲线与原编译档自检误差**。
+   - **多顶层模块自动剥离与跨变体颜色严格一致**：`phase_classifier.py` 自动识别多个并列外层容器前缀，细分出清晰的模块语义阶段，且多变体合并时统一重映射全局调色板。
+   - **MoE / 条件子设备无感降级**：若条件分支导致静态与动态指令非 1:1 对齐，自动捕获 `AlignmentMismatchError` 无感回退至 L1 模式并在 HTML 顶部标注原因。
+3. **单文件 All-in-One 零依赖全双向联动交互报告（`html/build_unified_html.py`）**：
+   - 单个 HTML 同时内置：**多变体可点击对比表与一键切换**（Baseline vs 优化版）、顶部 **「① 全局时间线 + 片上活区 + 四账合一」** 与 **「② Tile 微秒级窗口下钻（含一键跳回全局 L1M/L2M 窗口）」** 双视图 Tab；
+   - **默认拖拽即框选自动放大（Brush-to-Zoom）**：在任意时间线或四联曲线上直接鼠标左键拖拽，实时高亮预览框并在松手瞬间自动放大至所选微秒窗口，全页 KPI、7 硬件单元忙碌率、阶段四账表同步重算；
+   - **全景缩略导航条（Overview Minimap）+ 多级缩放栈**：顶部常驻全长缩略条实时标示当前放大视窗（支持点击/拖拽平移），配合 `↩ 返回上一级 (Backspace)`、滚轮无级缩放、`Alt/Shift + 拖拽` 平移、以及切换「纯框选统计（不缩放）」双模式；
+   - **~20,000 条 0.5μs 细粒度硬件指令泳道 + VPU/SPU L1M 三界切换 + 交互式 L2M 容量推演切换条（支持一键切换 `0M / 2M / 4M / 6M / 8M / 12M / 16M / 20M / 24M`，实时联动 L2M 占用率曲线、DDR Spill 曲线、顶部 KPI 与可点击扫描汇总表）**。
+
+## 标准工作流
+
+### Step 1：上板采集 `hwperf` 与实测频率（已有产物可跳过）
+
+```bash
+S=~/.claude/skills/bpu-hwperf-analyzer
+bash "$S/scripts/board_bench.sh" \
+  --board 10.64.61.147 \
+  --hbm /path/to/model.hbm \
+  --model <graph_name> --cores 0 \
+  --inputs /path/to/inputs_dir \
+  --runner-dir /path/to/runtime/aarch64_unknown_linux_gnu/nash \
+  --out /path/to/exp_out --runs 5 --hwperf 1
+```
+
+### Step 2：一键解码、四账合一提取、生成 All-in-One HTML 并发布 `OE-bucket + hviz`
+
+```bash
+S=~/.claude/skills/bpu-hwperf-analyzer
+
+# 若需解码板端原始 hwperf*.bin（务必使用 --hwperf-bins，内部自动加 --enable-log 生成 .core_0.log）：
+python3 "$S/scripts/run_hwperf_analyzer.py" \
+  --label baseline --display "Baseline (lg=default)" \
+  --hbm /path/to/model.hbm \
+  --hwperf-bins /path/to/exp_out/hwperf/out_r*/hwperf*.bin \
+  --bc /path/to/model_convert.bc \
+  --out-dir /path/to/exp_out/analysis_base
+
+# 若需自定义离线推演的 L2M 配额档位（如增加 3M/10M/14M），追加 --sim-l2m-quotas：
+python3 "$S/scripts/run_hwperf_analyzer.py" \
+  --label opt_v1 --display "Optimized (lg=60 + HpcContext)" \
+  --hbm /path/to/opt.hbm \
+  --decoded /path/to/opt_out/decoded/r*/*.json \
+  --hwperf-log /path/to/opt_out/hwperf/r3.core_0.log \
+  --bc /path/to/opt_convert.bc \
+  --sim-l2m-quotas 0,2,4,6,8,10,12,16,20,24 \
+  --extra-bundle /path/to/exp_out/analysis_base/bundle_baseline.json \
+  --out-dir /path/to/opt_out/analysis_opt \
+  --oe-bucket-dir /horizon-bucket/OE-bucket/users/qiang01.liu/<project>/perf_reports \
+  --verify-playwright
+```
+
+### Step 3：报告交付规范（硬性要求）
+- 所有 `.hbm`、`.bc`、JSON 载荷与生成的 `.html` 统一持久化至 `/horizon-bucket/OE-bucket/users/<当前用户>/<project>/`（严禁写入其他用户目录，严禁将大体积 HTML/JSON 作为飞书附件上传）。
+- 交付前对打印出的 `https://hviz.aidi.hobot.cc/file/static?filePath=...` 静态链接执行 `curl -sI` 确认返回 `HTTP 200 OK`（严禁用 `hviz` 直接链接裸 `.md` 文件）。
+
+## 目录与模块说明
+
+| 文件 | 作用 |
+|---|---|
+| `scripts/board_bench.sh` | 4 块 J6P/S6P 开发板统一安全上板、120s 空闲守卫、实时 `devfreq` 采集写 `board_meta.json` |
+| `scripts/run_hwperf_analyzer.py` | 一键总编排（解码 → L1 → L2/自动降级 → 单文件多变体 HTML → Playwright → `OE-bucket`/`hviz`） |
+| `scripts/chip_specs.py` | J6P/S6P 物理参数、`~/.horizon/.env.board` 解析、四级动态频率读取与双分母 TOPS 线性换算 |
+| `scripts/phase_classifier.py` / `phase_rules.py` | L1 与 L2 共用的语义阶段分类器（JSON 规则 / MoE 预设 / `#hbdk.debug_info` `Mod` 零配置自动聚类） |
+| `scripts/parse_hwperf_inputs.py` | Layer-1 整芯片与多核去重有效带宽、双分母 TOPS、3-Tile 放大窗口提取（兼容旧 4 文件 CLI） |
+| `scripts/acu_disas_engine.py` | B30 64-bit ACU ELF/FlatBuffer 解析、GPR 映射、24-bit 时间戳自动校准、1μs 连续时间活区积分 |
+| `scripts/extract_mem_occupancy.py` | Layer-2 核心提取器（完整保留 `bpu-qat-bc-hpc-opt` 所需的全部导出符号与 CLI） |
+| `scripts/l2m_whatif_simulator.py` | 离线任意 L2M 配额（0–24M J6P / 0–12M S6P）2D First-Fit 占用率与 DDR Spill 曲线推演引擎 |
+| `html/build_unified_html.py` / `unified_template.py` | 零外部依赖单文件 All-in-One 融合 HTML 构建器 |
+| `html/verify_html.py` | Playwright 无头浏览器渲染、视图切换与框选冒烟测试 |
+| `references/boards-and-peaks.md` | 4 块板卡配置、J6P/S6P 同构与差异、动态频率换算表 |
+| `references/metrics-and-methodology.md` | 四账合一指标定义与算法方法学 |
+| `references/b30_acu_isa_and_memory.md` | B30 64-bit ACU 指令位域与 24-bit 时间戳校准细节 |

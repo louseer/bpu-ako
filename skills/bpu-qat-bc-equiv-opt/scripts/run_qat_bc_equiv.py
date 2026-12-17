@@ -1,0 +1,324 @@
+#!/usr/bin/env python3
+"""
+run_qat_bc_equiv.py — Standalone CLI for `bpu-qat-bc-equiv-opt`: Export-Free
+Pre-Convert QAT HBIR (.bc) Equivalence Graph Optimizer.
+
+Decoupled by design from `bpu-qat-bc-hpc-opt` (`HpcContext` / L1M / L2M):
+  - Input:  pre-convert QAT HBIR `.bc` (`hbir.*` + `qnt.*`)
+  - Output: algebraically simplified, IO-identical pre-convert QAT HBIR `.bc`
+  - Hard guardrail: post-convert backend `.bc` is NEVER accepted, written, or edited.
+
+Subcommands:
+  1. `scan`:  Non-destructively report `E-CSE`, `E-REDUND`, `E-FUSE` (both raw and
+              CSE-unlocked!), and opt-in `E-COMMUTE` opportunities.
+  2. `apply`: Apply declarative JSON equivalence spec (`equiv_spec.json`) and/or
+              model-specific `bc_patch.py` hook to produce an optimized pre-convert
+              QAT `.bc`, with optional read-only `convert()` preflight checking
+              0 CPU `hbtl` and Flash-SDPA fusion preservation.
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import importlib.util
+import json
+import os
+import sys
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+
+def _io_signature(module) -> Tuple[List[Tuple[str, str]], List[Tuple[str, str]]]:
+    fn = module.functions[0]
+    ins = [(x.name, str(x.type)) for x in fn.flatten_inputs]
+    outs = [(x.name, str(x.type)) for x in fn.flatten_outputs]
+    return ins, outs
+
+
+def _count_live_ops(module) -> Dict[str, int]:
+    block = module.functions[0].op.regions[0].blocks[0]
+    cnt: Dict[str, int] = collections.Counter()
+    for op in block.operations:
+        name = str(op.name)
+        if name == "func.return" or any(len(list(r.uses)) > 0 for r in op.results):
+            cnt[name] += 1
+    return dict(sorted(cnt.items(), key=lambda kv: -kv[1]))
+
+
+def _count_converted_fusions_and_hbtl(qat_bc_path: str, march: str, replace_index_type: bool) -> Dict[str, Any]:
+    """Read-only in-memory `convert()` preflight (never saves or edits post-convert BC)."""
+    from hbdk4.compiler import convert, load, statistics
+
+    m = load(qat_bc_path)
+    if replace_index_type and hasattr(m, "replace_index_tensor_type"):
+        m.replace_index_tensor_type()
+    conv_m = convert(m, march)
+    stats_top = statistics(conv_m, expand_fusion=False)[0]
+    stats_flat = statistics(conv_m, expand_fusion=True)[0]
+    fusion_ops = {str(k): int(v) for k, v in stats_top.items() if "fusion" in str(k).lower()}
+    hbtl_ops = {str(k): int(v) for k, v in stats_flat.items() if "hbtl" in str(k).lower()}
+    conv2d_count = int(stats_flat.get("b30.conv2d", stats_flat.get("b25.conv2d", 0)))
+    return {
+        "fusion_op_total": sum(fusion_ops.values()),
+        "fusion_ops": fusion_ops,
+        "conv2d_op_count": conv2d_count,
+        "raw_hbtl_ops_before_io_peel": hbtl_ops,
+    }
+
+
+def _load_patch_callable(patch_py: str):
+    spec = importlib.util.spec_from_file_location("_ako_bc_patch_mod", patch_py)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Cannot load patch module from {patch_py}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    fn = getattr(mod, "apply_pre_convert_bc_patch", None)
+    if not callable(fn):
+        raise ValueError(f"{patch_py} must define callable `apply_pre_convert_bc_patch(module, spec)`")
+    return fn
+
+
+def cmd_scan(args: argparse.Namespace) -> None:
+    from hbdk4.compiler import load
+    from equiv_passes_cse_redund import (
+        apply_global_cse,
+        apply_redundancy_elimination,
+        assert_pre_convert_qat_bc,
+        scan_global_cse,
+    )
+    from equiv_passes_fusion import scan_fusion_and_commutation
+
+    mod = load(args.bc)
+    assert_pre_convert_qat_bc(mod)
+    ops_before = _count_live_ops(mod)
+    cse_info = scan_global_cse(mod)
+    fuse_raw = scan_fusion_and_commutation(
+        mod,
+        max_conv_out_channels=args.max_conv_out_channels,
+        max_linear_out_channels=args.max_linear_out_channels,
+        protect_attention_qkv=args.protect_attention_qkv,
+    )
+
+    # Simulate E-CSE + E-REDUND on an in-memory copy to reveal unlocked sibling Linear/Conv groups
+    sim_mod = load(args.bc)
+    redund_sim = apply_redundancy_elimination(sim_mod)
+    apply_global_cse(sim_mod)
+    fuse_after_cse = scan_fusion_and_commutation(
+        sim_mod,
+        max_conv_out_channels=args.max_conv_out_channels,
+        max_linear_out_channels=args.max_linear_out_channels,
+        protect_attention_qkv=args.protect_attention_qkv,
+    )
+    fuse_after_cse_relaxed_qkv = scan_fusion_and_commutation(
+        sim_mod,
+        max_conv_out_channels=args.max_conv_out_channels,
+        max_linear_out_channels=args.max_linear_out_channels,
+        protect_attention_qkv=False,
+    )
+
+    report = {
+        "bc_path": os.path.abspath(args.bc),
+        "stage": "pre_convert_qat_hbir",
+        "post_convert_bc_touched": False,
+        "live_op_counts": ops_before,
+        "e_cse": cse_info,
+        "e_redund": redund_sim,
+        "e_fuse_before_cse": fuse_raw,
+        "e_fuse_unlocked_after_cse": fuse_after_cse,
+        "e_fuse_unlocked_if_qkv_norm_isolated": {
+            "linear_group_count": fuse_after_cse_relaxed_qkv["linear_group_count"],
+            "linear_branches_saved": fuse_after_cse_relaxed_qkv["linear_branches_saved"],
+            "linear_groups": fuse_after_cse_relaxed_qkv["linear_groups"],
+        },
+    }
+    print(
+        f"[bpu-qat-bc-equiv-opt scan] E-CSE={cse_info['total_cse_eliminated']} ops | "
+        f"E-REDUND={sum(redund_sim.values())} rewrites | "
+        f"E-FUSE Conv1x1={fuse_after_cse['conv1x1_group_count']} groups "
+        f"Linear(strict)={fuse_after_cse['linear_group_count']} groups "
+        f"Linear(qkv-norm-isolated)={fuse_after_cse_relaxed_qkv['linear_group_count']} groups | "
+        f"E-COMMUTE(E1)={fuse_after_cse['resize_conv1x1_count']} sites"
+    )
+    if args.out_json:
+        os.makedirs(os.path.dirname(os.path.abspath(args.out_json)), exist_ok=True)
+        with open(args.out_json, "w", encoding="utf-8") as fh:
+            json.dump(report, fh, indent=2, ensure_ascii=False)
+        print(f"Saved scan report -> {args.out_json}")
+
+
+def cmd_apply(args: argparse.Namespace) -> None:
+    from hbdk4.compiler import load, save
+    from equiv_passes_cse_redund import (
+        apply_global_cse,
+        apply_redundancy_elimination,
+        assert_pre_convert_qat_bc,
+    )
+    from equiv_passes_fusion import apply_resize_conv_commutation, apply_sibling_fusion
+
+    spec: Dict[str, Any] = {}
+    if args.spec and os.path.isfile(args.spec):
+        with open(args.spec, "r", encoding="utf-8") as fh:
+            spec = json.load(fh)
+
+    enable_cse = bool(args.enable_cse or spec.get("enable_cse", False))
+    enable_redund = bool(args.enable_redund or spec.get("enable_redundancy_elim", False))
+    enable_fusion = bool(args.enable_fusion or spec.get("enable_sibling_fusion", False))
+    allow_e1 = bool(args.allow_e1 or spec.get("allow_e1_commute", False))
+    do_replace_idx = bool(args.replace_index_type or spec.get("replace_index_type", False))
+    protect_qkv = bool(
+        spec.get("protect_attention_qkv", True)
+        if not args.allow_norm_isolated_qkv_fusion
+        else False
+    )
+    max_conv_ch = int(spec.get("max_conv_out_channels", args.max_conv_out_channels))
+    max_lin_ch = int(spec.get("max_linear_out_channels", args.max_linear_out_channels))
+
+    mod = load(args.bc)
+    assert_pre_convert_qat_bc(mod)
+    ref_in, ref_out = _io_signature(mod)
+
+    report: Dict[str, Any] = {
+        "input_bc": os.path.abspath(args.bc),
+        "output_bc": os.path.abspath(args.out_bc),
+        "post_convert_bc_touched": False,
+        "passes_applied": {},
+    }
+
+    # 1. Optional model-specific pre-convert QAT `.bc` hook (`solution/bc_patch.py`)
+    patch_py = args.patch_py or spec.get("patch_py")
+    if patch_py and os.path.isfile(patch_py) and bool(spec.get("enable_bc_patch", True)):
+        patch_fn = _load_patch_callable(patch_py)
+        patch_stats = patch_fn(mod, spec)
+        assert_pre_convert_qat_bc(mod)
+        mod.module.operation.verify()
+        report["passes_applied"]["bc_patch"] = patch_stats or {"applied": True}
+
+    # 2. Pass E-REDUND (pre-CSE algebraic cleanup + tile hoist + concat const fold)
+    if enable_redund:
+        report["passes_applied"]["e_redund_pre"] = apply_redundancy_elimination(
+            mod,
+            fold_bounded_f16_clips=bool(spec.get("fold_bounded_f16_clips", True)),
+            sink_concat_const=bool(spec.get("sink_concat_const", True)),
+            hoist_before_tile=bool(spec.get("hoist_before_tile", True)),
+        )
+
+    # 3. Pass E-CSE (Global Quant-Aware CSE across unrolled steps & repeated blocks)
+    if enable_cse:
+        report["passes_applied"]["e_cse"] = apply_global_cse(
+            mod,
+            exclude_op_names=tuple(spec.get("cse_exclude_ops", ())),
+            exclude_mod_substrings=tuple(spec.get("cse_exclude_mod_substrings", ())),
+        )
+
+    # 4. Pass E-FUSE (Horizontal sibling 1x1 Conv & 4D-reshape-aware Linear fusion)
+    if enable_fusion:
+        report["passes_applied"]["e_fuse"] = apply_sibling_fusion(
+            mod,
+            max_conv_out_channels=max_conv_ch,
+            max_linear_out_channels=max_lin_ch,
+            fuse_conv=bool(spec.get("fuse_conv", True)),
+            fuse_linear=bool(spec.get("fuse_linear", True)),
+            allow_e1_mixed_out_fq=False,
+            protect_attention_qkv=protect_qkv,
+        )
+
+    # 5. Post-fusion algebraic cleanup if redundancy pass is enabled
+    if enable_redund and (enable_cse or enable_fusion):
+        report["passes_applied"]["e_redund_post"] = apply_redundancy_elimination(mod)
+
+    # 6. Optional Pass E-COMMUTE (E1 Resize2d <-> 1x1 Conv)
+    if allow_e1:
+        report["passes_applied"]["e_commute_e1"] = apply_resize_conv_commutation(mod)
+
+    # 7. Optional pre-convert `replace_index_tensor_type()` (eliminates si64 index CPU ops pre-convert!)
+    if do_replace_idx and hasattr(mod, "replace_index_tensor_type"):
+        mod.replace_index_tensor_type()
+        report["passes_applied"]["replace_index_tensor_type"] = True
+
+    assert_pre_convert_qat_bc(mod)
+    mod.module.operation.verify()
+    cand_in, cand_out = _io_signature(mod)
+    if cand_in != ref_in or cand_out != ref_out:
+        raise AssertionError(
+            f"Pre-convert QAT IO contract changed!\n  ref_in={ref_in}\n  cand_in={cand_in}\n"
+            f"  ref_out={ref_out}\n  cand_out={cand_out}"
+        )
+
+    os.makedirs(os.path.dirname(os.path.abspath(args.out_bc)), exist_ok=True)
+    save(mod, args.out_bc)
+    print(f"[bpu-qat-bc-equiv-opt] Saved equivalent pre-convert QAT BC -> {args.out_bc}")
+
+    # Optional read-only `convert()` preflight to guarantee 0 new CPU hbtl ops & fusion health
+    if args.verify_convert_preflight:
+        cand_pf = _count_converted_fusions_and_hbtl(args.out_bc, args.march, replace_index_type=False)
+        report["convert_preflight"] = {"candidate": cand_pf}
+        if args.expected_max_hbtl is not None:
+            max_hbtl = int(args.expected_max_hbtl)
+            got_hbtl = sum(cand_pf["raw_hbtl_ops_before_io_peel"].values())
+            if got_hbtl > max_hbtl:
+                raise RuntimeError(
+                    f"CPU hbtl op count exceeded in convert() preflight: "
+                    f"expected <={max_hbtl}, got {got_hbtl} ({cand_pf['raw_hbtl_ops_before_io_peel']})!"
+                )
+        print(
+            f"[bpu-qat-bc-equiv-opt preflight] PASS: "
+            f"conv2d={cand_pf['conv2d_op_count']}, "
+            f"fusions={cand_pf['fusion_op_total']}, "
+            f"hbtl={sum(cand_pf['raw_hbtl_ops_before_io_peel'].values())}"
+        )
+
+    if args.out_report:
+        os.makedirs(os.path.dirname(os.path.abspath(args.out_report)), exist_ok=True)
+        with open(args.out_report, "w", encoding="utf-8") as fh:
+            json.dump(report, fh, indent=2, ensure_ascii=False)
+        print(f"[bpu-qat-bc-equiv-opt] Saved equivalence report -> {args.out_report}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        description="Export-free Pre-Convert QAT .bc Equivalence Graph Optimizer (decoupled from HpcContext)."
+    )
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sp_scan = sub.add_parser("scan", help="Scan pre-convert QAT .bc for equivalence pass opportunities.")
+    sp_scan.add_argument("--bc", required=True, help="Pre-convert QAT .bc file")
+    sp_scan.add_argument("--out-json", default=None, help="Optional JSON scan report path")
+    sp_scan.add_argument("--max-conv-out-channels", type=int, default=512)
+    sp_scan.add_argument("--max-linear-out-channels", type=int, default=18432)
+    sp_scan.add_argument("--protect-attention-qkv", dest="protect_attention_qkv", action="store_true", default=True)
+    sp_scan.add_argument("--no-protect-attention-qkv", dest="protect_attention_qkv", action="store_false")
+    sp_scan.set_defaults(func=cmd_scan)
+
+    sp_app = sub.add_parser("apply", help="Apply pre-convert QAT .bc equivalence passes.")
+    sp_app.add_argument("--bc", required=True, help="Input pre-convert QAT .bc")
+    sp_app.add_argument("--out-bc", required=True, help="Output pre-convert QAT .bc")
+    sp_app.add_argument("--spec", default=None, help="Declarative JSON equivalence spec")
+    sp_app.add_argument("--patch-py", default=None, help="Optional Python hook defining apply_pre_convert_bc_patch(module, spec)")
+    sp_app.add_argument("--enable-cse", action="store_true", default=False)
+    sp_app.add_argument("--enable-redund", action="store_true", default=False)
+    sp_app.add_argument("--enable-fusion", action="store_true", default=False)
+    sp_app.add_argument("--allow-norm-isolated-qkv-fusion", action="store_true", default=False)
+    sp_app.add_argument("--allow-e1", action="store_true", default=False)
+    sp_app.add_argument("--replace-index-type", action="store_true", default=False)
+    sp_app.add_argument("--max-conv-out-channels", type=int, default=512)
+    sp_app.add_argument("--max-linear-out-channels", type=int, default=18432)
+    sp_app.add_argument("--verify-convert-preflight", action="store_true", default=False)
+    sp_app.add_argument("--expected-max-hbtl", type=int, default=0, help="Maximum allowed hbtl CPU ops in convert() preflight")
+    sp_app.add_argument("--march", default="nash-p")
+    sp_app.add_argument("--out-report", default=None)
+    sp_app.set_defaults(func=cmd_apply)
+    return ap
+
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

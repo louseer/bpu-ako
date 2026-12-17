@@ -1,0 +1,32 @@
+# ITERATIONS: @@EXP@@
+
+- board: @@BOARD@@ (chip @@CHIP@@)
+- batch cap: @@BATCH_CAP@@ iterations
+- common rule: only an improvement larger than 2 x the batch noise counts as progress
+
+## Summary
+
+| Iter | Lvl | Title | Lat_us median | min-max | vs best % | Correct | Status | Top | Target |
+|------|-----|-------|---------------|---------|-----------|---------|--------|-----|--------|
+
+## Batch b00
+
+### Iter 0 - baseline
+
+- Profile: the first bench of the untouched solution
+- Hypothesis: none, this is the reference point
+- Target metric: na
+- Changes: none
+- Bench: label baseline, seed, median [min-max], CORR, DDR_RATIO, PROF line
+- Analysis: baseline numbers and the current bottleneck unit
+- Next: the first Level A or Level B direction
+
+### Iter N - title
+
+- Profile: bottleneck of the current best, read from its prof.txt
+- Hypothesis: why the change should move it, with the profile numbers
+- Target metric: metric before -> after (moved | flat | wrong way)
+- Changes: files, options, commit
+- Bench: label, seed, median [min-max], CORR per workload, DDR_RATIO, PROF line
+- Analysis: why it worked or not; for a flat target, why the change missed the bottleneck
+- Next: the next thing to try

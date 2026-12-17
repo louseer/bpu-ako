@@ -1,0 +1,37 @@
+# Python caches & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# OS & editor junk
+.DS_Store
+._*
+*.swp
+*.swo
+*~
+*.bak
+*.bak-*
+.vscode/
+.idea/
+
+# Heavy binary model artifacts & runtime state (never commit to git)
+*.bc
+*.hbm
+*.hbo
+*.onnx
+*.pt
+*.pth
+*.bin
+*.tmp.*
+.env
+.env.*
+*.pem
+*.key
+credentials.json
+.claude/settings.local.json

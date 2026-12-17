@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""Unit and integration tests for unified bpu-ako-ab (4 boards, dynamic clock, qat_bc + pytorch)."""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SKILL_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPTS_DIR = os.path.join(SKILL_ROOT, "scripts")
+if SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, SCRIPTS_DIR)
+
+
+class TestAkoUnifiedBackends(unittest.TestCase):
+    def test_four_boards_and_boosted_j6p_floor(self):
+        import init_workspace as iw
+
+        for ip, expected_chip in (
+            ("10.64.61.147", "J6P"),
+            ("10.68.6.101", "J6P"),
+            ("10.64.61.25", "J6P"),
+            ("10.103.122.120", "S6P"),
+        ):
+            info = iw.resolve_board_and_clock(ip, expected_chip)
+            self.assertEqual(info["chip"], expected_chip)
+
+        # Boosted J6P @ 1.65 GHz -> 54.1 TOPS per core
+        boost = iw.resolve_board_and_clock("10.64.61.147", "J6P", freq_hz=1_650_000_000)
+        self.assertAlmostEqual(boost["clock_ghz"], 1.65)
+        self.assertAlmostEqual(boost["int8_tops"], 54.1, places=1)
+        self.assertEqual(boost["freq_source"], "explicit")
+
+    def test_qat_bc_workspace_lock_candidate_queue_and_mock_gate_loop(self):
+        import ako_unified_driver as aud
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_runner = os.path.join(tmp, "fake_runner")
+            os.makedirs(fake_runner)
+            fake_bc = os.path.join(tmp, "demo_qat.bc")
+            with open(fake_bc, "wb") as fh:
+                fh.write(b"MLIR_FAKE_QAT_BC")
+
+            ws = os.path.join(tmp, "exp_qat_bc")
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    os.path.join(SCRIPTS_DIR, "init_workspace.py"),
+                    "--dir", ws,
+                    "--name", "demo-qat",
+                    "--backend", "qat_bc",
+                    "--qat-bc", fake_bc,
+                    "--board", "10.68.6.101",
+                    "--chip", "J6P",
+                    "--freq-hz", "1650000000",
+                    "--cores", "0",
+                    "--runner-dir", fake_runner,
+                    "--defined-bytes", "10485760",
+                    "--total-macs", "1000000000",
+                ],
+                check=True,
+            )
+
+            plan = json.load(open(os.path.join(ws, "plan.json"), encoding="utf-8"))
+            self.assertEqual(plan["backend"], "qat_bc")
+            self.assertEqual(plan["board"], "10.68.6.101")
+            self.assertAlmostEqual(plan["int8_peak_tops_per_core"], 54.1, places=1)
+            self.assertTrue(os.path.isfile(os.path.join(ws, "shared", "qat_source", "model_qat.bc")))
+            self.assertTrue(os.path.isfile(os.path.join(ws, "solution", "qat_bc_equiv_spec.json")))
+            self.assertTrue(os.path.isfile(os.path.join(ws, "solution", "bc_patch.py")))
+            self.assertTrue(os.path.isfile(os.path.join(ws, "solution", "qat_bc_recipe.json")))
+            self.assertTrue(plan["forbid_post_convert_bc_edit"])
+            self.assertEqual(plan["levels"][0], "BC_EQUIV")
+
+            # Lock shared/ and scripts/bench.sh
+            subprocess.run(
+                [sys.executable, "-I", os.path.join(SCRIPTS_DIR, "init_workspace.py"), "--dir", ws, "--lock-shared"],
+                check=True,
+            )
+            self.assertTrue(os.path.isfile(os.path.join(ws, "shared", "MANIFEST.sha256")))
+
+            # Generate single-variable candidate queue from synthetic Regime 1 scan report
+            scan_file = os.path.join(tmp, "scan.json")
+            with open(scan_file, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "regime": "REGIME_1",
+                        "candidates": [
+                            {"prefix": "net.backbone.stage2", "conv_count": 6},
+                            {"prefix": "net.neck.fpn", "conv_count": 10},
+                        ],
+                    },
+                    fh,
+                )
+            subprocess.run(
+                [
+                    sys.executable,
+                    os.path.join(SCRIPTS_DIR, "ako_unified_driver.py"),
+                    "plan-qat-bc",
+                    "--workspace", ws,
+                    "--scan-json", scan_file,
+                    "--allow-e1",
+                ],
+                check=True,
+            )
+            q_doc = json.load(open(os.path.join(ws, "state", "qat_bc_candidates.json"), encoding="utf-8"))
+            step_names = [s["name"] for s in q_doc["steps"]]
+            self.assertEqual(len(q_doc["steps"]), 5)
+            # Default policy: (1) NO L2M search (`lock_l2m_quota_*` absent), (2) ONLY `lg=60` single value searched
+            self.assertEqual([n for n in step_names if n.startswith("lock_l2m_quota_")], [])
+            self.assertEqual([n for n in step_names if n.startswith("sweep_max_lg_")], ["sweep_max_lg_60"])
+            base_opts = json.load(open(os.path.join(ws, "solution", "compile_opts.json"), encoding="utf-8"))
+            self.assertIsNone(base_opts.get("max_l2m_mb"))
+
+            # Apply step 2 (L1M HpcContext for <=8 convs) and verify shared/ integrity remains intact
+            subprocess.run(
+                [
+                    sys.executable,
+                    os.path.join(SCRIPTS_DIR, "ako_unified_driver.py"),
+                    "apply-step",
+                    "--workspace", ws,
+                    "--step", "2",
+                ],
+                check=True,
+            )
+            rec = json.load(open(os.path.join(ws, "solution", "qat_bc_recipe.json"), encoding="utf-8"))
+            self.assertEqual(len(rec["regions"]), 1)
+            self.assertEqual(rec["regions"][0]["memory_space"], "L1M")
+
+            # Run baseline and iter-1 via bench.sh --mock-board and verify check_gates.py -> CANDIDATE
+            env_base = dict(os.environ, AKO_MOCK_LAT_US="200.0", AKO_MOCK_SPREAD_US="1.0")
+            subprocess.run(["bash", "scripts/bench.sh", "baseline", "--mock-board"], cwd=ws, env=env_base, check=True)
+            env_cand = dict(os.environ, AKO_MOCK_LAT_US="150.0", AKO_MOCK_SPREAD_US="1.0")
+            subprocess.run(["bash", "scripts/bench.sh", "iter-1", "--mock-board"], cwd=ws, env=env_cand, check=True)
+
+            verdict_json = os.path.join(tmp, "verdict.json")
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    os.path.join(SCRIPTS_DIR, "check_gates.py"),
+                    "--workspace", ws,
+                    "--allow-mock",
+                    "--json-out", verdict_json,
+                ],
+                check=True,
+            )
+            verdict = json.load(open(verdict_json, encoding="utf-8"))
+            self.assertEqual(verdict["verdict"], "CANDIDATE")
+            self.assertEqual(verdict["gates"]["integrity"]["status"], "PASS")
+            self.assertAlmostEqual(verdict["net_gain_us"], 50.0, places=2)
+
+    def test_decoupled_equiv_scan_steps_and_e0_bitwise_gate(self):
+        import ako_unified_driver as aud
+        import check_gates as cg
+
+        steps = aud.generate_candidates_from_scan(
+            scan_doc={"regime": "REGIME_4", "candidates": []},
+            base_compile_opts={"opt": 2},
+            whole_chip_l2m_mb=24.0,
+            allow_e1=False,
+            equiv_scan_doc={
+                "e_cse": {"total_cse_eliminated": 460},
+                "e_redund": {"bypassed_f16_full_range_clips": 18, "hoisted_before_tile_ops": 48},
+                "e_fuse_unlocked_after_cse": {"conv1x1_group_count": 0, "linear_group_count": 6},
+                "e_fuse_unlocked_if_qkv_norm_isolated": {"linear_group_count": 22},
+            },
+        )
+        self.assertEqual(steps[0]["levels"], ["BC_EQUIV"])
+        self.assertTrue(steps[0]["equiv_spec"]["enable_cse"])
+        self.assertFalse(steps[0]["equiv_spec"]["enable_sibling_fusion"])
+        self.assertTrue(steps[0]["recipe"]["forbid_post_convert_bc_edit"])
+        self.assertEqual(steps[1]["name"], "e0_sibling_projection_fusion")
+        self.assertTrue(steps[1]["equiv_spec"]["enable_sibling_fusion"])
+        self.assertEqual(steps[2]["name"], "e0_norm_isolated_qkv_fusion")
+        self.assertFalse(steps[2]["equiv_spec"]["protect_attention_qkv"])
+        # Default convergence check: single lg=60 step and zero L2M search steps
+        self.assertEqual([s["name"] for s in steps if s["name"].startswith("sweep_max_lg_")], ["sweep_max_lg_60"])
+        self.assertEqual([s["name"] for s in steps if s["name"].startswith("lock_l2m_quota_")], [])
+
+        # Baseline L2M=0 forces L1M memory space; explicit allow_l2m_search=True adds L2M search step
+        steps_opt_in = aud.generate_candidates_from_scan(
+            scan_doc={
+                "regime": "REGIME_1",
+                "ref_hbm_info": {"l2m_mib": 0.0},
+                "candidates": [{"prefix": "net.neck.fpn", "conv_count": 12}],
+            },
+            base_compile_opts={"opt": 2, "max_l2m_mb": None},
+            whole_chip_l2m_mb=24.0,
+            allow_l2m_search=True,
+        )
+        hpc_steps = [s for s in steps_opt_in if s["levels"] == ["BC_HPC"]]
+        self.assertEqual(hpc_steps[0]["recipe"]["regions"][0]["memory_space"], "L1M")
+        self.assertEqual(
+            [s["name"] for s in steps_opt_in if s["name"].startswith("lock_l2m_quota_")],
+            ["lock_l2m_quota_12m"],
+        )
+
+        base_r = {
+            "seed": "101", "compiled": True, "correct": True,
+            "corr": {"main": {"cos": 1.0, "maxabs": 0.0, "diff_bytes": 0}},
+        }
+        cand_exact = {
+            "seed": "101", "compiled": True, "correct": True,
+            "corr": {"main": {"cos": 1.0, "maxabs": 0.0, "diff_bytes": 0}},
+        }
+        cand_drift = {
+            "seed": "101", "compiled": True, "correct": True,
+            "corr": {"main": {"cos": 0.999999, "maxabs": 1e-6, "diff_bytes": 4}},
+        }
+        self.assertEqual(cg.gate_corr(base_r, cand_exact, require_e0_bitwise=True)["status"], "PASS")
+        self.assertEqual(cg.gate_corr(base_r, cand_drift, require_e0_bitwise=True)["status"], "FAIL")
+
+
+if __name__ == "__main__":
+    unittest.main()

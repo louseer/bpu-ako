@@ -1,0 +1,31 @@
+#!/usr/bin/env python3
+"""Level A model rewrite hook.
+
+Return the PyTorch module of the cut, already exported the way solution/build.py expects. Change
+this file for every Level A iteration. Keep it importable with no side effects: bench.sh imports it
+through solution/build.py.
+
+Typical Level A edits on the BPU:
+  * remove or align dynamic slices, permutes and concats around Linear and Conv2d;
+  * fuse sibling projections that share one activation into a single wider Linear or Conv2d;
+  * split heads or channels into two explicit branches when a two-core compile duplicates the
+    whole subgraph on both cores;
+  * replace an elementwise chain with a fused horizon_plugin_pytorch op.
+"""
+import torch
+
+
+def build_model():
+    """Return the nn.Module of the cut.
+
+    Start by returning your staged model unchanged. Then make one Level A change per iteration and
+    record it in solution/solution_meta.json.
+    """
+    raise SystemExit(
+        "configure build_model() in solution/model_patch.py: return the module of the cut")
+
+
+if __name__ == "__main__":
+    model = build_model()
+    model.eval()
+    print(model)

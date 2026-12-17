@@ -1,0 +1,17 @@
+{
+  "exp": "<experiment>",
+  "iter": 0,
+  "levels": [],
+  "chip": "<chip>",
+  "board": "<board>",
+  "build_dir": "",
+  "a": {"entry": "solution/model_patch.py", "export_cmd": "", "hbir_sha256": ""},
+  "b": {"options_file": "solution/compile_opts.json", "diff_vs_baseline": []},
+  "iface": {
+    "changed": false,
+    "change": "",
+    "upstream_cost_us": 0.0,
+    "basis": ""
+  },
+  "notes": "levels is the set used by the last iteration, for example [A] or [A, B]"
+}
