@@ -115,24 +115,45 @@ def _extract_layer_mods(names: Any) -> List[str]:
     return mods
 
 
-def _union_len(ivs: List[Tuple[float, float]]) -> float:
+def _merge_intervals(ivs: Sequence[Tuple[float, float]]) -> List[Tuple[float, float]]:
     if not ivs:
-        return 0.0
+        return []
     s_ivs = sorted(ivs)
-    total = 0.0
-    cur_s, cur_e = s_ivs[0]
+    merged: List[Tuple[float, float]] = [s_ivs[0]]
     for s, e in s_ivs[1:]:
-        if s <= cur_e:
-            if e > cur_e:
-                cur_e = e
+        ps, pe = merged[-1]
+        if s <= pe:
+            if e > pe:
+                merged[-1] = (ps, e)
         else:
-            total += cur_e - cur_s
-            cur_s, cur_e = s, e
-    return total + (cur_e - cur_s)
+            merged.append((s, e))
+    return merged
+
+
+def _union_len(ivs: Sequence[Tuple[float, float]]) -> float:
+    return sum(e - s for s, e in _merge_intervals(ivs))
+
+
+def _intersection_len(a: Sequence[Tuple[float, float]], b: Sequence[Tuple[float, float]]) -> float:
+    """Exact total overlap length between two sorted merged interval lists."""
+    ma = _merge_intervals(a)
+    mb = _merge_intervals(b)
+    i = j = 0
+    total = 0.0
+    while i < len(ma) and j < len(mb):
+        lo = max(ma[i][0], mb[j][0])
+        hi = min(ma[i][1], mb[j][1])
+        if hi > lo:
+            total += hi - lo
+        if ma[i][1] < mb[j][1]:
+            i += 1
+        else:
+            j += 1
+    return total
 
 
 def _load_perf_module_stats(perf_json: Optional[str], depth: int) -> Tuple[float, Dict[str, Dict[str, float]]]:
-    """Aggregate total & per-module union latency (us) and unit busy time from hbdk4-perf JSON."""
+    """Aggregate total & per-module union latency (us), unit busy time, and cross-module overlap ratio (Law 7)."""
     if not perf_json or not os.path.isfile(perf_json):
         return 0.0, {}
     with open(perf_json, "r", encoding="utf-8") as f:
@@ -169,16 +190,40 @@ def _load_perf_module_stats(perf_json: Optional[str], depth: int) -> Tuple[float
             if inst_type:
                 unit_intervals[key][inst_type].append((start, end))
 
+    merged_by_key = {k: _merge_intervals(v) for k, v in intervals.items()}
+    merged_tae_by_key = {k: _merge_intervals(unit_intervals[k].get("TAE", [])) for k in intervals}
+    merged_vpu_by_key = {k: _merge_intervals(unit_intervals[k].get("VPU", [])) for k in intervals}
+
     out: Dict[str, Dict[str, float]] = {}
-    for key, ivs in intervals.items():
+    for key, ivs in merged_by_key.items():
+        u_len = sum(e - s for s, e in ivs)
+        ext_all: List[Tuple[float, float]] = []
+        ext_vpu: List[Tuple[float, float]] = []
+        ext_tae: List[Tuple[float, float]] = []
+        for other_k, other_ivs in merged_by_key.items():
+            if other_k == key:
+                continue
+            ext_all.extend(other_ivs)
+            ext_vpu.extend(merged_vpu_by_key[other_k])
+            ext_tae.extend(merged_tae_by_key[other_k])
+        ov_len = _intersection_len(ivs, ext_all) if u_len > 0 else 0.0
+        het_ov = (
+            _intersection_len(merged_tae_by_key[key], ext_vpu)
+            + _intersection_len(merged_vpu_by_key[key], ext_tae)
+        )
+        overlap_ratio = round(min(1.0, ov_len / u_len), 3) if u_len > 0 else 0.0
+        hetero_overlap_ratio = round(min(1.0, het_ov / u_len), 3) if u_len > 0 else 0.0
+
         out[key] = {
-            "union_us": round(_union_len(ivs), 2),
+            "union_us": round(u_len, 2),
             "tae_us": round(_union_len(unit_intervals[key].get("TAE", [])), 2),
             "vae_us": round(_union_len(unit_intervals[key].get("VAE", [])), 2),
             "vpu_us": round(_union_len(unit_intervals[key].get("VPU", [])), 2),
             "trans_us": round(_union_len(unit_intervals[key].get("TRANS", [])), 2),
             "load_us": round(_union_len(unit_intervals[key].get("LOAD", [])), 2),
             "store_us": round(_union_len(unit_intervals[key].get("STORE", [])), 2),
+            "overlap_ratio": overlap_ratio,
+            "hetero_overlap_ratio": hetero_overlap_ratio,
         }
     return round(_union_len(all_ivs), 2), out
 
@@ -371,6 +416,8 @@ def cmd_scan(args: argparse.Namespace) -> None:
                 and m_hit.get("ddr_spill_mb", 0.0) < 0.25
             ):
                 flags.append("TAE_COMPUTE_SATURATED_USE_G1_G4_OR_LG")
+            if p.get("overlap_ratio", 0.0) > 0.30 or p.get("hetero_overlap_ratio", 0.0) > 0.25:
+                flags.append("BARRIER_RISK_OVERLAP")
         if m_hit:
             tot_ddr = m_hit["ddr_weight_mb"] + m_hit["ddr_act_load_mb"] + m_hit["ddr_spill_mb"]
             if tot_ddr > 0 and m_hit["ddr_weight_mb"] / tot_ddr > 0.75 and m_hit["ddr_spill_mb"] < 1.0:
@@ -400,6 +447,8 @@ def cmd_scan(args: argparse.Namespace) -> None:
         )
         if "TAE_COMPUTE_SATURATED_USE_G1_G4_OR_LG" in flags:
             score *= 0.35
+        if "BARRIER_RISK_OVERLAP" in flags:
+            score *= 0.55
         # Penalize oversized >32-Conv modules unless block-partitioned (`god-lidar` / `e2e_dt_3in1` lesson)
         if g["conv2d_count"] > 32:
             score *= 0.65
@@ -476,28 +525,30 @@ def cmd_scan(args: argparse.Namespace) -> None:
     recommended_levers: List[str] = []
     if ref_hbm_info is not None:
         recommended_levers.append(
-            f"IO_CONTRACT_ALIGN (--ref-hbm; match toolkit={ref_hbm_info['toolkit_version']}, graph={ref_hbm_info['graph_name']})"
+            f"IO_CONTRACT_AND_L2M_LOCK (--ref-hbm; toolkit={ref_hbm_info['toolkit_version']}, "
+            f"graph={ref_hbm_info['graph_name']}, l2m={ref_hbm_info.get('l2m_mib', 0.0):g}MiB)"
         )
     if graph_opps["g1_conv1x1_group_count"] > 0 or graph_opps["g1_linear_group_count"] > 0:
         recommended_levers.append(
-            f"PASS_G1_E0_SIBLING_FUSION ({graph_opps['g1_conv1x1_group_count']} conv1x1 groups, "
-            f"{graph_opps['g1_linear_group_count']} linear groups)"
+            f"UPSTREAM_EQUIV_OPT_E_FUSE (run `bpu-qat-bc-equiv-opt` first: "
+            f"{graph_opps['g1_conv1x1_group_count']} conv1x1 groups, {graph_opps['g1_linear_group_count']} linear groups)"
         )
     if graph_opps["g2_inverse_transpose_pairs"] > 0 or graph_opps["g2_redundant_fq_count"] > 0:
         recommended_levers.append(
-            f"PASS_G2_E0_REDUNDANT_ELIM ({graph_opps['g2_inverse_transpose_pairs']} inv-transpose, "
-            f"{graph_opps['g2_redundant_fq_count']} dup-fq)"
+            f"UPSTREAM_EQUIV_OPT_E_REDUND (run `bpu-qat-bc-equiv-opt` first: "
+            f"{graph_opps['g2_inverse_transpose_pairs']} inv-transpose, {graph_opps['g2_redundant_fq_count']} dup-fq)"
         )
     if graph_opps["g4_resize_conv1x1_count"] > 0:
         recommended_levers.append(
-            f"PASS_G4_E1_RESIZE_CONV1X1 (--allow-e1: {graph_opps['g4_resize_conv1x1_count']} upsample->1x1conv sites)"
+            f"UPSTREAM_EQUIV_OPT_E1_BRANCH (post-E0 `ako/e1-opt` in `bpu-qat-bc-equiv-opt`: "
+            f"{graph_opps['g4_resize_conv1x1_count']} upsample->1x1conv sites)"
         )
     if elig_items:
         recommended_levers.append(
-            "ADAPTIVE_BLOCK_HPC (L1M when max_l2m_size=0, L2M when >0; sub-block split for >12-Conv modules)"
+            "ADAPTIVE_BLOCK_HPC (tiling=None transpose fold + non-splitting tiling=[(1,1)] L1M/L2M activation; sub-block split for >12-Conv modules)"
         )
     recommended_levers.append(
-        "SCHEDULER_CO_OPT (--ab-enable-hpc --sweep-lg 60 --sweep-balance 2 with --cache-dir)"
+        "SCHEDULER_CO_OPT (enable_hpc=True + --sweep-lg 60 + Warm-Cache-First --cache-dir; baseline L2M locked)"
     )
 
     conv_heavy_elig = sorted(elig_items, key=lambda x: x["conv2d"], reverse=True)[:3]
@@ -511,14 +562,14 @@ def cmd_scan(args: argparse.Namespace) -> None:
     elif len(elig_items) == 0:
         regime = "REGIME_4_MATMUL_SDPA_OR_VAE"
         whole_model_advisory = (
-            "REGIME_4 (0 eligible 4D Conv regions): Skip manual 4D HpcContext; run E0 Graph Passes "
-            "(G1/G2/G3) + `--ab-enable-hpc` + `--sweep-lg 60` + `--ref-hbm` IO contract alignment."
+            "REGIME_4 (0 eligible 4D Conv regions): Skip manual 4D HpcContext (never wrap 3D tokens or pure MLP); "
+            "run upstream `bpu-qat-bc-equiv-opt` then `--ref-hbm` + `enable_hpc=True` + `--sweep-lg 60`."
         )
     elif elig_perf_pct is not None and elig_perf_pct < 8.0:
         regime = "REGIME_3_LOW_4D_SPAN_MIXED_PIPELINE"
         whole_model_advisory = (
-            f"REGIME_3 (4D Conv span={elig_perf_pct}% < 8%): Combine Graph Passes (G1/G2/G4) + "
-            f"`--ab-enable-hpc` + `--sweep-lg 60` + `--ref-hbm` rather than slice HpcContext alone."
+            f"REGIME_3 (4D Conv span={elig_perf_pct}% < 8%): Skip slice HpcContext; run full-graph "
+            f"`fast_hpc_search.py` with `--ref-hbm --cache-dir --sweep-lg 60` (after upstream `bpu-qat-bc-equiv-opt`)."
         )
     elif conv_heavy_elig and all(
         "TAE_COMPUTE_SATURATED_USE_G1_G4_OR_LG" in x["flags"] for x in conv_heavy_elig
@@ -526,13 +577,13 @@ def cmd_scan(args: argparse.Namespace) -> None:
         regime = "REGIME_2_TAE_COMPUTE_SATURATED"
         whole_model_advisory = (
             "REGIME_2 (TAE compute-saturated, Spill=0): Layout HpcContext alone has <0.3% ceiling; "
-            "prioritize Pass G1 (sibling 1x1 fusion), Pass G4 (`--allow-e1` Resize<->Conv1x1), and `--sweep-lg 60`."
+            "delegate algebraic fusion/commutation to `bpu-qat-bc-equiv-opt` and run `enable_hpc=True` + `--sweep-lg 60`."
         )
     else:
         regime = "REGIME_1_SPILL_OR_TRANSPOSE_4D_CONV"
         whole_model_advisory = (
-            "REGIME_1 (4D Conv Spill/Transpose + Graph Passes): Proceed with G1/G2 Graph Passes + "
-            "fine-grained L1M/L2M Block HpcContext (prioritize fanout / warp / high-res sub-blocks) + `--ab-enable-hpc` / `--sweep-lg`."
+            "REGIME_1 (4D Conv Spill/Transpose): Anchor `enable_hpc=True` + `--sweep-lg 60` on warm cache first, "
+            "then evaluate fine-grained L1M/L2M Block HpcContext (`tiling=None` & `tiling=[(1,1)]`) + full-graph LOO ablation."
         )
 
     summary = {
@@ -829,19 +880,25 @@ def cmd_slice(args: argparse.Namespace) -> None:
     print(json.dumps(meta, indent=2, ensure_ascii=False))
 
     if args.verify_convert:
-        conv_m = convert(load(args.out), args.march)
+        sliced_loaded = load(args.out)
+        if getattr(args, "replace_index_type", False) and hasattr(sliced_loaded, "replace_index_tensor_type"):
+            sliced_loaded.replace_index_tensor_type()
+        conv_m = convert(sliced_loaded, args.march)
         conv_fn = conv_m.functions[0]
         conv_fn.remove_io_op(op_types=["Dequantize", "Quantize", "Cast"])
         stats = statistics(conv_m, expand_fusion=False)
         hbtl = [k for k in stats[0] if "hbtl" in k.lower()]
-        if hbtl:
+        forbid_post_convert = bool(getattr(args, "forbid_post_convert_edit", True))
+        if hbtl and not forbid_post_convert:
             eliminate_converted_hbtl_casts(conv_m)
             stats = statistics(conv_m, expand_fusion=False)
             hbtl = [k for k in stats[0] if "hbtl" in k.lower()]
         if hbtl:
             raise RuntimeError(
-                f"Sliced BC failed 0-hbtl check after convert({args.march}): {hbtl}. "
-                f"Hint: widen --begin by 1-2 ops or slice a single cluster (--cluster-idx)."
+                f"Sliced BC failed 0-hbtl check after convert({args.march}): {hbtl} "
+                f"(forbid_post_convert_edit={forbid_post_convert}). "
+                f"Hint: widen --begin by 1-2 ops, slice a single cluster (--cluster-idx), pass --replace-index-type, "
+                f"or resolve pre-convert via `bpu-qat-bc-equiv-opt`."
             )
         print(f"Verified convert({args.march}) + remove_io_op: 0 CPU hbtl ops.")
         if args.out_converted:
@@ -976,6 +1033,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp_slice.add_argument("--io-prefix", default="slice", help="Prefix for sliced IO tensor names (default: slice)")
     sp_slice.add_argument("--out", required=True, help="Output sliced QAT .bc path")
     sp_slice.add_argument("--verify-convert", action="store_true", help="Run convert + remove_io_op + 0-hbtl check")
+    sp_slice.add_argument("--replace-index-type", action="store_true", default=False, help="Run replace_index_tensor_type() before convert() during --verify-convert")
+    sp_slice.add_argument("--forbid-post-convert-edit", dest="forbid_post_convert_edit", action="store_true", default=True, help="Strictly forbid post-convert hbtl cast repair during --verify-convert (default: True)")
+    sp_slice.add_argument("--allow-post-convert-edit", dest="forbid_post_convert_edit", action="store_false", help="Explicit opt-in only: repair post-convert hbtl casts during --verify-convert")
     sp_slice.add_argument("--out-converted", default=None, help="Optional path to save converted slice .bc")
     sp_slice.add_argument("--march", default="nash-p", help="Target BPU march (default: nash-p)")
     sp_slice.set_defaults(func=cmd_slice)

@@ -343,13 +343,45 @@ def _build_variant_bc(
         info["fusions"] = QatBcHpcEditor.inspect_fusions(conv_m)
         return qat_out, conv_out, info
 
-    mem_map = {"L2M": MemorySpace.L2M, "L1M": MemorySpace.L1M, "Auto": MemorySpace.Auto, "Ddr": MemorySpace.Ddr}
-    lay_map = {"Ls16WxC": Layout.Ls16WxC, "LsAny": Layout.LsAny, "LsAllC": Layout.LsAllC, "LsNone": Layout.LsNone}
+    from qat_bc_hpc_editor import build_layout_map, build_memory_space_map
+
+    mem_map = build_memory_space_map()
+    lay_map = build_layout_map()
+
+    def _parse_region_extra(r_cfg: Dict[str, Any]) -> Dict[str, Any]:
+        tiling_raw = r_cfg.get("tiling")
+        tiling_spec = [tuple(pair) for pair in tiling_raw] if tiling_raw else None
+        tiling_by_idx_raw = r_cfg.get("tiling_by_idx") or {}
+        tiling_by_idx = {
+            int(k): ([tuple(pair) for pair in v] if v else None)
+            for k, v in tiling_by_idx_raw.items()
+        }
+        mem_by_idx_raw = r_cfg.get("memory_by_idx") or {}
+        mem_by_idx = {int(k): mem_map[v] for k, v in mem_by_idx_raw.items()}
+        in_lay_by_idx = {int(k): lay_map[v] for k, v in (r_cfg.get("in_layouts_by_idx") or {}).items()}
+        out_lay_by_idx = {int(k): lay_map[v] for k, v in (r_cfg.get("out_layouts_by_idx") or {}).items()}
+        default_lay = r_cfg.get("layout", "Ls16WxC")
+        return {
+            "fusion_type": str(r_cfg.get("fusion_type", "Generic")),
+            "gdn_presplit": r_cfg.get("gdn_presplit"),
+            "gdn_merge": r_cfg.get("gdn_merge"),
+            "in_layout": lay_map[r_cfg.get("in_layout", default_lay)],
+            "out_layout": lay_map[r_cfg.get("out_layout", default_lay)],
+            "in_layouts_by_idx": in_lay_by_idx,
+            "out_layouts_by_idx": out_lay_by_idx,
+            "tiling": tiling_spec,
+            "tiling_output_idx": int(r_cfg.get("tiling_output_idx", 0)),
+            "tiling_by_idx": tiling_by_idx,
+            "memory_by_idx": mem_by_idx,
+            "allow_halo_tiling": bool(r_cfg.get("allow_halo_tiling", False)),
+            "allow_forbidden_ops": bool(r_cfg.get("allow_forbidden_ops", False)),
+        }
 
     boundaries = []
     for r_cfg in variant.get("regions", []):
         ops_now = ed.ops
         warp_set = ed.find_warp_branch_ops(set(ops_now[:-1]))
+        extra = _parse_region_extra(r_cfg)
         if r_cfg.get("block_partition"):
             eligible_idxs = [
                 i
@@ -368,16 +400,12 @@ def _build_variant_bc(
                 cur_idxs = [i for i, o in enumerate(ops_cur[:-1]) if o in b_set and "hpc_indicator" not in o.name]
                 if not cur_idxs:
                     continue
-                tiling_raw = r_cfg.get("tiling")
-                tiling_spec = [tuple(pair) for pair in tiling_raw] if tiling_raw else None
                 spec = HpcRegionSpec(
                     name=f"{r_cfg['name']}_b{b_idx}",
                     op_indices=tuple(cur_idxs),
-                    in_layout=lay_map[r_cfg.get("in_layout", "Ls16WxC")],
-                    out_layout=lay_map[r_cfg.get("out_layout", "Ls16WxC")],
-                    tiling=tiling_spec,
                     memory=mem_map[r_cfg.get("memory", "L1M")],
                     auto_trim_dangling_pre_process=True,
+                    **extra,
                 )
                 b = ed.wrap_region(spec)
                 boundaries.append(b.__dict__)
@@ -392,31 +420,23 @@ def _build_variant_bc(
             ]
             if not idxs:
                 raise RuntimeError("No eligible non-forbidden ops found for mega_hpc region")
-            tiling_raw = r_cfg.get("tiling")
-            tiling_spec = [tuple(pair) for pair in tiling_raw] if tiling_raw else None
             spec = HpcRegionSpec(
                 name=r_cfg["name"],
                 op_indices=tuple(idxs),
-                in_layout=lay_map[r_cfg.get("in_layout", "Ls16WxC")],
-                out_layout=lay_map[r_cfg.get("out_layout", "Ls16WxC")],
-                tiling=tiling_spec,
                 memory=mem_map[r_cfg.get("memory", "L2M")],
                 auto_trim_dangling_pre_process=True,
+                **extra,
             )
             b = ed.wrap_region(spec)
             boundaries.append(b.__dict__)
         else:
-            tiling_raw = r_cfg.get("tiling")
-            tiling_spec = [tuple(pair) for pair in tiling_raw] if tiling_raw else None
             spec = HpcRegionSpec(
                 name=r_cfg["name"],
                 mod_prefixes=tuple(r_cfg.get("mod_prefixes", ())),
-                in_layout=lay_map[r_cfg.get("in_layout", "Ls16WxC")],
-                out_layout=lay_map[r_cfg.get("out_layout", "Ls16WxC")],
-                tiling=tiling_spec,
                 memory=mem_map[r_cfg.get("memory", "L2M")],
                 exclude_ops=("hbir.warp", "hbir.grid_sample", "hbir.softmax"),
                 auto_trim_dangling_pre_process=True,
+                **extra,
             )
             b = ed.wrap_region(spec)
             boundaries.append(b.__dict__)
@@ -449,18 +469,20 @@ def _compile_one_worker(task: Dict[str, Any]) -> Dict[str, Any]:
             ref_hbm_path=task.get("ref_hbm"),
         )
         from hbdk4.compiler import compile as hbdk_compile, load
-        from qat_bc_hpc_editor import inspect_hbm_elf_payload
+        from qat_bc_hpc_editor import capture_compile_remarks, inspect_hbm_elf_payload
 
         conv_m = load(conv_bc)
         cand_enable_hpc = task["variant"].get("enable_hpc", task["enable_hpc"])
         cand_balance = task["variant"].get("balance", task["balance"])
         cand_lg = task["variant"].get("max_layer_group_size", task.get("base_max_layer_group_size"))
+        cand_merge_layer = bool(task["variant"].get("enable_merge_layer", task.get("enable_merge_layer", False)))
+        cand_max_time_fc = task["variant"].get("max_time_per_fc", task.get("max_time_per_fc"))
         compile_kwargs: Dict[str, Any] = {
             "march": task["march"],
             "opt": task["opt"],
             "jobs": task["compile_jobs"],
             "balance": int(cand_balance),
-            "debug": True,
+            "debug": bool(task.get("debug", True)),
             "enable_hpc": bool(cand_enable_hpc),
         }
         if task["input_no_padding"]:
@@ -476,6 +498,10 @@ def _compile_one_worker(task: Dict[str, Any]) -> Dict[str, Any]:
             os.environ["MAX_LAYER_GROUP_SIZE"] = str(int(cand_lg))
         else:
             os.environ.pop("MAX_LAYER_GROUP_SIZE", None)
+        if cand_merge_layer:
+            compile_kwargs["enable_merge_layer"] = True
+        if cand_max_time_fc is not None:
+            compile_kwargs["max_time_per_fc"] = float(cand_max_time_fc)
         if task["variant"].get("max_l2m_size_none"):
             compile_kwargs["max_l2m_size"] = None
         cand_spec_only = bool(task["variant"].get("alloc_l2m_only_for_specified", False))
@@ -497,8 +523,9 @@ def _compile_one_worker(task: Dict[str, Any]) -> Dict[str, Any]:
             )
             if cand_spec_only:
                 l2m_tag += "_specOnly"
+            ml_tag = f"_ml{int(cand_merge_layer)}" if cand_merge_layer else ""
             cand_cache = os.path.join(
-                base_cache, f"ehpc_{int(bool(cand_enable_hpc))}_b{cand_balance}_{lg_tag}_{l2m_tag}"
+                base_cache, f"ehpc_{int(bool(cand_enable_hpc))}_b{cand_balance}_{lg_tag}_{l2m_tag}{ml_tag}"
             )
             os.makedirs(cand_cache, exist_ok=True)
             compile_kwargs["cache_mode"] = "enable"
@@ -511,7 +538,10 @@ def _compile_one_worker(task: Dict[str, Any]) -> Dict[str, Any]:
             scratch_hbm = os.path.join(scratch_dir, os.path.basename(hbm_out))
             try:
                 os.chdir(scratch_dir)
-                hbdk_compile(conv_m, scratch_hbm, **compile_kwargs)
+                _, compiler_remarks = capture_compile_remarks(
+                    lambda: hbdk_compile(conv_m, scratch_hbm, **compile_kwargs),
+                    log_path=log_out,
+                )
             finally:
                 try:
                     os.chdir(prev_cwd)
@@ -528,6 +558,8 @@ def _compile_one_worker(task: Dict[str, Any]) -> Dict[str, Any]:
             "qat_bc": qat_bc,
             "conv_bc": conv_bc,
             "hbm": hbm_out,
+            "compile_log": log_out,
+            "compiler_remarks": compiler_remarks,
             "sha256": digest,
             "hbm_bytes": hbm_sz,
             "hbm_mib": round(hbm_sz / 1048576.0, 2),
@@ -749,9 +781,24 @@ def build_pruned_candidates(args: argparse.Namespace) -> List[Dict[str, Any]]:
     )
     has_e1_hits = opps["g4_resize_conv1x1_count"] > 0
 
-    candidates: List[Dict[str, Any]] = [
-        {"name": "00_base", "kind": "base"},
-    ]
+    lg_values: List[int] = []
+    if args.include_lg60:
+        lg_values.append(60)
+    if args.sweep_lg:
+        for tok in args.sweep_lg.split(","):
+            if tok.strip():
+                v = int(tok.strip())
+                if v not in lg_values:
+                    lg_values.append(v)
+
+    use_prebuilt_base = bool(getattr(args, "baseline_hbm", None) and os.path.isfile(args.baseline_hbm))
+    # When sweeping lg (e.g. --sweep-lg 60), anchor manual HpcContext candidates on the target lg bucket
+    # by default instead of cold-compiling an extra default-lg HpcContext set (unless --keep-default-lg-hpc).
+    defer_hpc_to_sweep_lg = bool(lg_values and not getattr(args, "keep_default_lg_hpc", False))
+
+    candidates: List[Dict[str, Any]] = []
+    if not use_prebuilt_base:
+        candidates.append({"name": "00_base", "kind": "base"})
     if args.ab_enable_hpc:
         flipped = not args.enable_hpc
         candidates.append({
@@ -772,7 +819,7 @@ def build_pruned_candidates(args: argparse.Namespace) -> List[Dict[str, Any]]:
 
     # Only apply whole-graph `all_non_forbidden` / `block_partition` NHWC when `.bc` is a pure 4D Conv slice/backbone
     # (for mixed Transformer+Conv full models, subregion recipes are applied via `--split-group` or `apply_full_recipe.py`).
-    if conv_cnt > 0 and not has_transformer_or_linear:
+    if conv_cnt > 0 and not has_transformer_or_linear and not defer_hpc_to_sweep_lg:
         if conv_cnt <= 16:
             candidates.append({
                 "name": f"02_nhwc_hpc_{adaptive_mem.lower()}",
@@ -782,9 +829,10 @@ def build_pruned_candidates(args: argparse.Namespace) -> List[Dict[str, Any]]:
                 "regions": [{"name": "mega_hpc", "all_non_forbidden": True, "memory": adaptive_mem}],
             })
             if adaptive_mem != "L1M":
-                # Empirical V1 (1204T1): under `tiling=None`, `MemorySpace.L1M` and `L2M` compile to
-                # byte-identical HBMs (silent ignore). Bind non-splitting sentinel `tiling=[(1, 1)]`
-                # so HBDK4 genuinely activates `Ls16WxC` + Tier-1 `MemorySpace.L1M` differentiation.
+                # Empirical V1 (1204T1) + Gap 2-③: under `tiling=None`, `MemorySpace.L1M` and `L2M`
+                # compile to byte-identical HBMs. Bind non-splitting sentinel `tiling=[(1, 1)]` with
+                # `in_layout="LsAny"` (inherits upstream native layout without extra entry trans_layout)
+                # and `out_layout="Ls16WxC"` so HBDK4 genuinely activates Tier-1 L1M differentiation.
                 candidates.append({
                     "name": "02b_nhwc_hpc_l1m_t11",
                     "kind": "hpc",
@@ -794,6 +842,8 @@ def build_pruned_candidates(args: argparse.Namespace) -> List[Dict[str, Any]]:
                         "name": "block_hpc_l1m",
                         "block_partition": True,
                         "max_convs_per_block": min(args.max_convs_per_block, 8),
+                        "in_layout": "LsAny",
+                        "out_layout": "Ls16WxC",
                         "tiling": [(1, 1)],
                         "memory": "L1M",
                     }],
@@ -813,7 +863,7 @@ def build_pruned_candidates(args: argparse.Namespace) -> List[Dict[str, Any]]:
                 }],
             })
             if adaptive_mem != "L1M":
-                # Activate Tier-1 8 MiB L1M fine-grained block residency via non-splitting `tiling=[(1, 1)]`
+                # Activate Tier-1 8 MiB L1M fine-grained block residency via `tiling=[(1, 1)]` + `in_layout="LsAny"`
                 candidates.append({
                     "name": "02b_nhwc_block_hpc_l1m_t11",
                     "kind": "hpc",
@@ -823,6 +873,8 @@ def build_pruned_candidates(args: argparse.Namespace) -> List[Dict[str, Any]]:
                         "name": "block_hpc_l1m",
                         "block_partition": True,
                         "max_convs_per_block": min(args.max_convs_per_block, 8),
+                        "in_layout": "LsAny",
+                        "out_layout": "Ls16WxC",
                         "tiling": [(1, 1)],
                         "memory": "L1M",
                     }],
@@ -849,23 +901,16 @@ def build_pruned_candidates(args: argparse.Namespace) -> List[Dict[str, Any]]:
             {"name": f"stage_{j}", "mod_prefixes": [p.strip() for p in grp if p.strip()], "memory": adaptive_mem}
             for j, grp in enumerate(groups)
         ]
-        candidates.append({
+        cand_split: Dict[str, Any] = {
             "name": f"04_split_{idx}",
             "kind": "hpc",
             "nhwc": True,
             "e0_graph_passes": bool(args.enable_graph_passes and has_e0_graph_hits),
             "regions": regions,
-        })
-
-    lg_values: List[int] = []
-    if args.include_lg60:
-        lg_values.append(60)
-    if args.sweep_lg:
-        for tok in args.sweep_lg.split(","):
-            if tok.strip():
-                v = int(tok.strip())
-                if v not in lg_values:
-                    lg_values.append(v)
+        }
+        if defer_hpc_to_sweep_lg:
+            cand_split["max_layer_group_size"] = lg_values[0]
+        candidates.append(cand_split)
 
     for lg_v in lg_values:
         if args.max_layer_group_size is not None and lg_v == args.max_layer_group_size:
@@ -876,7 +921,7 @@ def build_pruned_candidates(args: argparse.Namespace) -> List[Dict[str, Any]]:
             "e0_graph_passes": bool(args.enable_graph_passes and has_e0_graph_hits),
             "max_layer_group_size": lg_v,
         })
-        if args.include_hpc_lg_synergy and conv_cnt > 0 and not has_transformer_or_linear:
+        if (args.include_hpc_lg_synergy or defer_hpc_to_sweep_lg) and conv_cnt > 0 and not has_transformer_or_linear:
             hpc_regions = (
                 [{"name": "mega_hpc", "all_non_forbidden": True, "memory": adaptive_mem}]
                 if conv_cnt <= 16
@@ -906,6 +951,8 @@ def build_pruned_candidates(args: argparse.Namespace) -> List[Dict[str, Any]]:
                         "name": "block_hpc_l1m",
                         "block_partition": True,
                         "max_convs_per_block": min(args.max_convs_per_block, 8),
+                        "in_layout": "LsAny",
+                        "out_layout": "Ls16WxC",
                         "tiling": [(1, 1)],
                         "memory": "L1M",
                     }],
@@ -939,6 +986,62 @@ def build_pruned_candidates(args: argparse.Namespace) -> List[Dict[str, Any]]:
                             "balance": bal_v,
                         })
 
+    # Optional L1M Occupancy prescription closed-loop (`l1m_occupancy_analyzer.py` JSON output)
+    l1m_presc_path = getattr(args, "l1m_prescription", None)
+    if l1m_presc_path and os.path.isfile(l1m_presc_path):
+        with open(l1m_presc_path, "r", encoding="utf-8") as pf:
+            presc_doc = json.load(pf)
+        rx_items = presc_doc.get("prescriptions") or presc_doc.get("candidates") or []
+        rx_regions: List[Dict[str, Any]] = []
+        for idx_rx, rx in enumerate(rx_items[:4]):
+            cat = str(rx.get("category") or rx.get("diagnosis") or "").upper()
+            prefixes = rx.get("mod_prefixes") or ([rx["mod_prefix"]] if rx.get("mod_prefix") else [])
+            if not prefixes:
+                continue
+            if "NO_HALO" in cat or "BYPASS" in cat:
+                n_new = int(rx.get("recommended_tiling_n", rx.get("tiling_n_new", 1)))
+                tiling_rx = [(1, max(1, n_new))]
+                rx_regions.append({
+                    "name": f"l1m_rx_{idx_rx}",
+                    "mod_prefixes": prefixes,
+                    "in_layout": "LsAny",
+                    "out_layout": "Ls16WxC",
+                    "tiling": tiling_rx,
+                    "memory": "L1M",
+                })
+            elif "SHORT_CHAIN" in cat:
+                rx_regions.append({
+                    "name": f"l1m_rx_{idx_rx}",
+                    "mod_prefixes": prefixes,
+                    "in_layout": "LsAny",
+                    "out_layout": "Ls16WxC",
+                    "tiling": [(1, 1)],
+                    "memory": "L1M",
+                })
+        if rx_regions:
+            rx_cand: Dict[str, Any] = {
+                "name": "04b_l1m_prescription",
+                "kind": "hpc",
+                "nhwc": True,
+                "e0_graph_passes": bool(args.enable_graph_passes and has_e0_graph_hits),
+                "regions": rx_regions,
+            }
+            if lg_values:
+                rx_cand["max_layer_group_size"] = lg_values[0]
+            candidates.append(rx_cand)
+
+    if getattr(args, "enable_merge_layer", False):
+        ml_cand: Dict[str, Any] = {
+            "name": "06m_merge_layer",
+            "kind": "graph_passes_only" if (args.enable_graph_passes and has_e0_graph_hits) else "base",
+            "e0_graph_passes": bool(args.enable_graph_passes and has_e0_graph_hits),
+            "enable_merge_layer": True,
+        }
+        if lg_values:
+            ml_cand["max_layer_group_size"] = lg_values[0]
+            ml_cand["name"] = f"06m_merge_layer_lg{lg_values[0]}"
+        candidates.append(ml_cand)
+
     if getattr(args, "include_l2m_spec_only", False):
         spec_only_cand: Dict[str, Any] = {
             "name": "07a_l2m_spec_only",
@@ -964,12 +1067,12 @@ def build_pruned_candidates(args: argparse.Namespace) -> List[Dict[str, Any]]:
     return candidates
 
 
-def _task_cache_bucket(task: Dict[str, Any]) -> Tuple[bool, int, Optional[int], Any, bool]:
+def _task_cache_bucket(task: Dict[str, Any]) -> Tuple[bool, int, Optional[int], Any, bool, bool]:
     """Return the HBDK compile-cache bucket key for a candidate task.
 
     Candidates sharing the exact same `(enable_hpc, balance, max_layer_group_size,
-    effective_l2m, alloc_l2m_only_for_specified)` share unmodified Layer Group cache
-    entries (empirical 1204T1: 4.9x compile speedup — 38 min warm vs 185+ min cold).
+    effective_l2m, alloc_l2m_only_for_specified, enable_merge_layer)` share unmodified
+    Layer Group cache entries (empirical 1204T1: 4.9x compile speedup — 38 min warm vs 185+ min cold).
     """
     var = task["variant"]
     cand_ehpc = bool(var.get("enable_hpc", task["enable_hpc"]))
@@ -977,7 +1080,8 @@ def _task_cache_bucket(task: Dict[str, Any]) -> Tuple[bool, int, Optional[int], 
     cand_lg = var.get("max_layer_group_size", task.get("base_max_layer_group_size"))
     cand_l2m = None if var.get("max_l2m_size_none") else task["max_l2m_bytes"]
     cand_spec_only = bool(var.get("alloc_l2m_only_for_specified", False))
-    return (cand_ehpc, cand_bal, cand_lg, cand_l2m, cand_spec_only)
+    cand_ml = bool(var.get("enable_merge_layer", task.get("enable_merge_layer", False)))
+    return (cand_ehpc, cand_bal, cand_lg, cand_l2m, cand_spec_only, cand_ml)
 
 
 def split_warm_cache_primers(
@@ -991,7 +1095,7 @@ def split_warm_cache_primers(
     cache cleanly without cold-cache race contention, so all remaining candidates
     in that bucket compile on a warm cache.
     """
-    by_bucket: Dict[Tuple[bool, int, Optional[int], Any, bool], List[Dict[str, Any]]] = collections.defaultdict(list)
+    by_bucket: Dict[Tuple[bool, int, Optional[int], Any, bool, bool], List[Dict[str, Any]]] = collections.defaultdict(list)
     for t in tasks:
         by_bucket[_task_cache_bucket(t)].append(t)
 
@@ -1012,9 +1116,28 @@ def split_warm_cache_primers(
     return primers, warm_rest
 
 
+def resolve_compile_debug_flag(debug_arg: Optional[bool], ref_hbm_path: Optional[str]) -> bool:
+    """Determine `hbdk4.compiler.compile(..., debug=...)` mode.
+
+    If user explicitly passed `--debug` or `--no-debug`, honor it verbatim;
+    otherwise auto-match `--ref-hbm`'s `.horizon.debug_info` presence (falling
+    back to `True` when no `--ref-hbm` is given).
+    """
+    if debug_arg is not None:
+        return bool(debug_arg)
+    if ref_hbm_path and os.path.isfile(ref_hbm_path):
+        from qat_bc_graph_passes import inspect_hbm_elf_payload
+
+        elf = inspect_hbm_elf_payload(ref_hbm_path)
+        dbg_b = elf.get("debug_info_bytes")
+        if dbg_b is not None:
+            return int(dbg_b) > 0
+    return True
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        description="v3.4 Fast pruned HpcContext search with baseline L2M lock, warm-cache priming & multi-seed Bit-Exact board gate."
+        description="v3.6 Fast pruned HpcContext search with baseline L2M lock, warm-cache priming, compiler remark observability, L1M prescription closed-loop & multi-seed Bit-Exact board gate."
     )
     ap.add_argument("--bc", required=True, help="Input sliced (or full) QAT .bc path")
     ap.add_argument("--out-dir", required=True, help="Working & output directory")
@@ -1027,13 +1150,16 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--enable-hpc", dest="enable_hpc", action="store_true", default=True)
     ap.add_argument("--disable-hpc", dest="enable_hpc", action="store_false")
     ap.add_argument("--ab-enable-hpc", action="store_true", help="Also test flipping enable_hpc (True <-> False)")
-    ap.add_argument("--ref-hbm", default=None, help="Optional reference deployment .hbm for exact per-port IO alignment & baseline L2M lock")
+    ap.add_argument("--ref-hbm", default=None, help="Optional reference deployment .hbm for exact per-port IO alignment, debug parity & baseline L2M lock")
+    ap.add_argument("--baseline-hbm", default=None, help="Optional prebuilt same-version baseline .hbm to skip recompiling 00_base and use directly as on-board 3-seed Bit-Exact reference")
+    ap.add_argument("--debug", dest="debug", action="store_true", default=None, help="Force hbdk4.compile(..., debug=True) (default: auto-match --ref-hbm, else True)")
+    ap.add_argument("--no-debug", dest="debug", action="store_false", help="Force hbdk4.compile(..., debug=False) to match production stripped HBMs")
     ap.add_argument("--cache-dir", default=None, help="Optional HBDK compile cache directory (`cache_mode='enable'`)")
     ap.add_argument("--warm-cache-first", dest="warm_cache_first", action="store_true", default=True, help="Prime one candidate per cache bucket before running sibling candidates on warm cache (default: True when --cache-dir is set)")
     ap.add_argument("--no-warm-cache-first", dest="warm_cache_first", action="store_false", help="Disable warm-cache-first two-phase scheduling")
-    ap.add_argument("--enable-graph-passes", dest="enable_graph_passes", action="store_true", default=True, help="Enable E0 Graph Passes G1+G2+G3 (default: True)")
+    ap.add_argument("--enable-graph-passes", dest="enable_graph_passes", action="store_true", default=False, help="Legacy opt-in: run built-in E0 Graph Passes G1+G2 (default: False; algebraic equivalence is owned by `bpu-qat-bc-equiv-opt`)")
     ap.add_argument("--disable-graph-passes", dest="enable_graph_passes", action="store_false")
-    ap.add_argument("--allow-e1", action="store_true", default=False, help="Also evaluate E1 mathematical passes (Pass G4 Resize2d<->1x1Conv) with cosine gate")
+    ap.add_argument("--allow-e1", action="store_true", default=False, help="Legacy opt-in: evaluate E1 mathematical passes (Pass G4 Resize2d<->1x1Conv) with cosine gate (prefer `bpu-qat-bc-equiv-opt` post-E0 `ako/e1-opt` branch)")
     ap.add_argument("--e1-min-cos", type=float, default=0.999, help="Minimum per-output cosine similarity for --allow-e1 candidates (default: 0.999)")
     ap.add_argument("--max-convs-per-block", type=int, default=12, help="Max Conv2d ops per L1M HpcContext sub-block when conv_cnt > 16 (default: 12)")
     ap.add_argument("--include-mega-hpc", action="store_true", help="Also compile monolithic mega_hpc even when conv_cnt > 16")
@@ -1045,8 +1171,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-layer-group-size", type=int, default=None, help="Baseline max_layer_group_size (e.g. 60 when starting from an lg60 baseline)")
     ap.add_argument("--include-lg60", action="store_true", help="Also test top-level max_layer_group_size=60 synergy")
     ap.add_argument("--include-hpc-lg-synergy", action="store_true", help="Also test manual HpcContext + sweep-lg combined candidates (`05c_nhwc_hpc_*_lg*`)")
+    ap.add_argument("--keep-default-lg-hpc", action="store_true", default=False, help="When --sweep-lg is set, also compile default-lg manual HpcContext candidates (default: False to avoid extra cold bucket)")
     ap.add_argument("--sweep-lg", default=None, help="Comma-separated top-level max_layer_group_size values (recommend single value '60')")
     ap.add_argument("--sweep-balance", default=None, help="Comma-separated balance values to test (e.g. '2')")
+    ap.add_argument("--enable-merge-layer", action="store_true", default=False, help="Explicit opt-in: also test hbdk4.compile(..., enable_merge_layer=True) in isolated cache bucket")
+    ap.add_argument("--max-time-per-fc", type=float, default=None, help="Optional hbdk4.compile(..., max_time_per_fc=...) cap in us")
+    ap.add_argument("--l1m-prescription", default=None, help="Optional JSON output from `l1m_occupancy_analyzer.py` / `scan_and_slice_bc.py analyze-l1m` to auto-generate targeted L1M HpcContext candidates")
     ap.add_argument("--include-l2m-none", action="store_true", default=False, help="Explicit opt-in only: test top-level max_l2m_size=None (disabled by default to lock L2M to baseline)")
     ap.add_argument("--include-l2m-spec-only", action="store_true", default=False, help="Explicit opt-in only: test alloc_l2m_only_for_specified=True (disabled by default; no L2M compile search unless explicitly requested)")
     ap.add_argument("--print-l2m-search-report", action="store_true", default=False, help="Explicit opt-in only: pass print_l2m_search_report=True to hbdk4.compile() (disabled by default)")
@@ -1073,6 +1203,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         args.max_l2m_mb = float(ref_info.get("l2m_mib", 0.0))
         print(f"[l2m-lock] Auto-locked --max-l2m-mb={args.max_l2m_mb:g} MiB from --ref-hbm ({args.ref_hbm})")
 
+    eff_debug = resolve_compile_debug_flag(args.debug, args.ref_hbm)
     candidates = build_pruned_candidates(args)
     max_l2m_bytes = int(args.max_l2m_mb * 1024 * 1024) if args.max_l2m_mb is not None else None
 
@@ -1091,10 +1222,13 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             "opt": args.opt,
             "balance": args.balance,
             "enable_hpc": args.enable_hpc,
+            "debug": eff_debug,
             "input_no_padding": args.input_no_padding,
             "output_no_padding": args.output_no_padding,
             "max_l2m_bytes": max_l2m_bytes,
             "base_max_layer_group_size": args.max_layer_group_size,
+            "enable_merge_layer": False,
+            "max_time_per_fc": args.max_time_per_fc,
             "print_l2m_search_report": bool(args.print_l2m_search_report),
             "compile_jobs": eff_jobs,
             "ref_hbm": args.ref_hbm,
@@ -1105,6 +1239,32 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     os.makedirs(os.path.join(args.out_dir, "builds"), exist_ok=True)
 
     compiled: List[Dict[str, Any]] = []
+    if args.baseline_hbm:
+        if not os.path.isfile(args.baseline_hbm):
+            raise FileNotFoundError(f"--baseline-hbm not found: {args.baseline_hbm}")
+        from qat_bc_graph_passes import inspect_hbm_elf_payload
+
+        b_abs = os.path.abspath(args.baseline_hbm)
+        b_elf = inspect_hbm_elf_payload(b_abs)
+        b_sha = sha256_file(b_abs)
+        compiled.append({
+            "name": "00_base",
+            "ok": True,
+            "prebuilt_baseline": True,
+            "qat_bc": os.path.abspath(args.bc),
+            "conv_bc": None,
+            "hbm": b_abs,
+            "sha256": b_sha,
+            "hbm_bytes": b_elf["total_bytes"],
+            "hbm_mib": round(b_elf["total_bytes"] / 1048576.0, 2),
+            "acu_payload_mib": b_elf.get("acu_payload_mib"),
+            "debug_info_mib": b_elf.get("debug_info_mib"),
+            "compile_sec": 0.0,
+            "compile_kwargs": {"prebuilt_baseline_hbm": b_abs},
+            "info": {"name": "00_base", "kind": "base", "prebuilt_baseline": True},
+            "variant": {"name": "00_base", "kind": "base"},
+        })
+        print(f"[baseline-reuse] Reusing prebuilt 00_base HBM -> {b_abs} (sha256={b_sha[:12]}, {b_elf['total_mib']:.2f} MiB)")
 
     def _run_batch(batch: Sequence[Dict[str, Any]], phase_label: str) -> None:
         if not batch:
@@ -1135,12 +1295,25 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     if base_item:
         base_sz = max(base_item["hbm_bytes"], 1)
         base_pay = base_item.get("acu_payload_mib")
+        base_det = (base_item.get("compiler_remarks") or {}).get("detected_counts") or {}
         for item in compiled:
             if item["ok"]:
                 item["hbm_size_delta_pct"] = round(100.0 * (item["hbm_bytes"] - base_sz) / base_sz, 2)
                 cand_pay = item.get("acu_payload_mib")
                 if base_pay and cand_pay is not None:
                     item["acu_payload_delta_pct"] = round(100.0 * (cand_pay - base_pay) / max(base_pay, 1e-6), 2)
+                cand_det = (item.get("compiler_remarks") or {}).get("detected_counts") or {}
+                if base_det:
+                    auto_delta = {
+                        k: cand_det.get(k, 0) - base_det.get(k, 0)
+                        for k in sorted(set(base_det) | set(cand_det))
+                        if cand_det.get(k, 0) != base_det.get(k, 0)
+                    }
+                    item["auto_hpc_delta"] = auto_delta
+                    if any(v < 0 for k, v in auto_delta.items() if k in ("flash_attention", "sdpa", "gqa")):
+                        print(
+                            f"  [WARN][{item['name']}] Auto-HPC attention fusion count DROPPED vs 00_base: {auto_delta}"
+                        )
 
     sha_to_rep: Dict[str, str] = {}
     unique_to_bench: List[Dict[str, Any]] = []
@@ -1297,8 +1470,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
     best_qat = os.path.join(args.out_dir, "best_qat.bc")
     best_conv = os.path.join(args.out_dir, "best_conv_rm.bc")
-    shutil.copy2(best["qat_bc"], best_qat)
-    shutil.copy2(best["conv_bc"], best_conv)
+    if best.get("qat_bc") and os.path.isfile(best["qat_bc"]):
+        shutil.copy2(best["qat_bc"], best_qat)
+    if best.get("conv_bc") and os.path.isfile(best["conv_bc"]):
+        shutil.copy2(best["conv_bc"], best_conv)
 
     # Independent per-lever attribution (prevents attributing lg60/scheduler wins to manual HpcContext!)
     hpc_valid = [x for x in valid if x["variant"].get("kind") == "hpc"]

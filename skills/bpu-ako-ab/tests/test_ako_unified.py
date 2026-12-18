@@ -141,6 +141,15 @@ class TestAkoUnifiedBackends(unittest.TestCase):
             rec = _read_json(os.path.join(ws, "solution", "qat_bc_recipe.json"))
             self.assertEqual(len(rec["regions"]), 1)
             self.assertEqual(rec["regions"][0]["memory_space"], "L1M")
+            self.assertEqual(rec["regions"][0]["in_layout"], "LsAny")
+            self.assertEqual(rec["regions"][0]["out_layout"], "Ls16WxC")
+            self.assertEqual(rec["regions"][0]["tiling"], [[1, 1]])
+
+            # Verify solution/build.py template forwards v3.6 compile flags & captures compiler_remarks
+            with open(os.path.join(ws, "solution", "build.py"), encoding="utf-8") as bfh:
+                build_py_txt = bfh.read()
+            for tok in ("--enable-merge-layer", "--max-time-per-fc", "--no-debug", "compiler_remarks"):
+                self.assertIn(tok, build_py_txt)
 
             # Run baseline and iter-1 via bench.sh --mock-board and verify check_gates.py -> E0 CANDIDATE
             env_base = dict(os.environ, AKO_MOCK_LAT_US="200.0", AKO_MOCK_SPREAD_US="1.0")
@@ -206,6 +215,26 @@ class TestAkoUnifiedBackends(unittest.TestCase):
             )
             self.assertFalse(json.loads(trunk_eq_raw).get("allow_e1_commute", False))
 
+            # Verify Deliverable B 8-section summary HTML generator (zero external CDN links)
+            sum_html = os.path.join(tmp, "demo_ako_summary_report.html")
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    os.path.join(SCRIPTS_DIR, "build_ako_summary_report.py"),
+                    "--workspace", ws,
+                    "--deliverable-a-href", "demo_all_in_one.html",
+                    "--out-html", sum_html,
+                ],
+                check=True,
+            )
+            with open(sum_html, encoding="utf-8") as fh:
+                doc_txt = fh.read()
+            for sec_id in ("sec1", "sec2", "sec3", "sec4", "sec5", "sec6", "sec7", "sec8"):
+                self.assertIn(f'id="{sec_id}"', doc_txt)
+            self.assertIn("demo_all_in_one.html", doc_txt)
+            self.assertNotIn("https://cdn.", doc_txt)
+
     def test_decoupled_equiv_scan_steps_and_e0_bitwise_gate(self):
         import ako_unified_driver as aud
         import check_gates as cg
@@ -247,10 +276,31 @@ class TestAkoUnifiedBackends(unittest.TestCase):
         )
         hpc_steps = [s for s in steps_opt_in if s["levels"] == ["BC_HPC"]]
         self.assertEqual(hpc_steps[0]["recipe"]["regions"][0]["memory_space"], "L1M")
+        self.assertEqual(hpc_steps[0]["recipe"]["regions"][0]["in_layout"], "LsAny")
+        self.assertEqual(hpc_steps[0]["recipe"]["regions"][0]["tiling"], [[1, 1]])
         self.assertEqual(
             [s["name"] for s in steps_opt_in if s["name"].startswith("lock_l2m_quota_")],
             ["lock_l2m_quota_12m"],
         )
+
+        # Law 7 BARRIER_RISK_OVERLAP deprioritization & fine block_partition (<=8 convs)
+        steps_barrier = aud.generate_candidates_from_scan(
+            scan_doc={
+                "regime": "REGIME_1",
+                "candidates": [
+                    {"mod_prefix": "net.overlap_heavy", "conv2d": 10, "flags": ["BARRIER_RISK_OVERLAP"]},
+                    {"mod_prefix": "net.clean_stage", "conv2d": 6, "flags": []},
+                ],
+            },
+            base_compile_opts={"opt": 2},
+            whole_chip_l2m_mb=24.0,
+        )
+        hpc_b = [s for s in steps_barrier if s["levels"] == ["BC_HPC"]]
+        self.assertEqual(len(hpc_b), 2)
+        self.assertEqual(hpc_b[0]["recipe"]["regions"][0]["prefix"], "net.clean_stage")
+        self.assertEqual(hpc_b[1]["recipe"]["regions"][1]["prefix"], "net.overlap_heavy")
+        self.assertTrue(hpc_b[1]["recipe"]["regions"][1]["block_partition"])
+        self.assertEqual(hpc_b[1]["recipe"]["regions"][1]["max_convs_per_block"], 8)
 
         base_r = {
             "seed": "101", "compiled": True, "correct": True,

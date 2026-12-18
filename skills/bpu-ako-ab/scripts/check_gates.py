@@ -145,7 +145,7 @@ def manifest_paths(root):
     """Files covered by MANIFEST.sha256: every regular file under shared/ plus scripts/bench.sh."""
     rels = []
     shared = os.path.join(root, "shared")
-    for dirpath, dirnames, filenames in os.walk(shared):
+    for dirpath, dirnames, filenames in os.walk(shared, followlinks=True):
         dirnames[:] = sorted(d for d in dirnames if d not in ("__pycache__",))
         for f in sorted(filenames):
             if f == "MANIFEST.sha256":

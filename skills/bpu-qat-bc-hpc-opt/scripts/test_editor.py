@@ -388,11 +388,16 @@ def test_v34_l1m_analyzer_and_streamlined_search(sample_bc: str) -> None:
         assert rep["schema_version"] == "3.2"
         assert rep["l2m_quota_audit"]["compliant"]
 
-    # 5. CLI defaults: baseline L2M locked (no L2M search flags by default), enable_hpc=True, warm_cache_first=True
+    # 5. CLI defaults (v3.6): decoupled --enable-graph-passes=False, baseline L2M locked, enable_hpc=True, warm_cache_first=True
     sp = build_search_parser()
-    s_args = sp.parse_args(["--bc", sample_bc, "--out-dir", "/tmp/v34_test_out", "--max-l2m-mb", "12", "--sweep-lg", "60"])
+    s_args = sp.parse_args(["--bc", sample_bc, "--out-dir", "/tmp/v36_test_out", "--max-l2m-mb", "12", "--sweep-lg", "60"])
+    assert s_args.enable_graph_passes is False, "v3.6: algebraic passes belong to bpu-qat-bc-equiv-opt"
     assert s_args.enable_hpc is True
     assert s_args.warm_cache_first is True
+    assert s_args.keep_default_lg_hpc is False
+    assert s_args.enable_merge_layer is False
+    assert s_args.max_time_per_fc is None
+    assert s_args.l1m_prescription is None
     assert s_args.include_l2m_none is False
     assert s_args.include_l2m_spec_only is False
     assert s_args.print_l2m_search_report is False
@@ -400,14 +405,32 @@ def test_v34_l1m_analyzer_and_streamlined_search(sample_bc: str) -> None:
     cands_default = build_pruned_candidates(s_args)
     assert all(not c.get("max_l2m_size_none") for c in cands_default), "Default search must not vary max_l2m_size"
     assert all(not c.get("alloc_l2m_only_for_specified") for c in cands_default), "Default search must not enable specOnly"
-    # Verify L1M candidate uses non-splitting tiling=[(1,1)] when adaptive_mem != L1M
+    # With --sweep-lg 60, manual HpcContext candidates defer onto lg=60 bucket (no duplicate default-lg 02_* bucket)
+    assert not any(c["name"].startswith("02_") for c in cands_default), cands_default
     l1m_cands = [c for c in cands_default if "l1m_t11" in c["name"]]
     if l1m_cands:
+        assert l1m_cands[0]["max_layer_group_size"] == 60, l1m_cands[0]
         assert l1m_cands[0]["regions"][0].get("tiling") == [(1, 1)], l1m_cands[0]
+        assert l1m_cands[0]["regions"][0].get("in_layout") == "LsAny", l1m_cands[0]
+        assert l1m_cands[0]["regions"][0].get("out_layout") == "Ls16WxC", l1m_cands[0]
+
+    # Prebuilt --baseline-hbm skips 00_base compilation
+    with tempfile.NamedTemporaryFile(suffix=".hbm", delete=False) as tf_base:
+        tf_base.write(b"fake_hbm")
+        fake_base = tf_base.name
+    try:
+        s_args_reuse = sp.parse_args([
+            "--bc", sample_bc, "--out-dir", "/tmp/v35_test_out", "--max-l2m-mb", "12",
+            "--sweep-lg", "60", "--baseline-hbm", fake_base,
+        ])
+        cands_reuse = build_pruned_candidates(s_args_reuse)
+        assert not any(c["name"] == "00_base" for c in cands_reuse), cands_reuse
+    finally:
+        os.remove(fake_base)
 
     # Opt-in L2M spec-only flag adds candidate only when explicitly specified
     s_args_opt = sp.parse_args([
-        "--bc", sample_bc, "--out-dir", "/tmp/v34_test_out", "--max-l2m-mb", "12",
+        "--bc", sample_bc, "--out-dir", "/tmp/v35_test_out", "--max-l2m-mb", "12",
         "--sweep-lg", "60", "--include-l2m-spec-only",
     ])
     cands_opt = build_pruned_candidates(s_args_opt)
@@ -425,20 +448,29 @@ def test_v34_l1m_analyzer_and_streamlined_search(sample_bc: str) -> None:
     assert [t["variant"]["name"] for t in primers] == ["00_base", "05_e0_lg60"], primers
     assert [t["variant"]["name"] for t in warm_rest] == ["02_hpc_a", "02b_hpc_b", "05c_hpc_lg60"], warm_rest
 
-    # 7. apply_full_recipe CLI defaults: forbid post-convert edit, baseline L2M lock, opt-in flags False
+    # 7. apply_full_recipe & scan_and_slice_bc CLI defaults: forbid post-convert edit, baseline L2M lock, loo-ablate
     ap_apply = build_apply_parser()
     a_args = ap_apply.parse_args(["apply", "--bc", sample_bc, "--recipe", "r.json", "--out-qat", "o.bc"])
     assert a_args.forbid_post_convert_edit is True
     assert a_args.enable_hpc is True
+    assert a_args.enable_graph_passes is False
+    assert a_args.debug is None
     assert a_args.max_l2m_size_none is False
     assert a_args.alloc_l2m_only_for_specified is False
     assert a_args.print_l2m_search_report is False
+    loo_args = ap_apply.parse_args(["loo-ablate", "--bc", sample_bc, "--recipe", "r.json", "--out-dir", "/tmp/loo"])
+    assert loo_args.forbid_post_convert_edit is True
+
+    from scan_and_slice_bc import build_parser as build_scan_parser
+
+    sl_args = build_scan_parser().parse_args(["slice", "--bc", sample_bc, "--begin", "0", "--end", "10", "--out", "s.bc"])
+    assert sl_args.forbid_post_convert_edit is True
 
     # 8. Confirm deprecated stage_hbo_pipeline.py is removed from skill scripts
     assert not os.path.exists(os.path.join(SCRIPT_DIR, "stage_hbo_pipeline.py")), (
-        "stage_hbo_pipeline.py should be removed from v3.4 default skill scripts"
+        "stage_hbo_pipeline.py should be removed from default skill scripts"
     )
-    print("[test_v34_l1m_analyzer_and_streamlined_search] PASS (L1M router + baseline L2M lock + warm-cache priming + tiling=[(1,1)] + no .hbo)")
+    print("[test_v34_l1m_analyzer_and_streamlined_search] PASS (v3.5 decoupled defaults + L2M lock + lg60 bucket + baseline reuse + no .hbo)")
 
 
 def test_l2m_buffer_reuse_and_marginal_quota_sim() -> None:
@@ -584,6 +616,183 @@ def test_v34_3d_token_generic_guard(token3d_bc: str) -> None:
     print(f"[test_v34_3d_token_generic_guard] PASS (blocked Generic wrap on 3D token region '{first_mod}')")
 
 
+def test_v35_delta_fallback_loo_and_auto_warning(sample_bc: str) -> None:
+    """Verify v3.5 debug=False delta hwperf-log fallback, LOO ablation planner, and MemorySpace.Auto warning."""
+    import warnings as _warnings
+    from apply_full_recipe import _extract_module_union, plan_loo_ablation_variants
+
+    # 1. debug=False perf JSON (`details: []`) auto-falls back to sibling hwperf log for 7-unit busy delta
+    with tempfile.TemporaryDirectory(dir="/tmp") as td:
+        perf_p = os.path.join(td, "model.json")
+        log_p = os.path.join(td, "r1_hwperf.core_0.log")
+        with open(perf_p, "w", encoding="utf-8") as fh:
+            json.dump({"perf": {"latency (us)": 100.0}, "details": []}, fh)
+        with open(log_p, "w", encoding="utf-8") as fh:
+            fh.write(
+                "ReportJobId130 1000\n"
+                "Load0Start 1000\nLoad0End 31000\n"
+                "Tae0Start 11000\nTae0End 91000\n"
+                "Vpu0Start 51000\nVpu0End 101000\n"
+            )
+        tot_us, mods, units, src = _extract_module_union(perf_p, depth=3)
+        assert abs(tot_us - 100.0) < 1e-2, (tot_us, src)
+        assert mods == {}
+        assert "hwperf_log_fallback" in src, src
+        assert abs(units["LOAD"] - 30.0) < 0.1, units
+        assert abs(units["TAE"] - 80.0) < 0.1, units
+        assert abs(units["VPU"] - 50.0) < 0.1, units
+
+    # 2. LOO ablation planner
+    recipe_mock = {"regions": [{"name": "bev_a"}, {"name": "bev_b"}, {"name": "head_c"}]}
+    loo_vars = plan_loo_ablation_variants(recipe_mock)
+    assert [v["name"] for v in loo_vars] == [
+        "loo_00_all_regions",
+        "loo_01_drop_bev_a",
+        "loo_02_drop_bev_b",
+        "loo_03_drop_head_c",
+        "loo_04_drop_all_regions",
+    ], loo_vars
+    assert loo_vars[2]["skip_regions"] == ["bev_b"]
+    assert loo_vars[-1]["skip_regions"] == ["bev_a", "bev_b", "head_c"]
+
+    # 3. MemorySpace.Auto emits UserWarning + tiling_by_idx works
+    ed = QatBcHpcEditor.from_file(sample_bc)
+    ed.canonicalize_nhwc_4d()
+    ops = ed.ops
+    warp_set = ed.find_warp_branch_ops(set(ops[:-1]))
+    idxs = [
+        i for i, op in enumerate(ops[:-1])
+        if op not in warp_set and op not in ed._created_boundary_ops
+        and op.name not in ("hbir.warp", "hbir.grid_sample", "hbir.softmax", "hbir.info")
+    ]
+    if idxs:
+        with _warnings.catch_warnings(record=True) as caught_w:
+            _warnings.simplefilter("always")
+            ed.wrap_region(
+                HpcRegionSpec(
+                    name="auto_warn_test",
+                    op_indices=tuple(idxs),
+                    tiling_by_idx={0: [(1, 1)]},
+                    memory=MemorySpace.Auto,
+                )
+            )
+        assert any("MemorySpace.Auto" in str(w.message) for w in caught_w), (
+            f"Expected MemorySpace.Auto UserWarning, got {[str(w.message) for w in caught_w]}"
+        )
+    print("[test_v35_delta_fallback_loo_and_auto_warning] PASS (debug=False 7-unit fallback + LOO planner + Auto warning + tiling_by_idx)")
+
+
+def test_v36_gap_fixes(sample_bc: str) -> None:
+    """Arrange-Act-Assert regression tests for v3.6 5-gap fixes:
+    1) Full 10 Layout map + fusion_type vs loc_info decoupling
+    2) Compiler remark parser + fd-level capture_compile_remarks
+    3) Law 7 cross-module overlap BARRIER_RISK detection in scan_and_slice_bc
+    4) Opt-in --enable-merge-layer / --max-time-per-fc & L1M prescription closed-loop
+    """
+    from fast_hpc_search import build_parser as build_search_parser, build_pruned_candidates, _task_cache_bucket
+    from apply_full_recipe import build_parser as build_apply_parser
+    from qat_bc_hpc_editor import (
+        SUPPORTED_FUSION_TYPES,
+        build_layout_map,
+        build_memory_space_map,
+        capture_compile_remarks,
+        parse_compile_remarks,
+    )
+    from scan_and_slice_bc import _load_perf_module_stats
+
+    # 1. Full 10 Layouts + 4 MemorySpaces + fusion_type enum set
+    lay_map = build_layout_map()
+    for expected in ("Ls16WxC", "Ls1W", "LsAllC", "LsAllH", "LsAllW", "LsAny", "LsMvOnC", "LsNone", "LsResize", "LsSlice"):
+        assert expected in lay_map, f"Missing layout {expected} in {sorted(lay_map)}"
+    mem_map = build_memory_space_map()
+    assert {"L1M", "L2M", "Ddr", "Auto"}.issubset(mem_map.keys())
+    assert {"Generic", "MLP", "QKV_PROJECTION", "GDN_GENERIC"}.issubset(SUPPORTED_FUSION_TYPES)
+
+    # 2. Compiler remark parser & fd-level capture (C++ stderr simulation via os.write(2, ...))
+    sample_log = (
+        "remark: High performance Flash Attention Detected.\n"
+        "remark: High performance Flash Attention Detected.\n"
+        "remark: High performance QKV Projection Detected.\n"
+        "remark: MLP split: MlpUp created.\n"
+        "remark: Codegen Failed in b30fusion.generic\n"
+        "remark: Perf Regression (cost +12%)\n"
+    )
+    parsed = parse_compile_remarks(sample_log)
+    assert parsed["detected_counts"]["flash_attention"] == 2, parsed
+    assert parsed["detected_counts"]["qkv_projection"] == 1, parsed
+    assert parsed["detected_counts"]["mlp_up"] == 1, parsed
+    assert parsed["unfolded_cnt"] == 2, parsed
+    assert parsed["unfold_reasons"]["codegen_failed"] == 1 and parsed["unfold_reasons"]["perf_regression"] == 1
+
+    def _fake_cpp_compile() -> str:
+        os.write(2, b"remark: High performance Scaled Dot Product Attention Detected.\n")
+        os.write(2, b"remark: Tiling generic op failed\n")
+        return "ok_hbm"
+
+    res, cap = capture_compile_remarks(_fake_cpp_compile)
+    assert res == "ok_hbm"
+    assert cap["detected_counts"].get("sdpa") == 1, cap
+    assert cap["unfold_reasons"].get("tiling_failed") == 1, cap
+
+    # 3. Law 7 cross-module overlap ratio & hetero TAE<->VPU overlap
+    with tempfile.TemporaryDirectory(dir="/tmp") as td:
+        perf_p = os.path.join(td, "overlap_perf.json")
+        with open(perf_p, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "details": [
+                        {"start_time (us)": 0.0, "working_time (us)": 100.0, "inst_type": "TAE", "source_layer_names": ['Mod:a.b.c']},
+                        {"start_time (us)": 20.0, "working_time (us)": 80.0, "inst_type": "VPU", "source_layer_names": ['Mod:x.y.z']},
+                        {"start_time (us)": 150.0, "working_time (us)": 50.0, "inst_type": "TAE", "source_layer_names": ['Mod:solo.m.n']},
+                    ]
+                },
+                fh,
+            )
+        tot_us, stats = _load_perf_module_stats(perf_p, depth=3)
+        assert tot_us == 150.0, tot_us
+        assert abs(stats["a.b.c"]["overlap_ratio"] - 0.8) < 1e-3, stats["a.b.c"]
+        assert abs(stats["a.b.c"]["hetero_overlap_ratio"] - 0.8) < 1e-3, stats["a.b.c"]
+        assert stats["solo.m.n"]["overlap_ratio"] == 0.0, stats["solo.m.n"]
+
+        # 4. L1M prescription closed-loop + opt-in --enable-merge-layer & cache bucket isolation
+        rx_p = os.path.join(td, "l1m_rx.json")
+        with open(rx_p, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "prescriptions": [
+                        {"category": "BYPASS_OR_NO_HALO_TILING", "mod_prefix": "net.pw", "recommended_tiling_n": 4},
+                        {"category": "SHORT_CHAIN_BREAK", "mod_prefix": "net.sc"},
+                    ]
+                },
+                fh,
+            )
+        sp = build_search_parser()
+        s_args = sp.parse_args([
+            "--bc", sample_bc, "--out-dir", td, "--max-l2m-mb", "12", "--sweep-lg", "60",
+            "--enable-merge-layer", "--max-time-per-fc", "2500", "--l1m-prescription", rx_p,
+        ])
+        cands = build_pruned_candidates(s_args)
+        rx_cand = next((c for c in cands if c["name"] == "04b_l1m_prescription"), None)
+        assert rx_cand is not None and len(rx_cand["regions"]) == 2, cands
+        assert rx_cand["regions"][0]["tiling"] == [(1, 4)] and rx_cand["regions"][0]["in_layout"] == "LsAny"
+        assert rx_cand["regions"][1]["tiling"] == [(1, 1)] and rx_cand["regions"][1]["memory"] == "L1M"
+        ml_cand = next((c for c in cands if c["name"].startswith("06m_merge_layer")), None)
+        assert ml_cand is not None and ml_cand.get("enable_merge_layer") is True
+
+        b_no_ml = _task_cache_bucket({"variant": {"name": "a"}, "enable_hpc": True, "balance": 100, "base_max_layer_group_size": 60, "max_l2m_bytes": 0, "enable_merge_layer": False})
+        b_ml = _task_cache_bucket({"variant": {"name": "b", "enable_merge_layer": True}, "enable_hpc": True, "balance": 100, "base_max_layer_group_size": 60, "max_l2m_bytes": 0, "enable_merge_layer": False})
+        assert b_no_ml != b_ml, "enable_merge_layer must isolate its compile cache bucket"
+
+        ap_apply = build_apply_parser()
+        a_ml = ap_apply.parse_args([
+            "apply", "--bc", sample_bc, "--recipe", "r.json", "--out-qat", "o.bc",
+            "--enable-merge-layer", "--max-time-per-fc", "1500",
+        ])
+        assert a_ml.enable_merge_layer is True and a_ml.max_time_per_fc == 1500.0
+
+    print("[test_v36_gap_fixes] PASS (10 Layouts + fusion_type + fd remarks + Law7 BARRIER_RISK + L1M prescription + merge_layer)")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--sample-bc", required=True, help="Any 4D QAT slice .bc")
@@ -614,6 +823,8 @@ def main() -> None:
     test_v34_l1m_analyzer_and_streamlined_search(args.sample_bc)
     test_l2m_buffer_reuse_and_marginal_quota_sim()
     test_v34_tiling_sentinel_and_3d_token_guard(args.sample_bc, args.march)
+    test_v35_delta_fallback_loo_and_auto_warning(args.sample_bc)
+    test_v36_gap_fixes(args.sample_bc)
     print("ALL TESTS PASSED")
 
 

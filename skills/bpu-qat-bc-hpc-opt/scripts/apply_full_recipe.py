@@ -72,11 +72,13 @@ def _adaptive_compile_jobs(requested_jobs: int) -> int:
 
 def cmd_apply(args: argparse.Namespace) -> None:
     from hbdk4.compiler import compile as hbdk_compile, load, save
-    from hbdk4.compiler.hpc import Layout, MemorySpace
     from qat_bc_hpc_editor import (
         HpcRegionSpec,
         QatBcHpcEditor,
         align_io_to_reference_hbm,
+        build_layout_map,
+        build_memory_space_map,
+        capture_compile_remarks,
         check_bc_loadable_subprocess,
         choose_adaptive_hpc_memory,
         inspect_hbm_elf_payload,
@@ -141,24 +143,8 @@ def cmd_apply(args: argparse.Namespace) -> None:
         )
         report["shared_nhwc"].append({"rule": sh_cfg, "stats": st})
 
-    lay_map = {
-        "Ls16WxC": Layout.Ls16WxC,
-        "LsResize": Layout.LsResize,
-        "LsSlice": Layout.LsSlice,
-        "LsAny": Layout.LsAny,
-        "LsAllC": Layout.LsAllC,
-        "LsAllH": Layout.LsAllH,
-        "LsAllW": Layout.LsAllW,
-        "Ls1W": Layout.Ls1W,
-        "LsMvOnC": Layout.LsMvOnC,
-        "LsNone": Layout.LsNone,
-    }
-    mem_map = {
-        "L2M": MemorySpace.L2M,
-        "L1M": MemorySpace.L1M,
-        "Auto": MemorySpace.Auto,
-        "Ddr": MemorySpace.Ddr,
-    }
+    lay_map = build_layout_map()
+    mem_map = build_memory_space_map()
 
     max_l2m_bytes = int(args.max_l2m_mb * 1024 * 1024) if args.max_l2m_mb is not None else None
     adaptive_mem_str = choose_adaptive_hpc_memory(max_l2m_bytes)
@@ -177,14 +163,33 @@ def cmd_apply(args: argparse.Namespace) -> None:
         default_lay = r_cfg.get("layout", "Ls16WxC")
         in_lay = lay_map[r_cfg.get("in_layout", default_lay)]
         out_lay = lay_map[r_cfg.get("out_layout", default_lay)]
-        raw_mem_str = r_cfg.get("memory", "Adaptive")
+        in_layouts_by_idx = {
+            int(k): lay_map[v] for k, v in (r_cfg.get("in_layouts_by_idx") or {}).items()
+        }
+        out_layouts_by_idx = {
+            int(k): lay_map[v] for k, v in (r_cfg.get("out_layouts_by_idx") or {}).items()
+        }
+        raw_mem_str = r_cfg.get("memory", r_cfg.get("memory_space", "Adaptive"))
         if raw_mem_str == "Adaptive" or (raw_mem_str == "L2M" and max_l2m_bytes is not None and max_l2m_bytes <= 0):
             eff_mem_str = adaptive_mem_str
         else:
             eff_mem_str = raw_mem_str
         mem_space = mem_map[eff_mem_str]
+        memory_by_idx = {
+            int(k): mem_map[adaptive_mem_str if v == "Adaptive" else v]
+            for k, v in (r_cfg.get("memory_by_idx") or {}).items()
+        }
         tiling_raw = r_cfg.get("tiling")
         tiling_spec = [tuple(pair) for pair in tiling_raw] if tiling_raw else None
+        tiling_output_idx = int(r_cfg.get("tiling_output_idx", 0))
+        tiling_by_idx_raw = r_cfg.get("tiling_by_idx") or {}
+        tiling_by_idx = {
+            int(k): ([tuple(pair) for pair in v] if v else None)
+            for k, v in tiling_by_idx_raw.items()
+        }
+        fusion_type = str(r_cfg.get("fusion_type", "Generic"))
+        gdn_presplit = r_cfg.get("gdn_presplit")
+        gdn_merge = r_cfg.get("gdn_merge")
 
         do_hoist_warp = bool(r_cfg.get("hoist_warp", True))
         select_excl_ops = (
@@ -276,10 +281,18 @@ def cmd_apply(args: argparse.Namespace) -> None:
             spec = HpcRegionSpec(
                 name=sub_name,
                 op_indices=tuple(idxs_wrap),
+                fusion_type=fusion_type,
+                gdn_presplit=gdn_presplit,
+                gdn_merge=gdn_merge,
                 in_layout=in_lay,
                 out_layout=out_lay,
+                in_layouts_by_idx=in_layouts_by_idx,
+                out_layouts_by_idx=out_layouts_by_idx,
                 tiling=tiling_spec,
+                tiling_output_idx=tiling_output_idx,
+                tiling_by_idx=tiling_by_idx,
                 memory=mem_space,
+                memory_by_idx=memory_by_idx,
                 auto_trim_dangling_pre_process=bool(r_cfg.get("auto_trim_dangling_pre_process", True)),
                 allow_forbidden_ops=bool(r_cfg.get("allow_forbidden_ops", False)),
                 allow_dangling_pre_process=bool(r_cfg.get("allow_dangling_pre_process", False)),
@@ -383,12 +396,13 @@ def cmd_apply(args: argparse.Namespace) -> None:
     if args.out_hbm:
         os.makedirs(os.path.dirname(os.path.abspath(args.out_hbm)), exist_ok=True)
         eff_jobs = _adaptive_compile_jobs(args.jobs)
+        eff_debug = _resolve_compile_debug_flag(getattr(args, "debug", None), args.ref_hbm)
         ckw: Dict[str, Any] = {
             "march": args.march,
             "opt": args.opt,
             "jobs": eff_jobs,
             "balance": args.balance,
-            "debug": True,
+            "debug": eff_debug,
             "enable_hpc": args.enable_hpc,
         }
         if args.input_no_padding:
@@ -408,6 +422,10 @@ def cmd_apply(args: argparse.Namespace) -> None:
             os.environ["MAX_LAYER_GROUP_SIZE"] = str(args.max_layer_group_size)
         else:
             os.environ.pop("MAX_LAYER_GROUP_SIZE", None)
+        if getattr(args, "enable_merge_layer", False):
+            ckw["enable_merge_layer"] = True
+        if getattr(args, "max_time_per_fc", None) is not None:
+            ckw["max_time_per_fc"] = float(args.max_time_per_fc)
         if args.max_l2m_size_none:
             ckw["max_l2m_size"] = None
         if args.alloc_l2m_only_for_specified:
@@ -428,19 +446,33 @@ def cmd_apply(args: argparse.Namespace) -> None:
             )
             if args.alloc_l2m_only_for_specified:
                 l2m_tag += "_specOnly"
-            eff_cache_dir = os.path.join(
-                eff_cache_dir, f"ehpc_{int(bool(args.enable_hpc))}_b{args.balance}_{lg_tag}_{l2m_tag}"
+            ml_tag = "_ml1" if getattr(args, "enable_merge_layer", False) else ""
+            bucket_dir = os.path.join(
+                eff_cache_dir, f"ehpc_{int(bool(args.enable_hpc))}_b{args.balance}_{lg_tag}_{l2m_tag}{ml_tag}"
             )
-            os.makedirs(eff_cache_dir, exist_ok=True)
+            # Backward-compatible warm-cache reuse: if caller passed a pre-populated flat hbdk cache
+            # directory (containing `b30p/` or `b25*/` directly and no bucket dirs yet), seed/use it directly.
+            has_flat_arch_cache = any(
+                os.path.isdir(os.path.join(eff_cache_dir, sub)) for sub in ("b30p", "b30g", "b25", "b25e")
+            )
+            if has_flat_arch_cache and not os.path.isdir(bucket_dir):
+                os.makedirs(eff_cache_dir, exist_ok=True)
+            else:
+                eff_cache_dir = bucket_dir
+                os.makedirs(eff_cache_dir, exist_ok=True)
             ckw["cache_mode"] = "enable"
             ckw["cache_path"] = eff_cache_dir
         import shutil as _shutil, tempfile as _tempfile
         prev_cwd = os.getcwd()
+        compile_log_path = os.path.splitext(os.path.abspath(args.out_hbm))[0] + "_compile.log"
         with _tempfile.TemporaryDirectory(prefix="hbdk_scratch_") as scratch_dir:
             scratch_hbm = os.path.join(scratch_dir, os.path.basename(args.out_hbm))
             try:
                 os.chdir(scratch_dir)
-                hbdk_compile(load(args.out_conv) if args.out_conv else conv_m, scratch_hbm, **ckw)
+                _, compiler_remarks = capture_compile_remarks(
+                    lambda: hbdk_compile(load(args.out_conv) if args.out_conv else conv_m, scratch_hbm, **ckw),
+                    log_path=compile_log_path,
+                )
             finally:
                 try:
                     os.chdir(prev_cwd)
@@ -448,6 +480,8 @@ def cmd_apply(args: argparse.Namespace) -> None:
                     pass
             os.makedirs(os.path.dirname(os.path.abspath(args.out_hbm)), exist_ok=True)
             _shutil.copyfile(scratch_hbm, args.out_hbm)
+        report["compile_log"] = compile_log_path
+        report["compiler_remarks"] = compiler_remarks
         elf_info = inspect_hbm_elf_payload(args.out_hbm)
         hbm_bytes = elf_info["total_bytes"]
         report["hbm_bytes"] = hbm_bytes
@@ -476,9 +510,151 @@ def cmd_apply(args: argparse.Namespace) -> None:
         print(f"Saved integration report-> {args.out_report}")
 
 
-def _extract_module_union(perf_json: str, depth: int) -> Tuple[float, Dict[str, float], Dict[str, float]]:
+def _resolve_compile_debug_flag(debug_arg: Optional[bool], ref_hbm_path: Optional[str]) -> bool:
+    """Resolve `compile(..., debug=...)`: honor explicit flag, else match `--ref-hbm` debug presence (default True)."""
+    if debug_arg is not None:
+        return bool(debug_arg)
+    if ref_hbm_path and os.path.isfile(ref_hbm_path):
+        from qat_bc_graph_passes import inspect_hbm_elf_payload
+
+        elf = inspect_hbm_elf_payload(ref_hbm_path)
+        dbg_b = elf.get("debug_info_bytes")
+        if dbg_b is not None:
+            return int(dbg_b) > 0
+    return True
+
+
+def _extract_json_summary_latency_us(data: Dict[str, Any]) -> float:
+    """Read top-level BPU latency (us) from hbdk4-perf decoded JSON even when `details` is empty (`debug=False`)."""
+    perf = data.get("perf") or data
+    if isinstance(perf, list) and perf:
+        perf = perf[0]
+    if not isinstance(perf, dict):
+        return 0.0
+    for key in ("latency (us)", "BPU latency (us)", "total_time (us)", "latency_us"):
+        v = perf.get(key)
+        if isinstance(v, (int, float)) and float(v) > 0:
+            return float(v)
+    for k, v in perf.items():
+        if "us" in str(k).lower() and isinstance(v, (int, float)) and float(v) > 0:
+            return float(v)
+    return 0.0
+
+
+def _auto_find_hwperf_log(perf_json: str) -> Optional[str]:
+    """Locate sibling `*.log` (`hbdk4-perf --enable-log`) next to a decoded perf JSON when available."""
+    import glob as _glob
+
+    parent = os.path.dirname(os.path.abspath(perf_json))
+    cands = sorted(_glob.glob(os.path.join(parent, "*.log")))
+    if not cands:
+        return None
+    for c in cands:
+        if "hwperf" in os.path.basename(c).lower() or ".core_" in os.path.basename(c).lower():
+            return c
+    return cands[0]
+
+
+_HW_UNIT_PREFIX_MAP = (
+    ("Load", "LOAD"),
+    ("Store", "STORE"),
+    ("Tae", "TAE"),
+    ("Trans", "TRANS"),
+    ("Vae", "VAE"),
+    ("Vpu", "VPU"),
+    ("Aae", "AAE"),
+)
+
+
+def _extract_units_from_hwperf_log(
+    log_path: str,
+    target_latency_us: Optional[float] = None,
+) -> Tuple[float, Dict[str, float]]:
+    """Parse raw `hbdk4-perf --enable-log` file into calibrated 7-unit union busy times (us).
+
+    Works on both `debug=True` and `debug=False` HBMs by unwrapping 24-bit HPM counters
+    and calibrating against `target_latency_us` (matching `bpu-hwperf-analyzer`).
+    """
+    hw_prefixes = tuple(p for p, _ in _HW_UNIT_PREFIX_MAP)
+    open_start: Dict[str, int] = {}
+    raw_by_eng: Dict[str, List[Tuple[int, int]]] = collections.defaultdict(list)
+    prev_raw24: Optional[int] = None
+    epoch = 0
+    t0: Optional[int] = None
+    max_ticks = 0
+
+    with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            parts = line.split()
+            if len(parts) != 2 or not parts[1].isdigit():
+                continue
+            ev, val = parts[0], int(parts[1])
+            if ev == "ReportJobId130" and t0 is None:
+                t0 = val & 0xFFFFFF
+                prev_raw24 = t0
+                continue
+            if ev == "InvalidFlag" or ev.startswith("ReportJobId") or ev.startswith("invalid("):
+                continue
+            r24 = val & 0xFFFFFF
+            if prev_raw24 is None or t0 is None:
+                t0 = r24
+                prev_raw24 = r24
+            backward = (prev_raw24 - r24) & 0xFFFFFF
+            if 0 < backward <= 65536:
+                t_abs = ((epoch - 1) if r24 > prev_raw24 else epoch) * (1 << 24) + r24
+            else:
+                if r24 < prev_raw24:
+                    epoch += 1
+                t_abs = epoch * (1 << 24) + r24
+                prev_raw24 = r24
+            rel_ticks = t_abs - t0
+            if rel_ticks > max_ticks:
+                max_ticks = rel_ticks
+            if ev.endswith("Start"):
+                eng = ev[:-5]
+                if eng.startswith(hw_prefixes):
+                    open_start[eng] = rel_ticks
+            elif ev.endswith("End"):
+                eng = ev[:-3]
+                if eng.startswith(hw_prefixes):
+                    raw_by_eng[eng].append((open_start.pop(eng, rel_ticks), rel_ticks))
+
+    ticks_per_us = 1000.0
+    if target_latency_us and target_latency_us > 0 and max_ticks > 0:
+        uncal = max_ticks / ticks_per_us
+        if abs(uncal - target_latency_us) / target_latency_us > 0.015:
+            ticks_per_us = max_ticks / target_latency_us
+    inv_scale = 1.0 / ticks_per_us
+
+    unit_ivs: Dict[str, List[Tuple[float, float]]] = collections.defaultdict(list)
+    all_ivs: List[Tuple[float, float]] = []
+    for eng, ivs in raw_by_eng.items():
+        u_key = next((uk for pref, uk in _HW_UNIT_PREFIX_MAP if eng.startswith(pref)), None)
+        if not u_key:
+            continue
+        for a, b in ivs:
+            sa, sb = a * inv_scale, b * inv_scale
+            if sb > sa:
+                unit_ivs[u_key].append((sa, sb))
+                all_ivs.append((sa, sb))
+    total_us = target_latency_us if (target_latency_us and target_latency_us > 0) else _merge_intervals(all_ivs)
+    unit_u = {uk: round(_merge_intervals(unit_ivs.get(uk, [])), 2) for _, uk in _HW_UNIT_PREFIX_MAP}
+    return round(total_us, 2), unit_u
+
+
+def _extract_module_union(
+    perf_json: str,
+    depth: int,
+    hwperf_log: Optional[str] = None,
+) -> Tuple[float, Dict[str, float], Dict[str, float], str]:
+    """Extract total latency, per-module union latency, 7-unit busy times, and source tag.
+
+    Falls back automatically to `--*-hwperf-log` (or sibling `*.log`) when `details`
+    is empty (e.g., `debug=False` production HBMs) so 7-unit deltas never print `0.00 us`.
+    """
     with open(perf_json, "r", encoding="utf-8") as f:
         data = json.load(f)
+    summary_lat_us = _extract_json_summary_latency_us(data)
     details_raw = data.get("details") or []
     details = details_raw[0] if details_raw and isinstance(details_raw[0], list) else details_raw
     all_ivs: List[Tuple[float, float]] = []
@@ -516,23 +692,39 @@ def _extract_module_union(perf_json: str, depth: int) -> Tuple[float, Dict[str, 
                 mod = ls.strip().strip('"')
             key = ".".join(mod.split(".")[:depth]) if mod else "<no_mod>"
             mod_ivs[key].append((s, e))
-    total_us = _merge_intervals(all_ivs)
-    mod_u = {k: _merge_intervals(v) for k, v in mod_ivs.items()}
-    unit_u = {k: _merge_intervals(v) for k, v in unit_ivs.items()}
-    return total_us, mod_u, unit_u
+
+    if all_ivs:
+        total_us = _merge_intervals(all_ivs)
+        mod_u = {k: _merge_intervals(v) for k, v in mod_ivs.items()}
+        unit_u = {k: _merge_intervals(v) for k, v in unit_ivs.items()}
+        return total_us, mod_u, unit_u, "perf_json_details"
+
+    # Fallback for debug=False HBMs where `details` is empty
+    eff_log = hwperf_log if (hwperf_log and os.path.isfile(hwperf_log)) else _auto_find_hwperf_log(perf_json)
+    if eff_log and os.path.isfile(eff_log):
+        log_tot, log_units = _extract_units_from_hwperf_log(eff_log, target_latency_us=summary_lat_us or None)
+        return log_tot, {}, log_units, f"hwperf_log_fallback:{os.path.basename(eff_log)}"
+
+    return summary_lat_us, {}, {}, "perf_json_summary_only_no_details"
 
 
 def cmd_delta(args: argparse.Namespace) -> None:
-    """Compare two hbdk4-perf JSONs by module union latency & 7-unit busy delta."""
-    b_tot, b_mod, b_unit = _extract_module_union(args.base_perf, args.depth)
-    c_tot, c_mod, c_unit = _extract_module_union(args.cand_perf, args.depth)
+    """Compare two hbdk4-perf JSONs (with automatic raw hwperf log fallback for debug=False HBMs)."""
+    b_tot, b_mod, b_unit, b_src = _extract_module_union(
+        args.base_perf, args.depth, hwperf_log=getattr(args, "base_hwperf_log", None)
+    )
+    c_tot, c_mod, c_unit, c_src = _extract_module_union(
+        args.cand_perf, args.depth, hwperf_log=getattr(args, "cand_hwperf_log", None)
+    )
 
-    print(f"=== Full-Model Perf Delta (depth={args.depth}) ===")
+    print(f"=== Full-Model Perf Delta (depth={args.depth}, base_src={b_src}, cand_src={c_src}) ===")
     print(f"Total union busy: {b_tot:.2f} -> {c_tot:.2f} us ({c_tot - b_tot:+.2f} us / {100.0*(c_tot-b_tot)/max(b_tot,1e-6):+.2f}%)")
 
     print("\n--- Unit Busy Delta (us) ---")
+    unit_deltas: Dict[str, Dict[str, float]] = {}
     for u in sorted(set(b_unit) | set(c_unit)):
         bv, cv = b_unit.get(u, 0.0), c_unit.get(u, 0.0)
+        unit_deltas[u] = {"base_us": round(bv, 2), "cand_us": round(cv, 2), "delta_us": round(cv - bv, 2)}
         print(f"  {u:8s}: {bv:9.2f} -> {cv:9.2f} ({cv - bv:+8.2f} us)")
 
     diffs = []
@@ -541,22 +733,166 @@ def cmd_delta(args: argparse.Namespace) -> None:
         diffs.append({"mod": m, "base_us": round(bv, 2), "cand_us": round(cv, 2), "delta_us": round(cv - bv, 2)})
     diffs.sort(key=lambda x: abs(x["delta_us"]), reverse=True)
 
-    print(f"\n--- Top {args.top} Module Union Latency Deltas ---")
-    for item in diffs[: args.top]:
-        print(f"  {item['delta_us']:+9.2f} us  ({item['base_us']:8.2f} -> {item['cand_us']:8.2f})  {item['mod']}")
+    if diffs:
+        print(f"\n--- Top {args.top} Module Union Latency Deltas ---")
+        for item in diffs[: args.top]:
+            print(f"  {item['delta_us']:+9.2f} us  ({item['base_us']:8.2f} -> {item['cand_us']:8.2f})  {item['mod']}")
+    else:
+        print("\n(Module-level breakdown unavailable: `details` empty in debug=False perf JSON; 7-unit busy delta recovered above.)")
 
     if args.out_json:
         with open(args.out_json, "w", encoding="utf-8") as f:
             json.dump(
-                {"base_total_us": b_tot, "cand_total_us": c_tot, "delta_us": round(c_tot - b_tot, 2), "module_deltas": diffs},
+                {
+                    "base_source": b_src,
+                    "cand_source": c_src,
+                    "base_total_us": b_tot,
+                    "cand_total_us": c_tot,
+                    "delta_us": round(c_tot - b_tot, 2),
+                    "unit_deltas": unit_deltas,
+                    "module_deltas": diffs,
+                },
                 f,
                 indent=2,
                 ensure_ascii=False,
             )
 
 
+def plan_loo_ablation_variants(recipe: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Build deterministic Leave-One-Out variant list (`full` + `drop_<region>` for each active region)."""
+    regions = [str(r["name"]) for r in recipe.get("regions", []) if r.get("name")]
+    variants: List[Dict[str, Any]] = [
+        {"name": "loo_00_all_regions", "skip_regions": []},
+    ]
+    if len(regions) > 1:
+        for idx, rname in enumerate(regions, 1):
+            variants.append({"name": f"loo_{idx:02d}_drop_{rname}", "skip_regions": [rname]})
+    if regions:
+        variants.append({"name": f"loo_{len(regions) + 1:02d}_drop_all_regions", "skip_regions": list(regions)})
+    return variants
+
+
+def cmd_loo_ablate(args: argparse.Namespace) -> None:
+    """Automate warm-cache Leave-One-Out region ablation with SHA-256 HBM deduplication."""
+    import hashlib as _hashlib
+
+    with open(args.recipe, "r", encoding="utf-8") as f:
+        recipe = json.load(f)
+    variants = plan_loo_ablation_variants(recipe)
+    os.makedirs(args.out_dir, exist_ok=True)
+
+    sha_to_rep: Dict[str, str] = {}
+    records: List[Dict[str, Any]] = []
+    print(f"=== Leave-One-Out Ablation ({len(variants)} variants on warm cache bucket) ===")
+    for var in variants:
+        vname = var["name"]
+        skip_csv = ",".join(var["skip_regions"]) if var["skip_regions"] else None
+        out_qat = os.path.join(args.out_dir, f"{vname}_qat.bc")
+        out_conv = os.path.join(args.out_dir, f"{vname}_conv.bc")
+        out_hbm = os.path.join(args.out_dir, f"{vname}.hbm")
+        out_rep = os.path.join(args.out_dir, f"{vname}_report.json")
+
+        sub_ns = argparse.Namespace(
+            bc=args.bc,
+            recipe=args.recipe,
+            out_qat=out_qat,
+            out_conv=out_conv,
+            ref_conv_bc=None,
+            out_hbm=out_hbm,
+            ref_hbm=args.ref_hbm,
+            align_ref_io=args.align_ref_io,
+            cache_dir=args.cache_dir,
+            enable_graph_passes=args.enable_graph_passes,
+            allow_e1=args.allow_e1,
+            replace_index_type=args.replace_index_type,
+            forbid_post_convert_edit=args.forbid_post_convert_edit,
+            skip_regions=skip_csv,
+            out_report=out_rep,
+            march=args.march,
+            opt=args.opt,
+            balance=args.balance,
+            jobs=args.jobs,
+            debug=args.debug,
+            input_no_padding=args.input_no_padding,
+            output_no_padding=args.output_no_padding,
+            max_l2m_mb=args.max_l2m_mb,
+            enable_hpc=args.enable_hpc,
+            max_layer_group_size=args.max_layer_group_size,
+            enable_merge_layer=args.enable_merge_layer,
+            max_time_per_fc=args.max_time_per_fc,
+            max_l2m_size_none=args.max_l2m_size_none,
+            alloc_l2m_only_for_specified=args.alloc_l2m_only_for_specified,
+            print_l2m_search_report=args.print_l2m_search_report,
+        )
+        cmd_apply(sub_ns)
+        h = _hashlib.sha256()
+        with open(out_hbm, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        sha = h.hexdigest()
+        dedup_of = sha_to_rep.get(sha)
+        if dedup_of is None:
+            sha_to_rep[sha] = vname
+        rec = {
+            "name": vname,
+            "skip_regions": var["skip_regions"],
+            "hbm": out_hbm,
+            "sha256": sha,
+            "dedup_of": dedup_of,
+            "report": out_rep,
+        }
+        records.append(rec)
+        tag = f"DEDUP_OF={dedup_of}" if dedup_of else "UNIQUE"
+        print(f"  [{vname:30s}] sha={sha[:12]}  {tag}")
+
+    summary_path = os.path.join(args.out_dir, "loo_manifest.json")
+    unique_hbms = [r for r in records if r["dedup_of"] is None]
+    with open(summary_path, "w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "recipe": os.path.abspath(args.recipe),
+                "total_variants": len(records),
+                "unique_hbm_count": len(unique_hbms),
+                "variants": records,
+            },
+            f,
+            indent=2,
+            ensure_ascii=False,
+        )
+    print(f"LOO ablation manifest ({len(unique_hbms)}/{len(records)} unique HBMs) -> {summary_path}")
+
+
+def _add_common_compile_args(sp: argparse.ArgumentParser) -> None:
+    sp.add_argument("--ref-hbm", default=None, help="Optional baseline .hbm path for exact IO contract alignment, debug parity & baseline L2M lock")
+    sp.add_argument("--align-ref-io", dest="align_ref_io", action="store_true", default=True, help="Align IO dtypes/names to --ref-hbm when provided (default: True)")
+    sp.add_argument("--no-align-ref-io", dest="align_ref_io", action="store_false")
+    sp.add_argument("--cache-dir", default=None, help="Optional HBDK compile cache directory (`cache_mode='enable'`)")
+    sp.add_argument("--enable-graph-passes", action="store_true", default=False, help="Legacy opt-in: run built-in E0 Graph Passes (default: False; prefer `bpu-qat-bc-equiv-opt`)")
+    sp.add_argument("--allow-e1", action="store_true", default=False, help="Legacy opt-in: run E1 Graph Passes (default: False; prefer `bpu-qat-bc-equiv-opt` post-E0 branch)")
+    sp.add_argument("--replace-index-type", action="store_true", default=False, help="Run module.replace_index_tensor_type() before convert() to eliminate si64 CPU fallback")
+    sp.add_argument("--forbid-post-convert-edit", dest="forbid_post_convert_edit", action="store_true", default=True, help="Strictly forbid editing converted backend .bc after convert() (default: True)")
+    sp.add_argument("--allow-post-convert-edit", dest="forbid_post_convert_edit", action="store_false", help="Explicitly opt into post-convert hbtl cast repair")
+    sp.add_argument("--march", default="nash-p")
+    sp.add_argument("--opt", type=int, default=2)
+    sp.add_argument("--balance", type=int, default=100)
+    sp.add_argument("--jobs", type=int, default=16)
+    sp.add_argument("--debug", dest="debug", action="store_true", default=None, help="Force hbdk4.compile(..., debug=True) (default: auto-match --ref-hbm, else True)")
+    sp.add_argument("--no-debug", dest="debug", action="store_false", help="Force hbdk4.compile(..., debug=False) to match production stripped HBMs")
+    sp.add_argument("--input-no-padding", action="store_true", default=False)
+    sp.add_argument("--output-no-padding", action="store_true", default=False)
+    sp.add_argument("--max-l2m-mb", type=float, default=None, help="Baseline max_l2m_size in MiB (auto-locked to --ref-hbm by default; 0 disables L2M)")
+    sp.add_argument("--enable-hpc", dest="enable_hpc", action="store_true", default=True)
+    sp.add_argument("--disable-hpc", dest="enable_hpc", action="store_false")
+    sp.add_argument("--max-layer-group-size", type=int, default=None, help="Top-level HBDK4 kwarg (recommend single value 60)")
+    sp.add_argument("--enable-merge-layer", action="store_true", default=False, help="Explicit opt-in: pass enable_merge_layer=True to hbdk4.compile()")
+    sp.add_argument("--max-time-per-fc", type=float, default=None, help="Optional hbdk4.compile(..., max_time_per_fc=...) cap in us")
+    sp.add_argument("--max-l2m-size-none", action="store_true", default=False, help="Explicit opt-in only: top-level max_l2m_size=None (disabled by default to keep L2M locked to baseline)")
+    sp.add_argument("--alloc-l2m-only-for-specified", action="store_true", default=False, help="Explicit opt-in only: pass alloc_l2m_only_for_specified=True to hbdk4.compile() (disabled by default)")
+    sp.add_argument("--print-l2m-search-report", action="store_true", default=False, help="Explicit opt-in only: pass print_l2m_search_report=True to hbdk4.compile() (disabled by default)")
+
+
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="Apply multi-region HpcContext recipe to a full QAT .bc & compare perf deltas.")
+    ap = argparse.ArgumentParser(description="Apply multi-region HpcContext recipe to a full QAT .bc, run LOO ablation & compare perf deltas.")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     sp_app = sub.add_parser("apply", help="Apply declarative JSON recipe to a full-model QAT .bc.")
@@ -566,35 +902,23 @@ def build_parser() -> argparse.ArgumentParser:
     sp_app.add_argument("--out-conv", default=None, help="Optional converted .bc path")
     sp_app.add_argument("--ref-conv-bc", default=None, help="Optional baseline converted .bc for converted IO parity check")
     sp_app.add_argument("--out-hbm", default=None, help="Optional compiled .hbm path")
-    sp_app.add_argument("--ref-hbm", default=None, help="Optional baseline .hbm path for exact IO contract alignment & HBM size delta")
-    sp_app.add_argument("--align-ref-io", dest="align_ref_io", action="store_true", default=True, help="Align IO dtypes/names to --ref-hbm when provided (default: True)")
-    sp_app.add_argument("--no-align-ref-io", dest="align_ref_io", action="store_false")
-    sp_app.add_argument("--cache-dir", default=None, help="Optional HBDK compile cache directory (`cache_mode='enable'`)")
-    sp_app.add_argument("--enable-graph-passes", action="store_true", default=False, help="Run E0 Graph Passes (G1 sibling 1x1 fusion + G2 redundant op bypass)")
-    sp_app.add_argument("--allow-e1", action="store_true", default=False, help="Run E1 Graph Passes (Pass G4 Resize2d<->1x1Conv)")
-    sp_app.add_argument("--replace-index-type", action="store_true", default=False, help="Run module.replace_index_tensor_type() before convert() to eliminate si64 CPU fallback")
-    sp_app.add_argument("--forbid-post-convert-edit", dest="forbid_post_convert_edit", action="store_true", default=True, help="Strictly forbid editing converted backend .bc after convert() (default: True)")
-    sp_app.add_argument("--allow-post-convert-edit", dest="forbid_post_convert_edit", action="store_false", help="Explicitly opt into post-convert hbtl cast repair")
     sp_app.add_argument("--skip-regions", default=None, help="Comma-separated region names to skip for Leave-One-Out marginal ablation")
     sp_app.add_argument("--out-report", default=None, help="Optional integration JSON report")
-    sp_app.add_argument("--march", default="nash-p")
-    sp_app.add_argument("--opt", type=int, default=2)
-    sp_app.add_argument("--balance", type=int, default=100)
-    sp_app.add_argument("--jobs", type=int, default=16)
-    sp_app.add_argument("--input-no-padding", action="store_true", default=False)
-    sp_app.add_argument("--output-no-padding", action="store_true", default=False)
-    sp_app.add_argument("--max-l2m-mb", type=float, default=None, help="Baseline max_l2m_size in MiB (auto-locked to --ref-hbm by default; 0 disables L2M)")
-    sp_app.add_argument("--enable-hpc", dest="enable_hpc", action="store_true", default=True)
-    sp_app.add_argument("--disable-hpc", dest="enable_hpc", action="store_false")
-    sp_app.add_argument("--max-layer-group-size", type=int, default=None, help="Top-level HBDK4 kwarg (recommend single value 60)")
-    sp_app.add_argument("--max-l2m-size-none", action="store_true", default=False, help="Explicit opt-in only: top-level max_l2m_size=None (disabled by default to keep L2M locked to baseline)")
-    sp_app.add_argument("--alloc-l2m-only-for-specified", action="store_true", default=False, help="Explicit opt-in only: pass alloc_l2m_only_for_specified=True to hbdk4.compile() (disabled by default)")
-    sp_app.add_argument("--print-l2m-search-report", action="store_true", default=False, help="Explicit opt-in only: pass print_l2m_search_report=True to hbdk4.compile() (disabled by default)")
+    _add_common_compile_args(sp_app)
     sp_app.set_defaults(func=cmd_apply)
 
-    sp_del = sub.add_parser("delta", help="Compare module union latency & 7-unit busy delta between two perf JSONs.")
+    sp_loo = sub.add_parser("loo-ablate", help="Warm-cache Leave-One-Out region ablation with SHA-256 HBM dedup.")
+    sp_loo.add_argument("--bc", required=True, help="Baseline full-model QAT .bc")
+    sp_loo.add_argument("--recipe", required=True, help="Declarative JSON recipe file")
+    sp_loo.add_argument("--out-dir", required=True, help="Output directory for LOO variants and loo_manifest.json")
+    _add_common_compile_args(sp_loo)
+    sp_loo.set_defaults(func=cmd_loo_ablate)
+
+    sp_del = sub.add_parser("delta", help="Compare module union latency & 7-unit busy delta (auto-falls back to hwperf log on debug=False HBMs).")
     sp_del.add_argument("--base-perf", required=True, help="Baseline hbdk4-perf decoded JSON")
     sp_del.add_argument("--cand-perf", required=True, help="Candidate hbdk4-perf decoded JSON")
+    sp_del.add_argument("--base-hwperf-log", default=None, help="Optional baseline raw hbdk4-perf --enable-log file for debug=False HBM 7-unit fallback")
+    sp_del.add_argument("--cand-hwperf-log", default=None, help="Optional candidate raw hbdk4-perf --enable-log file for debug=False HBM 7-unit fallback")
     sp_del.add_argument("--depth", type=int, default=3, help="Module dot-prefix depth (default: 3)")
     sp_del.add_argument("--top", type=int, default=20, help="Top N changed modules (default: 20)")
     sp_del.add_argument("--out-json", default=None, help="Optional JSON output")

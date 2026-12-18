@@ -11,7 +11,7 @@
 | 交付物 | 生成方式 | 核心回答的问题 |
 |---|---|---|
 | **交付物 A：四账合一微架构剖析 HTML** | `ako_unified_driver.py report`（自动调用 `bpu-hwperf-analyzer`） | **微架构细节**：Baseline vs E0 Sealed Winner vs E1 Branch Winner 的 1μs 时间线、7 硬件单元泳道、L1M/L2M 活区水位、Tile 下钻与框选区间统计 |
-| **交付物 B：AKO 优化分析与复盘总报告 HTML** | 依据本指南从 `ITERATIONS.md`、`trajectory/`、`state/`、门禁输出与 `hwperf` 汇总撰写 | **工程决策与归因**：最终推荐交付哪个版本、为什么选这些改动、每一轮净收益与硬件归因是什么、否决项为何回归、部署契约与精度门禁是否全部达标、编译与搜索耗时如何、如何一键复现 |
+| **交付物 B：AKO 优化分析与复盘总报告 HTML** | `ako_unified_driver.py report`（自动调用 `scripts/build_ako_summary_report.py` 汇总 `ITERATIONS.md`、`trajectory/`、`state/` 与 `prof_summary.json`） | **工程决策与归因**：最终推荐交付哪个版本、为什么选这些改动、每一轮净收益与硬件归因是什么、否决项为何回归、部署契约与精度门禁是否全部达标、编译与搜索耗时如何、如何一键复现 |
 
 > 严禁将裸 `.md` 直接挂 `hviz` 链接交付，严禁把大体积 HTML/JSON 作为飞书附件发送。
 

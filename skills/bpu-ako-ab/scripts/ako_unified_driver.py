@@ -169,38 +169,60 @@ def generate_candidates_from_scan(
         })
 
     # Regime 1 (`BC_HPC`): Add top Conv spill/transpose blocks one region per iteration.
-    # Respect baseline L2M setting: if baseline has L2M disabled (`<= 0`), never emit L2M regions;
-    # otherwise use L1M for <=8 convs and Adaptive (which follows baseline L2M) for larger blocks.
+    # Sync with `bpu-qat-bc-hpc-opt` v3.6:
+    #   1) Deprioritize `BARRIER_RISK_OVERLAP` candidates (Law 7) and auto-enable fine-grained
+    #      `block_partition` when high cross-module overlap is detected;
+    #   2) Bind `in_layout="LsAny"`, `out_layout="Ls16WxC"`, and non-splitting `tiling=[[1, 1]]`
+    #      so HBDK4 genuinely activates `b30fusion.generic` + Tier-1 L1M/L2M differentiation
+    #      without redundant entry `trans_layout` or 3x3 halo tiling explosions;
+    #   3) Respect baseline L2M lock: if baseline has L2M disabled (`<= 0`), force `L1M`.
     if "4" not in regime_raw and "2" not in regime_raw:
+        ordered_cands = sorted(
+            candidates_raw,
+            key=lambda m: ("BARRIER_RISK_OVERLAP" in (m.get("flags") or []),),
+        )
         added_regions: List[Dict[str, Any]] = []
-        for idx, mod in enumerate(candidates_raw[:4]):
-            prefix = mod.get("prefix") or mod.get("module") or mod.get("name")
+        for idx, mod in enumerate(ordered_cands[:4]):
+            prefix = mod.get("prefix") or mod.get("mod_prefix") or mod.get("module") or mod.get("name")
             if not prefix:
                 continue
-            conv_cnt = int(mod.get("conv_count") or mod.get("eligible_convs") or 4)
+            conv_cnt = int(mod.get("conv_count") or mod.get("conv2d") or mod.get("eligible_convs") or 4)
             if conv_cnt <= 0:
                 continue
+            flags = list(mod.get("flags") or [])
+            has_barrier_risk = "BARRIER_RISK_OVERLAP" in flags
             if conv_cnt <= 8 or (baseline_l2m_mb is not None and baseline_l2m_mb <= 0.0):
                 mem_space = "L1M"
             else:
                 mem_space = "Adaptive"
-            reg_entry = {
+            reg_entry: Dict[str, Any] = {
                 "name": f"r{idx+1}_{prefix.split('.')[-1]}",
                 "mod_prefixes": [prefix],
                 "prefix": prefix,
+                "in_layout": "LsAny",
+                "out_layout": "Ls16WxC",
                 "layout": "Ls16WxC",
+                "tiling": [[1, 1]],
                 "memory": mem_space,
                 "memory_space": mem_space,
             }
+            if has_barrier_risk or conv_cnt > 16:
+                reg_entry["block_partition"] = True
+                reg_entry["max_convs_per_block"] = 8 if has_barrier_risk else 12
             added_regions = added_regions + [reg_entry]
             rec_i = copy.deepcopy(cur_recipe)
             rec_i["regions"] = copy.deepcopy(added_regions)
+            barrier_note = " [BARRIER_RISK_OVERLAP: fine block_partition<=8]" if has_barrier_risk else ""
             steps.append({
                 "step_id": len(steps) + 1,
                 "name": f"hpc_region_{reg_entry['name']}_{mem_space}",
                 "levels": ["BC_HPC"],
                 "target_metric": "st_mb",
-                "hypothesis": f"Wrap {prefix} ({conv_cnt} convs) in Pure-NHWC HpcContext ({mem_space}, inheriting baseline L2M) to cut DDR activation spill",
+                "hypothesis": (
+                    f"Wrap {prefix} ({conv_cnt} convs) in Pure-NHWC HpcContext "
+                    f"({mem_space}, in=LsAny, out=Ls16WxC, tiling=[[1,1]], baseline L2M locked) "
+                    f"to activate on-chip residency and cut DDR activation spill{barrier_note}"
+                ),
                 "equiv_spec": copy.deepcopy(cur_equiv),
                 "recipe": rec_i,
                 "compile_opts_patch": {},
@@ -485,8 +507,17 @@ def cmd_init_e1_branch(args: argparse.Namespace) -> None:
     if getattr(args, "worktree_dir", None):
         target_ws = os.path.abspath(args.worktree_dir)
         subprocess.run(["git", "worktree", "add", "-B", branch_name, target_ws, e0_sha], cwd=ws, check=True)
-        # Carry untracked heavy shared/qat_source or state/prebuilt via symlinks if absent in git
-        for rel in ("shared/qat_source", "state/prebuilt", "state/tools", "state/e0"):
+        # Carry untracked heavy shared/ fixtures (.bin, .npy, qat_source) and state/ helpers via symlinks
+        for root_dir, _, files in os.walk(os.path.join(ws, "shared")):
+            rel_root = os.path.relpath(root_dir, ws)
+            dst_root = os.path.join(target_ws, rel_root)
+            os.makedirs(dst_root, exist_ok=True)
+            for fn in files:
+                src_f = os.path.join(root_dir, fn)
+                dst_f = os.path.join(dst_root, fn)
+                if not os.path.exists(dst_f):
+                    os.symlink(src_f, dst_f)
+        for rel in ("state/prebuilt", "state/tools", "state/e0"):
             src_p = os.path.join(ws, rel)
             dst_p = os.path.join(target_ws, rel)
             if os.path.exists(src_p) and not os.path.exists(dst_p):
@@ -708,6 +739,31 @@ def cmd_report(args: argparse.Namespace) -> None:
         cmd_fin.append("--verify-playwright")
     subprocess.run(cmd_fin, check=True)
 
+    # Deliverable B: 8-Section AKO Summary & Retrospective HTML Report (cross-linked with Deliverable A)
+    if not getattr(args, "no_summary_html", False):
+        summary_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "build_ako_summary_report.py")
+        out_summary = getattr(args, "out_summary_html", None) or os.path.join(
+            rep_dir, f"{plan['exp']}_ako_summary_report.html"
+        )
+        deliv_a_href = os.path.basename(out_html)
+        if args.oe_bucket_dir and args.oe_bucket_dir.startswith("/horizon-bucket/"):
+            rel_oe = args.oe_bucket_dir[len("/horizon-bucket/"):]
+            deliv_a_href = f"https://hviz.aidi.hobot.cc/file/static?filePath=dmpv2://{rel_oe}/{os.path.basename(out_html)}"
+        cmd_sum = [
+            sys.executable,
+            summary_py,
+            "--workspace", ws,
+            "--deliverable-a-href", deliv_a_href,
+            "--out-html", out_summary,
+        ]
+        if getattr(args, "e1_workspace", None):
+            cmd_sum.extend(["--e1-workspace", args.e1_workspace])
+        if args.oe_bucket_dir:
+            cmd_sum.extend(["--oe-bucket-dir", args.oe_bucket_dir])
+            if args.oe_bucket_dir.startswith("/horizon-bucket/"):
+                cmd_sum.extend(["--oe-prefix-uri", f"dmpv2://{args.oe_bucket_dir[len('/horizon-bucket/'):]}"])
+        subprocess.run(cmd_sum, check=True)
+
 
 def run_self_test() -> None:
     scan_l2m0 = {
@@ -832,13 +888,19 @@ def main() -> None:
     p_app.add_argument("--step", type=int, required=True)
     p_app.set_defaults(func=cmd_apply_step)
 
-    p_rep = sub.add_parser("report", help="Build unified single-file Baseline / E0 Winner / Final All-in-One HTML via bpu-hwperf-analyzer")
+    p_rep = sub.add_parser(
+        "report",
+        help="Build cross-linked Deliverable A (All-in-One HWPERF HTML) + Deliverable B (8-section AKO Summary HTML)",
+    )
     p_rep.add_argument("--workspace", default=".")
+    p_rep.add_argument("--e1-workspace", default=None, help="Optional `ako/e1-opt` branch worktree directory to merge into Deliverable B")
     p_rep.add_argument("--base-build", default=None)
     p_rep.add_argument("--e0-build", default=None, help="Optional E0 sealed winner build dir when reporting from E1 branch")
     p_rep.add_argument("--final-build", default=None)
     p_rep.add_argument("--out-dir", default=None)
     p_rep.add_argument("--out-html", default=None)
+    p_rep.add_argument("--out-summary-html", default=None, help="Output path for Deliverable B 8-section summary HTML")
+    p_rep.add_argument("--no-summary-html", action="store_true", default=False, help="Skip generating Deliverable B summary HTML")
     p_rep.add_argument("--oe-bucket-dir", default=None)
     p_rep.add_argument("--verify-playwright", action="store_true")
     p_rep.set_defaults(func=cmd_report)

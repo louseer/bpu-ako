@@ -36,6 +36,7 @@ import inspect
 import re
 import subprocess
 import sys
+import warnings
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -77,7 +78,11 @@ __all__ = [
     "HpcRegionSpec",
     "QatBcHpcEditor",
     "RegionBoundary",
+    "SUPPORTED_FUSION_TYPES",
     "align_io_to_reference_hbm",
+    "build_layout_map",
+    "build_memory_space_map",
+    "capture_compile_remarks",
     "check_bc_loadable_subprocess",
     "choose_adaptive_hpc_memory",
     "collect_const_chain",
@@ -95,6 +100,7 @@ __all__ = [
     "is_swiglu_or_linear_mlp_region",
     "is_token_3d_generic_region",
     "mod_prefix_hit",
+    "parse_compile_remarks",
     "parse_mod_name",
     "partition_into_l1m_blocks",
     "scan_graph_optimization_opportunities",
@@ -177,14 +183,165 @@ FORBIDDEN_IN_HPC_OPS = frozenset({
     "hbir.softmax",   # Forbidden Zone #4: blocks automatic High-Performance Flash-SDPA (+26% lat, 12.5x DDR)
 })
 
-_HPC_CONTEXT_SUPPORTS_NAME = "name" in inspect.signature(HpcContext.__init__).parameters
+_HPC_INIT_PARAMS = inspect.signature(HpcContext.__init__).parameters
+_HPC_CONTEXT_SUPPORTS_NAME = "name" in _HPC_INIT_PARAMS
+_HPC_CONTEXT_SUPPORTS_LOC_INFO = "loc_info" in _HPC_INIT_PARAMS
+_HPC_CONTEXT_SUPPORTS_GDN = "gdn_presplit" in _HPC_INIT_PARAMS and "gdn_merge" in _HPC_INIT_PARAMS
+
+SUPPORTED_FUSION_TYPES = frozenset({"Generic", "MLP", "QKV_PROJECTION", "GDN_GENERIC"})
 
 
-def _make_hpc_context(infos_in, ctx, block: Block, name: str) -> HpcContext:
-    """Version-compatible HpcContext constructor (HBDK 4.11 `loc_info` vs 4.14+ `name`)."""
+def build_layout_map() -> Dict[str, Any]:
+    """Dynamically enumerate all `hbdk4.compiler.hpc.Layout` members (`Ls*`, all 10 series)."""
+    return {
+        attr: getattr(Layout, attr)
+        for attr in dir(Layout)
+        if attr.startswith("Ls") and not attr.startswith("_")
+    }
+
+
+def build_memory_space_map() -> Dict[str, Any]:
+    """Dynamically enumerate all `hbdk4.compiler.hpc.MemorySpace` members."""
+    return {
+        attr: getattr(MemorySpace, attr)
+        for attr in ("L1M", "L2M", "Ddr", "Auto")
+        if hasattr(MemorySpace, attr)
+    }
+
+
+def _make_hpc_context(
+    infos_in,
+    ctx,
+    block: Block,
+    loc_info: str,
+    fusion_type: str = "Generic",
+    gdn_presplit: Optional[str] = None,
+    gdn_merge: Optional[str] = None,
+) -> HpcContext:
+    """Version-compatible HpcContext constructor decoupling human `loc_info` from compiler `fusion_type` (`name`).
+
+    In HBDK 4.14+, `HpcContext(infos, loc_info=..., ctx=..., block=..., name=...)` routes
+    `name` through `symbolizeFusionType(fusionName)` (`Generic` / `MLP` / `QKV_PROJECTION` /
+    `GDN_GENERIC`), while `loc_info` preserves the human-readable region label.
+    """
+    eff_ft = fusion_type if fusion_type in SUPPORTED_FUSION_TYPES else "Generic"
+    kwargs: Dict[str, Any] = {"ctx": ctx, "block": block}
+    if _HPC_CONTEXT_SUPPORTS_LOC_INFO:
+        kwargs["loc_info"] = loc_info
     if _HPC_CONTEXT_SUPPORTS_NAME:
-        return HpcContext(infos_in, ctx=ctx, block=block, name=name)
-    return HpcContext(infos_in, loc_info=name, ctx=ctx, block=block)
+        kwargs["name"] = "" if eff_ft == "Generic" else eff_ft
+    if eff_ft == "GDN_GENERIC":
+        if not _HPC_CONTEXT_SUPPORTS_GDN:
+            raise RuntimeError(
+                "HpcContext fusion_type='GDN_GENERIC' requires HBDK 4.16+ (`gdn_presplit`/`gdn_merge` unavailable)."
+            )
+        from hbdk4.compiler import hpc as _hpc_mod
+
+        if gdn_presplit and hasattr(_hpc_mod, "GdnPresplit"):
+            kwargs["gdn_presplit"] = getattr(_hpc_mod.GdnPresplit, str(gdn_presplit))
+        if gdn_merge and hasattr(_hpc_mod, "GdnMerge"):
+            kwargs["gdn_merge"] = getattr(_hpc_mod.GdnMerge, str(gdn_merge))
+    return HpcContext(infos_in, **kwargs)
+
+
+_REMARK_DETECTED_PATTERNS: Tuple[Tuple[str, str], ...] = (
+    ("flash_attention", r"High performance Flash Attention Detected"),
+    ("sdpa", r"High performance Scaled Dot Product Attention Detected"),
+    ("gqa", r"High performance Group Query Attention Detected"),
+    ("qkv_projection", r"High performance QKV Projection Detected"),
+    ("mlp_up", r"MLP split:\s*MlpUp created"),
+    ("mlp_down", r"MLP split:\s*MlpDown created"),
+    ("moe", r"High performance Mixture of Experts Detected"),
+)
+
+_REMARK_UNFOLD_PATTERNS: Tuple[Tuple[str, str], ...] = (
+    ("codegen_failed", r"Codegen Failed"),
+    ("perf_regression", r"Perf Regression(?:\s*\([^)]+\))?"),
+    ("gdn_unfold", r"GdnGeneric Unfold"),
+    ("tiling_failed", r"Tiling generic op failed"),
+    ("unfold_generic", r"UnFoldFusionNotInB30Fusion|without tiling info.*convert to b30 fusion failed"),
+)
+
+
+def parse_compile_remarks(log_text: str) -> Dict[str, Any]:
+    """Parse HBDK4 / MLIR compile diagnostic remarks for auto-HPC detection & fusion unfold reasons."""
+    detected: Dict[str, int] = {}
+    for key, pat in _REMARK_DETECTED_PATTERNS:
+        cnt = len(re.findall(pat, log_text, flags=re.IGNORECASE))
+        if cnt > 0:
+            detected[key] = cnt
+
+    unfold_reasons: Dict[str, int] = {}
+    for key, pat in _REMARK_UNFOLD_PATTERNS:
+        cnt = len(re.findall(pat, log_text, flags=re.IGNORECASE))
+        if cnt > 0:
+            unfold_reasons[key] = cnt
+
+    unfolded_total = sum(unfold_reasons.values())
+    excerpt_lines: List[str] = []
+    for ln in log_text.splitlines():
+        if any(
+            tok in ln
+            for tok in (
+                "High performance ",
+                "MLP split:",
+                "Codegen Failed",
+                "Perf Regression",
+                "GdnGeneric Unfold",
+                "Tiling generic op failed",
+                "remark:",
+            )
+        ):
+            excerpt_lines.append(ln.strip())
+            if len(excerpt_lines) >= 30:
+                break
+
+    return {
+        "detected_counts": detected,
+        "detected_total": sum(detected.values()),
+        "unfold_reasons": unfold_reasons,
+        "unfolded_cnt": unfolded_total,
+        "remark_excerpts": excerpt_lines,
+    }
+
+
+def capture_compile_remarks(compile_fn: Callable[[], Any], log_path: Optional[str] = None) -> Tuple[Any, Dict[str, Any]]:
+    """Run `compile_fn()` while capturing OS-level fd 1/2 (C++ MLIR remarks) and return `(result, remarks_dict)`."""
+    import os
+    import tempfile
+
+    sys.stdout.flush()
+    sys.stderr.flush()
+    saved_out = os.dup(1)
+    saved_err = os.dup(2)
+    tmp_f = tempfile.NamedTemporaryFile(mode="w+b", prefix="hbdk_remarks_", suffix=".log", delete=False)
+    tmp_path = tmp_f.name
+    tmp_f.close()
+    try:
+        with open(tmp_path, "wb") as sink:
+            os.dup2(sink.fileno(), 1)
+            os.dup2(sink.fileno(), 2)
+            try:
+                res = compile_fn()
+            finally:
+                sys.stdout.flush()
+                sys.stderr.flush()
+                os.dup2(saved_out, 1)
+                os.dup2(saved_err, 2)
+        with open(tmp_path, "r", encoding="utf-8", errors="replace") as rf:
+            raw_log = rf.read()
+        if log_path:
+            os.makedirs(os.path.dirname(os.path.abspath(log_path)), exist_ok=True)
+            with open(log_path, "w", encoding="utf-8") as lf:
+                lf.write(raw_log)
+        return res, parse_compile_remarks(raw_log)
+    finally:
+        os.close(saved_out)
+        os.close(saved_err)
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
 
 
 def check_bc_loadable_subprocess(bc_path: str, timeout: int = 60) -> Tuple[bool, str]:
@@ -418,12 +575,16 @@ class HpcRegionSpec:
     op_indices: Tuple[int, ...] = ()
     mod_prefixes: Tuple[str, ...] = ()
     predicate: Optional[Callable[[int, Operation], bool]] = None
+    fusion_type: str = "Generic"  # "Generic" | "MLP" | "QKV_PROJECTION" | "GDN_GENERIC"
+    gdn_presplit: Optional[str] = None  # e.g. "P4" | "P8" | "P16" | "P32" (HBDK 4.16+)
+    gdn_merge: Optional[str] = None     # e.g. "M1" | "M2" | "M4" (HBDK 4.16+)
     in_layout: Layout = Layout.Ls16WxC
     out_layout: Layout = Layout.Ls16WxC
     in_layouts_by_idx: Dict[int, Layout] = field(default_factory=dict)
     out_layouts_by_idx: Dict[int, Layout] = field(default_factory=dict)
     tiling: Optional[List[Tuple[int, int]]] = None
     tiling_output_idx: int = 0
+    tiling_by_idx: Dict[int, Optional[List[Tuple[int, int]]]] = field(default_factory=dict)
     memory: MemorySpace = MemorySpace.L2M
     memory_by_idx: Dict[int, MemorySpace] = field(default_factory=dict)
     exclude_ops: Tuple[str, ...] = ()
@@ -1647,26 +1808,31 @@ class QatBcHpcEditor:
                     f"'{spec.name}' (Forbidden Zone #4: blocks automatic Flash-SDPA -> +26% latency, 12.5x DDR Spill). "
                     f"Pass allow_forbidden_ops=True only for negative tests."
                 )
-            if is_swiglu_or_linear_mlp_region(region_ops):
+            eff_ft = spec.fusion_type if spec.fusion_type in SUPPORTED_FUSION_TYPES else "Generic"
+            if is_swiglu_or_linear_mlp_region(region_ops) and eff_ft != "MLP":
                 raise ValueError(
                     f"Refusing to wrap pure Linear/SwiGLU MLP region '{spec.name}' (0 Conv2d, >=2 Linear/Matmul) "
-                    f"in manual HpcContext (Forbidden Zone #6: generic MLP codegen fails in MlpCodegen.cpp, "
+                    f"in Generic HpcContext (Forbidden Zone #6: generic MLP codegen fails in MlpCodegen.cpp, "
                     f"MLP_UP/DOWN split regresses latency by +17.0% / DDR +31.7%, and full-graph 8xMLP under "
-                    f"tight 12 MiB L2M regresses +1.51 ms via +115..130 MiB L2M contention)."
+                    f"tight 12 MiB L2M regresses +1.51 ms via +115..130 MiB L2M contention). "
+                    f"If deliberately benchmarking dedicated MLP codegen on large-M/loose-L2M models, pass fusion_type='MLP'."
                 )
-            if is_token_3d_generic_region(region_ops) and spec.name not in ("MLP", "QKV_PROJECTION"):
+            if is_token_3d_generic_region(region_ops) and eff_ft not in ("MLP", "QKV_PROJECTION", "GDN_GENERIC"):
                 raise ValueError(
                     f"Refusing to wrap 3D token region '{spec.name}' (0 Conv2d, rank-3 outputs) in Generic "
-                    f"HpcContext (Empirical V2: triggers b30-opt Codegen Failed). Pass allow_forbidden_ops=True "
-                    f"only for explicit negative/diagnostic tests."
+                    f"HpcContext (Empirical V2: triggers b30-opt Codegen Failed). Pass fusion_type in "
+                    f"{{'MLP','QKV_PROJECTION','GDN_GENERIC'}} or allow_forbidden_ops=True only for negative tests."
                 )
 
-        if is_spatial_splitting_tiling(spec.tiling) and not spec.allow_halo_tiling and has_spatial_halo_conv(region_ops):
-            raise ValueError(
-                f"Refusing explicit spatial tiling {spec.tiling} on 3x3/halo Conv region '{spec.name}' "
-                f"(Forbidden Zone #3: causes +35.4% DDR/latency regression or stride-2 compile crash). "
-                f"Use tiling=None (transpose folding) or non-splitting tiling=[(1, 1)] (layout/memory activation)."
-            )
+        all_tilings: List[Optional[Sequence[Tuple[int, int]]]] = [spec.tiling]
+        all_tilings.extend(spec.tiling_by_idx.values())
+        for t_spec in all_tilings:
+            if is_spatial_splitting_tiling(t_spec) and not spec.allow_halo_tiling and has_spatial_halo_conv(region_ops):
+                raise ValueError(
+                    f"Refusing explicit spatial tiling {t_spec} on 3x3/halo Conv region '{spec.name}' "
+                    f"(Forbidden Zone #3: causes +35.4% DDR/latency regression or stride-2 compile crash). "
+                    f"Use tiling=None (transpose folding) or non-splitting tiling=[(1, 1)] (layout/memory activation)."
+                )
 
         if not spec.allow_dangling_pre_process:
             region_set = set(region_ops)
@@ -1734,28 +1900,66 @@ class QatBcHpcEditor:
         if not live_outs:
             raise ValueError(f"HpcRegionSpec({spec.name}) has 0 live-out values")
 
-        def _safe_4d_layout(val: Value, requested_lay: Layout) -> Layout:
+        def _safe_tensor_layout(val: Value, requested_lay: Layout, allow_non4d_explicit: bool = False) -> Layout:
             vty = val.type
-            if not isinstance(vty, RankedTensorType) or vty.rank != 4:
+            if not isinstance(vty, RankedTensorType):
                 return Layout.LsNone
             el_s = str(vty.element_type).lower()
             if any(idx_tok in el_s for idx_tok in ("si32", "si64", "ui32", "ui64", "i32", "i64", "i1")):
                 return Layout.LsNone
-            return requested_lay
+            if vty.rank == 4:
+                return requested_lay
+            if allow_non4d_explicit and vty.rank in (2, 3):
+                return requested_lay
+            return Layout.LsNone
+
+        eff_ft = spec.fusion_type if spec.fusion_type in SUPPORTED_FUSION_TYPES else "Generic"
+        allow_non4d = eff_ft in ("MLP", "QKV_PROJECTION", "GDN_GENERIC")
 
         in_infos = [
-            HpcInfo(layout_infos=_safe_4d_layout(live_ins[i], spec.in_layouts_by_idx.get(i, spec.in_layout)))
+            HpcInfo(
+                layout_infos=_safe_tensor_layout(
+                    live_ins[i],
+                    spec.in_layouts_by_idx.get(i, spec.in_layout),
+                    allow_non4d_explicit=(allow_non4d or i in spec.in_layouts_by_idx),
+                )
+            )
             for i in range(len(live_ins))
         ]
         out_infos = []
+        auto_warned = False
         for i in range(len(live_outs)):
-            eff_out_lay = _safe_4d_layout(live_outs[i], spec.out_layouts_by_idx.get(i, spec.out_layout))
-            tiling = spec.tiling if (spec.tiling and i == spec.tiling_output_idx and eff_out_lay != Layout.LsNone) else None
+            eff_out_lay = _safe_tensor_layout(
+                live_outs[i],
+                spec.out_layouts_by_idx.get(i, spec.out_layout),
+                allow_non4d_explicit=(allow_non4d or i in spec.out_layouts_by_idx),
+            )
+            vty_out = live_outs[i].type
+            is_tileable_tensor = (
+                isinstance(vty_out, RankedTensorType)
+                and vty_out.rank >= 2
+                and not any(idx_tok in str(vty_out.element_type).lower() for idx_tok in ("si32", "si64", "ui32", "ui64", "i32", "i64", "i1"))
+            )
+            if i in spec.tiling_by_idx:
+                raw_t = spec.tiling_by_idx[i]
+                tiling = raw_t if (raw_t and is_tileable_tensor) else None
+            else:
+                tiling = spec.tiling if (spec.tiling and i == spec.tiling_output_idx and is_tileable_tensor) else None
+            eff_mem = spec.memory_by_idx.get(i, spec.memory)
+            if eff_mem == MemorySpace.Auto and not auto_warned:
+                warnings.warn(
+                    f"Region '{spec.name}' binds MemorySpace.Auto(-1), which lowers identically to "
+                    f"MemorySpace.Ddr on HBDK4 (V1 empirical finding). Use MemorySpace.L1M / MemorySpace.L2M "
+                    f"for on-chip residency or MemorySpace.Ddr explicitly.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                auto_warned = True
             out_infos.append(
                 HpcInfo(
                     layout_infos=eff_out_lay,
                     tiling_infos=tiling,
-                    memory_info=spec.memory_by_idx.get(i, spec.memory),
+                    memory_info=eff_mem,
                 )
             )
 
@@ -1766,7 +1970,15 @@ class QatBcHpcEditor:
 
         with self.ctx, first_op.location, InsertionPoint(first_op):
             infos_in = bind_hpc_value_info(live_ins, in_infos)
-            with _make_hpc_context(infos_in, ctx=self.ctx, block=self.block, name=spec.name):
+            with _make_hpc_context(
+                infos_in,
+                ctx=self.ctx,
+                block=self.block,
+                loc_info=spec.name,
+                fusion_type=eff_ft,
+                gdn_presplit=spec.gdn_presplit,
+                gdn_merge=spec.gdn_merge,
+            ):
                 start_indicator = list(self.block.operations)[-1]
                 start_indicator.move_before(first_op)
                 bind_hpc_value_info(live_outs, out_infos)

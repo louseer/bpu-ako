@@ -204,10 +204,22 @@ def main():
         cmd.append("--enable-hpc")
     if opts.get("max_layer_group_size") is not None:
         cmd.extend(["--max-layer-group-size", str(int(opts["max_layer_group_size"]))])
+    if opts.get("debug") is True:
+        cmd.append("--debug")
+    elif opts.get("debug") is False:
+        cmd.append("--no-debug")
+    if opts.get("enable_merge_layer"):
+        cmd.append("--enable-merge-layer")
+    if opts.get("max_time_per_fc") is not None:
+        cmd.extend(["--max-time-per-fc", str(float(opts["max_time_per_fc"]))])
     if opts.get("max_l2m_mb") is not None:
         cmd.extend(["--max-l2m-mb", str(float(opts["max_l2m_mb"]))])
     elif opts.get("max_l2m_size") is not None:
         cmd.extend(["--max-l2m-mb", str(float(opts["max_l2m_size"]) / (1024.0 * 1024.0))])
+    if opts.get("alloc_l2m_only_for_specified"):
+        cmd.append("--alloc-l2m-only-for-specified")
+    if opts.get("print_l2m_search_report"):
+        cmd.append("--print-l2m-search-report")
     if opts.get("input_no_padding"):
         cmd.append("--input-no-padding")
     if opts.get("output_no_padding"):
@@ -217,6 +229,7 @@ def main():
     if not os.path.isfile(out_hbm):
         raise SystemExit("apply_full_recipe.py did not produce model.hbm")
 
+    apply_report = _load_json(out_rep) if os.path.isfile(out_rep) else {}
     manifest = interface_manifest(iface)
     with open(os.path.join(args.out, "manifest.json"), "w", encoding="utf-8") as fh:
         json.dump(manifest, fh, indent=2)
@@ -231,6 +244,7 @@ def main():
         "equiv_spec": equiv_spec,
         "recipe": recipe,
         "post_convert_bc_edited": False,
+        "compiler_remarks": apply_report.get("compiler_remarks"),
         "hbm": out_hbm,
         "hbm_sha256": sha256_file(out_hbm),
         "bc": out_conv if os.path.isfile(out_conv) else None,

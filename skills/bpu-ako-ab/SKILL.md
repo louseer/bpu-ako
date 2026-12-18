@@ -18,10 +18,10 @@ description: Unified AKO-style iterate-and-gate optimization loop for Horizon BP
     2. `E-CSE`：迭代量化感知全局 CSE 与展开循环不变量提升（消除跨 Diffusion 步完全重复的 Cross-Attention K/V 投影与 LayerNorm、跨 16 个 Block 重复构造的 `1.09 MB` Attention Mask、重复 `SiLU(t)` LUT 与重复 `x + pos_emb`）；
     3. `E-FUSE`：穿透 `constant [Out,In,1,1] -> fq(axis=0) -> reshape [Out,In] -> linear` 的同源 `1×1 Conv` / `Linear` 横向合批（静态合成单一权重常量与 per-channel `const_fake_quant`，贪心通道分块并做只读 `convert()` 预检守卫 Flash-SDPA 融合计数不降级）；
     4. `solution/bc_patch.py`：模型专属 pre-convert QAT `.bc` 代数降维钩子。
-  - **解耦阶段 2 — `BC_HPC` + `B`（由独立 Skill `bpu-qat-bc-hpc-opt` 执行）**：
-    通过 `solution/qat_bc_recipe.json` 与 `solution/compile_opts.json`，在干净的等价 QAT `.bc` 上叠加块级量化安全 `HpcContext`（8 MiB L1M-first / Adaptive）、参考 HBM 端口剥离对齐与编译调度收敛寻优：
+  - **解耦阶段 2 — `BC_HPC` + `B`（由独立 Skill `bpu-qat-bc-hpc-opt` v3.6 执行）**：
+    通过 `solution/qat_bc_recipe.json` 与 `solution/compile_opts.json`，在干净的等价 QAT `.bc` 上叠加块级量化安全 `HpcContext`（8 MiB L1M-first / Adaptive，自动绑定 `in_layout=LsAny` + `out_layout=Ls16WxC` + 非切分哨兵 `tiling=[[1,1]]` 激活片上驻留；自动对 Law 7 `BARRIER_RISK_OVERLAP` 高重叠模块降权并细分块）、参考 HBM 端口剥离对齐、`debug` 形态对齐与编译器 Remark 可观测性（OS fd 级捕获 Flash-Attn/SDPA/QKV/Unfold 计数并透传至 `build.json`）：
     1. **默认取消 L2M 搜索，锁死与 Baseline 模型等同**：除非用户明确要求搜索 L2M，默认绝不改动 L2M 配额（自动继承 `ref_deploy.hbm` / baseline 的 `max_l2m_size`）；
-    2. **`max_layer_group_size` 编译搜索仅测 `lg=60` 单值**：消除 `32/48/84` 多点冷缓存全图重编黑洞（端到端节省 `50%+` 编译耗时）。
+    2. **`max_layer_group_size` 编译搜索仅测 `lg=60` 单值**：消除 `32/48/84` 多点冷缓存全图重编黑洞（端到端节省 `50%+` 编译耗时），并支持可选的 `enable_merge_layer` / `max_time_per_fc` / `debug` 显式透传。
   - **硬性红线（必须严格遵守）**：**`convert()` 后的 backend `.bc` 严禁触碰**（默认固化 `forbid_post_convert_bc_edit: true` 与 `--forbid-post-convert-edit`；所有 `.bc` 算子改写 100% 限定在 pre-convert QAT HBIR 层完成）。
 - **统一实测与剖析底座：`bpu-hwperf-analyzer`**
   - 覆盖全部 **4 块开发板**：专属 J6P `10.64.61.147`（`/map`）、大内存 J6P `10.68.6.101`（`/userdata`）、共用 J6P `10.64.61.25`（`/tmp` + 120s 空闲守卫）、共用 S6P `10.103.122.120`（`/tmp` + 120s 空闲守卫）；
@@ -135,7 +135,7 @@ python3 "$D" report \
 完成 `Stage P1`（及可选 `Stage P2`）后，默认输出**双 HTML 互链交付物**，统一持久化至 `/horizon-bucket/OE-bucket/users/<当前用户>/<project>/` 并以 `hviz` 静态链接交付（详细骨架、表头口径、防坑与可视化规范见 [`references/report-writing-guide.md`](references/report-writing-guide.md)）：
 
 - **交付物 A — 四账合一微架构剖析 HTML**：由 `ako_unified_driver.py report` 自动生成（1μs 时间线、7 硬件单元、L1M/L2M 活区水位与 Tile 下钻）。
-- **交付物 B — AKO 优化分析与复盘总报告 HTML**（零外链单文件 HTML，必须覆盖以下 8 个章节）：
+- **交付物 B — AKO 优化分析与复盘总报告 HTML**（由 `scripts/build_ako_summary_report.py` 及 `ako_unified_driver.py report` 自动生成零外链单文件 HTML，覆盖以下 8 个章节并与交付物 A 互链）：
   1. **执行摘要与 KPI 卡片**：明确主交付（E0 0-Byte 封板版）与可选 E1 备选，给出延迟双口径降幅、噪声倍数、`DDR/L2M`、3-Seed 精度与 `0 CPU hbtl` 结论；
   2. **部署契约、测试环境与公平口径**：芯片/板卡/绑核/实测主频、编译参数与 baseline L2M 锁定声明；**跨 HBDK 版本时强制拆开「原始参考 HBM」与「同版本同契约 Baseline」**，严禁把版本漂移混算为优化收益；
   3. **全变体总对照表**：Baseline / E0 Trunk / E1 Branch 统一列示 5-run `[min, max]`、DDR Load/Store/Total、L2M、SHA-256、3-Seed 精度与门禁判决；

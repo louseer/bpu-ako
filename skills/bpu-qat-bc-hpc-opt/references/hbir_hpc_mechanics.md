@@ -1,6 +1,6 @@
-# HBIR Lowering Mechanics, `tiling=[(1,1)]` Activation, Warm-Cache Bucketing & L1M-First Hierarchy (v3.4)
+# HBIR Lowering Mechanics, `tiling=[(1,1)]` + `LsAny`, Remark Observability & Warm-Cache Bucketing (v3.6)
 
-Reference guide for export-free pre-convert QAT `.bc` (`hbir`/`qnt` dialect) transformation, per-port reference HBM contract & baseline L2M quota alignment, SSA dominance invariants, Warm-Cache-First scheduling, and HBDK 4.8–4.16.1 compatibility.
+Reference guide for export-free pre-convert QAT `.bc` (`hbir`/`qnt` dialect) transformation, per-port reference HBM contract / baseline L2M quota / debug parity alignment, SSA dominance invariants, `fusion_type` vs `loc_info` decoupling, OS-fd compiler remark observability, Warm-Cache-First scheduling, automated `loo-ablate`, and HBDK 4.8–4.16.1 compatibility.
 
 ---
 
@@ -42,8 +42,14 @@ Single-entry BPU HBM binary (0 CPU hbtl, exact deployment IO & baseline L2M cont
    - When `HpcInfo.tiling_infos=None`, `b30-opt` lowers `hbdk.fusion` without explicit tile-anchored memory/layout constraints — meaning `MemorySpace.L1M` and `MemorySpace.L2M` (as well as `Ls16WxC` vs `LsAny`) compile to **byte-identical HBMs** (same SHA-256). However, the `hbdk.fusion` boundary itself still eliminates redundant `hbdk.transpose` ops (`1204T1 dyn_bev`: `3 -> 2` transposes, `-10.37%` E0 Bit-Exact).
    - Passing non-splitting sentinel `tiling=[(1, 1)]` sets `tilingAxes=[1], tilingNum=[1]` without spatially slicing the tensor (so `3×3` conv halo overlap stays zero and `is_spatial_splitting_tiling([(1, 1)]) == False`), while unlocking explicit `Layout` (`Ls16WxC` / `LsAllC` / `LsAny` / `LsNone`) and `MemorySpace` (`L1M` vs `L2M`) differentiation in `b30-opt`.
    - Any real spatial splitting (`num > 1`, e.g. `[(-3, 32)]` or `[(1, 2)]`) on 3×3 / stride-2 conv chains causes halo DDR explosion (`+35.4%`) or `b30-opt` failure and is blocked by `is_spatial_splitting_tiling` + `has_spatial_halo_conv`.
-2. **`MemorySpace.Auto` Equals `MemorySpace.Ddr` (V1)**:
-   - `MemorySpace.Auto` (`-1`) lowers identically to `MemorySpace.Ddr` (verified byte-identical SHA-256 on `dyn_bev`). Always specify `MemorySpace.L1M` or `MemorySpace.L2M` explicitly (or `"Adaptive"` in recipe JSONs, which selects `L1M` when `max_l2m_size == 0` and `L2M` otherwise).
+2. **`MemorySpace.Auto` Equals `MemorySpace.Ddr` (V1) & Per-Output `tiling_by_idx`**:
+   - `MemorySpace.Auto` (`-1`) lowers identically to `MemorySpace.Ddr` (verified byte-identical SHA-256 on `dyn_bev`). `wrap_region()` emits a `UserWarning` whenever `MemorySpace.Auto` is bound; always specify `MemorySpace.L1M` or `MemorySpace.L2M` explicitly (or `"Adaptive"` in recipe JSONs, which selects `L1M` when `max_l2m_size == 0` and `L2M` otherwise).
+   - Multi-output `HpcContext` regions can bind per-output non-splitting sentinels via `HpcRegionSpec.tiling_by_idx` (or `"tiling_by_idx": {"0": [[1, 1]], "1": [[1, 1]]}` in recipe JSONs).
+3. **`debug` Parity, Prebuilt `--baseline-hbm` Reuse & `debug=False` 7-Unit `delta` Fallback (v3.5)**:
+   - Both `fast_hpc_search.py` and `apply_full_recipe.py` auto-match `compile(..., debug=...)` to `--ref-hbm`'s `.horizon.debug_info` section presence (override with `--debug` / `--no-debug`).
+   - Passing `--baseline-hbm <path>` to `fast_hpc_search.py` skips recompiling `00_base` and uses the prebuilt same-version HBM directly as the on-board 3-seed Bit-Exact reference.
+   - When `hbdk4-perf` decodes a `debug=False` HBM, its JSON `details` array is empty; `apply_full_recipe.py delta` automatically falls back to `--base-hwperf-log` / `--cand-hwperf-log` (or a sibling `*.log`) to unwrap 24-bit HPM counters and recover exact 7-unit (`LOAD/STORE/TAE/TRANS/VAE/VPU/AAE`) union busy deltas.
+   - `apply_full_recipe.py loo-ablate` automates warm-cache Leave-One-Out full-graph region pruning (`loo_00_all_regions`, `loo_XX_drop_<region>`, `loo_NN_drop_all_regions`) with SHA-256 HBM deduplication.
 3. **`MemorySpace.L2M` Pinning Under `alloc_l2m_only_for_specified=True` (V2 — Opt-in Only)**:
    - `alloc_l2m_only_for_specified=True` disables automatic compiler L2M allocation while still honoring explicit `MemorySpace.L2M` `HpcInfo` pins. Because flipping this flag invalidates the entire compile cache (cold compile `~215.6 min` on `1204T1`) and changes the L2M allocation model away from baseline, it is **strictly opt-in** (`--include-l2m-spec-only` / `--alloc-l2m-only-for-specified`) and disabled by default.
 4. **Why `.hbo` Multi-Stage `hbdk-lld link` Is Removed from Default Workflow (v3.4)**:
@@ -76,6 +82,9 @@ Single-entry BPU HBM binary (0 CPU hbtl, exact deployment IO & baseline L2M cont
      - **Phase 3A-1 (Primers)**: Compile ONE representative (`base` / `graph_passes_only`) per cache bucket first to populate disk cache cleanly.
      - **Phase 3A-2 (Warm Siblings)**: Compile all remaining `HpcContext` / LOO variants in that bucket on the hot disk cache.
    - If `--cache-dir` points under `/horizon-bucket/` (JuiceFS), the script automatically redirects the cache directory to fast local `/tmp/hbdk_cache_<uid>_<hash>` to avoid FUSE lock contention.
-3. **HBDK 4.11 `loc_info` vs 4.14+ `name` & Cross-Version Migration**:
-   - `_make_hpc_context()` adapts automatically between `HpcContext(..., loc_info=name)` (4.11.x) and `HpcContext(..., name=name)` (4.14–4.16+).
+3. **`HpcContext` `fusion_type` vs `loc_info` Decoupling & OS-fd Compiler Remark Capture (v3.6)**:
+   - `_make_hpc_context()` passes `loc_info=spec.name` (human-readable label) and `name="" if fusion_type == "Generic" else fusion_type` (compiler `symbolizeFusionType()` routing: `Generic` / `MLP` / `QKV_PROJECTION` / `GDN_GENERIC`), with automatic HBDK 4.16+ signature detection for `gdn_presplit` / `gdn_merge`.
+   - `build_layout_map()` dynamically loads all 10 `Layout` enums (`Ls16WxC`, `Ls1W`, `LsAllC`, `LsAllH`, `LsAllW`, `LsAny`, `LsMvOnC`, `LsNone`, `LsResize`, `LsSlice`). On `tiling=[(1, 1)]` L1M/L2M candidates, `in_layout="LsAny"` inherits upstream native layout (per `B30FusionLayout.cpp`) without forcing redundant entry `hbdk.trans_layout`.
+   - `capture_compile_remarks()` duplicates POSIX fd 1/2 around `hbdk4.compiler.compile()` so C++ MLIR `emitRemark()` lines (`High performance Flash Attention / SDPA / QKV / MLP / MoE Detected` and `Codegen Failed` / `Perf Regression` / `GdnGeneric Unfold` / `Tiling generic op failed`) are captured into `search_summary.json` and `integration_report.json` at zero compile overhead.
+   - Cache bucket keys isolate `(enable_hpc, balance, max_layer_group_size, max_l2m_size, alloc_l2m_only_for_specified, enable_merge_layer)`.
    - When migrating BCs across HBDK versions, use `scan_and_slice_bc.py sanitize-bc` (`get_asm(enable_debug_info=True)`), never `str(module)`.
