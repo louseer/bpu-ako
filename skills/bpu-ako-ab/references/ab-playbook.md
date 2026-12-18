@@ -36,9 +36,14 @@
 2. **Iter 2（`BC_EQUIV` 横向合批）**：开启 `enable_sibling_fusion: true`（先 `protect_attention_qkv: true`，若模型 Q/KV 后有 `LayerNorm` 隔离可在下一轮单变量测试 `protect_attention_qkv: false` 并核验 SDPA 计数不变）。
 3. **Iter 3（`BC_EQUIV` 模型专属钩子）**：若 `prof.txt` 仍显示特定静态网格或重复代数链，在 `solution/bc_patch.py` 编写针对性 pre-convert HBIR 等价重写并置 `enable_bc_patch: true`。
 4. **Iter 4..K（`BC_HPC` 片上驻留）**：针对存在 4D Conv 激活 Spill 的子模块，在 `solution/qat_bc_recipe.json` 逐块添加 L1M/L2M `HpcContext`。
-5. **Iter K+1（`Level B` 编译旋钮收敛规范）**：
+5. **Iter K+1（`Level B` 编译旋钮收敛规范，主干 E0 收官封板）**：
    - **默认取消 L2M 搜索**：`max_l2m_mb` / `max_l2m_size` 必须保持与 baseline 模型完全等同（自动从 `ref_deploy.hbm` 继承），除非用户明确要求搜索 L2M；
-   - **`max_layer_group_size` 只搜索 `lg=60` 单一值**：不扫描 `32/48/80/84`，避免全图编译缓存 `0%` 命中的冷重编耗时黑洞。
+   - **`max_layer_group_size` 只搜索 `lg=60` 单一值**：不扫描 `32/48/80/84`，避免全图编译缓存 `0%` 命中的冷重编耗时黑洞；
+   - 主干完成 `reshuffle + final` 门禁验收后提交封板（`ako-e0-sealed`）。
+6. **Phase 2（后置独立 `ako/e1-opt` 分支，E1 数学等价验证迭代）**：
+   - **严禁在主干 E0 阶段混入 E1 候选**；必须在 E0 封板后执行 `ako_unified_driver.py init-e1-branch --workspace .` 切出独立 Git 分支 `ako/e1-opt`；
+   - 在 E0 最优配置之上按单变量顺序验证 E1 候选（① `E1-COMMUTE`：`Resize2d <-> 1×1 Conv(C_out<=C_in)`；② `E1-RMSNORM`：手写分解态 `x*rsqrt(mean(x^2)+eps) -> hbir.rms_norm`；③ `E1-MIXED-FUSE`：跨 `out_fq` 兄弟合批）；
+   - 使用 `check_gates.py --tier E1` 考核：同时要求 `cos >= 0.999`、`0 CPU hbtl`，且**相对 E0 封板最优继续取得 `> 2×noise` 净延迟加速**才予保留。
 
 ## 3. 迭代纪律
 

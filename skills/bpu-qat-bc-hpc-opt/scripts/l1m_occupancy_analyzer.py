@@ -26,11 +26,11 @@ Enforces J6P 3-Tier On-Chip Memory Hierarchy Priority (Single-Core Execution):
   3. Tier-3 Last Resort — External DDR: only true IO and capacity-exceeding tensors.
 
 Classifies low-watermark activation spills (`L1M_max < 5.5 MiB`) into four actionable
-buckets and emits L1M-first prescriptions (`MemorySpace.L1M` micro-blocks, closed-loop
-no-halo tiling, and `lg` / `.hbo` stage tuning):
+buckets and emits L1M-first prescriptions (`MemorySpace.L1M` micro-blocks with
+non-splitting `tiling=[(1, 1)]`, closed-loop no-halo tiling, and single-point `lg=60` tuning):
   - `SHORT_CHAIN_BREAK` (`topo_dist <= 60`, normal Conv/Eltwise premature group break)
-    -> route to `MemorySpace.L1M` fine-grained block `HpcContext` (`<=8..12` Convs),
-       global `--sweep-lg`, or full-graph min-cut heterogeneous `.hbo` `link`;
+    -> route to `MemorySpace.L1M` fine-grained block `HpcContext` (`<=8..12` Convs)
+       or single-point `--sweep-lg 60` (`enable_hpc=True`, shared `--cache-dir`);
   - `BYPASS_OR_NO_HALO_TILING` (warp bypass or halo-free `1x1 Conv / Linear / Eltwise`
     over-tiled group) -> route to micro-block `HpcContext(MemorySpace.L1M)` or
     closed-loop no-halo tiling `N_new = max(1, ceil(N_cur * l1m_max_mb / 6.8))`
@@ -615,16 +615,17 @@ def classify_spill_and_prescribe(
         )
         action = (
             f"Short-range premature LG break (`topo_distance={max_consumer_topo_distance} <= {long_skip_topo_dist}`"
-            f"{hit_cap_note}): bind fine-grained `MemorySpace.L1M` `block_partition` (`<=8..12` Convs), "
-            f"sweep `--sweep-lg 60`, or apply full-graph min-cut heterogeneous `.hbo` `link` "
-            f"(`stage_hbo_pipeline.py`).{tiling_guard}"
+            f"{hit_cap_note}): bind fine-grained `MemorySpace.L1M` `block_partition` (`<=8..12` Convs, "
+            f"with non-splitting `tiling=[(1, 1)]` when differentiating L1M vs L2M) or test single-point "
+            f"`--sweep-lg 60` with `enable_hpc=True` and shared `--cache-dir`.{tiling_guard}"
         )
         recipe_hint = {
-            "lever": "l1m_block_hpc_or_sweep_lg_or_staged_hbo",
+            "lever": "l1m_block_hpc_or_sweep_lg60",
             "mod_prefix": mod_prefix,
             "memory": "L1M",
             "block_partition": True,
             "max_convs_per_block": 8,
+            "tiling": [(1, 1)],
             "explicit_spatial_tiling_allowed": not has_halo_conv,
         }
 

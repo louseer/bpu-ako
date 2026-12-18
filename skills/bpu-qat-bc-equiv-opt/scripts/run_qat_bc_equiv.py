@@ -134,6 +134,14 @@ def cmd_scan(args: argparse.Namespace) -> None:
             "linear_branches_saved": fuse_after_cse_relaxed_qkv["linear_branches_saved"],
             "linear_groups": fuse_after_cse_relaxed_qkv["linear_groups"],
         },
+        "e1_opportunities": {
+            "resize_conv1x1_count": fuse_after_cse["resize_conv1x1_count"],
+            "resize_conv1x1_sites": fuse_after_cse["resize_conv1x1_sites"],
+            "decomposed_rmsnorm_count": fuse_after_cse["decomposed_rmsnorm_count"],
+            "decomposed_rmsnorm_sites": fuse_after_cse["decomposed_rmsnorm_sites"],
+            "mixed_out_fq_extra_conv_groups": fuse_after_cse["e1_mixed_out_fq_extra_conv_groups"],
+            "mixed_out_fq_extra_linear_groups": fuse_after_cse["e1_mixed_out_fq_extra_linear_groups"],
+        },
     }
     print(
         f"[bpu-qat-bc-equiv-opt scan] E-CSE={cse_info['total_cse_eliminated']} ops | "
@@ -141,7 +149,9 @@ def cmd_scan(args: argparse.Namespace) -> None:
         f"E-FUSE Conv1x1={fuse_after_cse['conv1x1_group_count']} groups "
         f"Linear(strict)={fuse_after_cse['linear_group_count']} groups "
         f"Linear(qkv-norm-isolated)={fuse_after_cse_relaxed_qkv['linear_group_count']} groups | "
-        f"E-COMMUTE(E1)={fuse_after_cse['resize_conv1x1_count']} sites"
+        f"E1[COMMUTE={fuse_after_cse['resize_conv1x1_count']}, "
+        f"RMSNORM={fuse_after_cse['decomposed_rmsnorm_count']}, "
+        f"MIXED_FQ=+{fuse_after_cse['e1_mixed_out_fq_extra_conv_groups'] + fuse_after_cse['e1_mixed_out_fq_extra_linear_groups']}]"
     )
     if args.out_json:
         os.makedirs(os.path.dirname(os.path.abspath(args.out_json)), exist_ok=True)
@@ -157,7 +167,11 @@ def cmd_apply(args: argparse.Namespace) -> None:
         apply_redundancy_elimination,
         assert_pre_convert_qat_bc,
     )
-    from equiv_passes_fusion import apply_resize_conv_commutation, apply_sibling_fusion
+    from equiv_passes_fusion import (
+        apply_decomposed_rmsnorm_fusion,
+        apply_resize_conv_commutation,
+        apply_sibling_fusion,
+    )
 
     spec: Dict[str, Any] = {}
     if args.spec and os.path.isfile(args.spec):
@@ -167,7 +181,9 @@ def cmd_apply(args: argparse.Namespace) -> None:
     enable_cse = bool(args.enable_cse or spec.get("enable_cse", False))
     enable_redund = bool(args.enable_redund or spec.get("enable_redundancy_elim", False))
     enable_fusion = bool(args.enable_fusion or spec.get("enable_sibling_fusion", False))
-    allow_e1 = bool(args.allow_e1 or spec.get("allow_e1_commute", False))
+    allow_e1_commute = bool(args.allow_e1 or args.allow_e1_commute or spec.get("allow_e1_commute", False))
+    allow_e1_rmsnorm = bool(args.allow_e1_rmsnorm or spec.get("allow_e1_rmsnorm_fusion", False))
+    allow_e1_mixed_fq = bool(args.allow_e1_mixed_out_fq or spec.get("allow_e1_mixed_out_fq", False))
     do_replace_idx = bool(args.replace_index_type or spec.get("replace_index_type", False))
     protect_qkv = bool(
         spec.get("protect_attention_qkv", True)
@@ -215,24 +231,26 @@ def cmd_apply(args: argparse.Namespace) -> None:
         )
 
     # 4. Pass E-FUSE (Horizontal sibling 1x1 Conv & 4D-reshape-aware Linear fusion)
-    if enable_fusion:
+    if enable_fusion or allow_e1_mixed_fq:
         report["passes_applied"]["e_fuse"] = apply_sibling_fusion(
             mod,
             max_conv_out_channels=max_conv_ch,
             max_linear_out_channels=max_lin_ch,
             fuse_conv=bool(spec.get("fuse_conv", True)),
             fuse_linear=bool(spec.get("fuse_linear", True)),
-            allow_e1_mixed_out_fq=False,
+            allow_e1_mixed_out_fq=allow_e1_mixed_fq,
             protect_attention_qkv=protect_qkv,
         )
 
     # 5. Post-fusion algebraic cleanup if redundancy pass is enabled
-    if enable_redund and (enable_cse or enable_fusion):
+    if enable_redund and (enable_cse or enable_fusion or allow_e1_mixed_fq):
         report["passes_applied"]["e_redund_post"] = apply_redundancy_elimination(mod)
 
-    # 6. Optional Pass E-COMMUTE (E1 Resize2d <-> 1x1 Conv)
-    if allow_e1:
-        report["passes_applied"]["e_commute_e1"] = apply_resize_conv_commutation(mod)
+    # 6. Post-E0 Opt-In E1 Mathematical-Equivalence Passes (for dedicated E1 verification branch)
+    if allow_e1_commute:
+        report["passes_applied"]["e1_commute"] = apply_resize_conv_commutation(mod)
+    if allow_e1_rmsnorm:
+        report["passes_applied"]["e1_rmsnorm_fusion"] = apply_decomposed_rmsnorm_fusion(mod)
 
     # 7. Optional pre-convert `replace_index_tensor_type()` (eliminates si64 index CPU ops pre-convert!)
     if do_replace_idx and hasattr(mod, "replace_index_tensor_type"):
@@ -302,7 +320,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp_app.add_argument("--enable-redund", action="store_true", default=False)
     sp_app.add_argument("--enable-fusion", action="store_true", default=False)
     sp_app.add_argument("--allow-norm-isolated-qkv-fusion", action="store_true", default=False)
-    sp_app.add_argument("--allow-e1", action="store_true", default=False)
+    sp_app.add_argument("--allow-e1", action="store_true", default=False, help="Alias for --allow-e1-commute")
+    sp_app.add_argument("--allow-e1-commute", action="store_true", default=False, help="Enable E1 Pass E1-COMMUTE (Resize2d <-> 1x1 Conv)")
+    sp_app.add_argument("--allow-e1-rmsnorm", action="store_true", default=False, help="Enable E1 Pass E1-RMSNORM (decomposed RMSNorm -> hbir.rms_norm)")
+    sp_app.add_argument("--allow-e1-mixed-out-fq", action="store_true", default=False, help="Enable E1 Pass E1-MIXED-FUSE (sibling fusion across distinct out_fq scales)")
     sp_app.add_argument("--replace-index-type", action="store_true", default=False)
     sp_app.add_argument("--max-conv-out-channels", type=int, default=512)
     sp_app.add_argument("--max-linear-out-channels", type=int, default=18432)

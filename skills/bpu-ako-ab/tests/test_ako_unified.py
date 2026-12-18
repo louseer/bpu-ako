@@ -13,6 +13,11 @@ if SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, SCRIPTS_DIR)
 
 
+def _read_json(path: str):
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
 class TestAkoUnifiedBackends(unittest.TestCase):
     def test_four_boards_and_boosted_j6p_floor(self):
         import init_workspace as iw
@@ -33,8 +38,6 @@ class TestAkoUnifiedBackends(unittest.TestCase):
         self.assertEqual(boost["freq_source"], "explicit")
 
     def test_qat_bc_workspace_lock_candidate_queue_and_mock_gate_loop(self):
-        import ako_unified_driver as aud
-
         with tempfile.TemporaryDirectory() as tmp:
             fake_runner = os.path.join(tmp, "fake_runner")
             os.makedirs(fake_runner)
@@ -63,7 +66,7 @@ class TestAkoUnifiedBackends(unittest.TestCase):
                 check=True,
             )
 
-            plan = json.load(open(os.path.join(ws, "plan.json"), encoding="utf-8"))
+            plan = _read_json(os.path.join(ws, "plan.json"))
             self.assertEqual(plan["backend"], "qat_bc")
             self.assertEqual(plan["board"], "10.68.6.101")
             self.assertAlmostEqual(plan["int8_peak_tops_per_core"], 54.1, places=1)
@@ -72,7 +75,10 @@ class TestAkoUnifiedBackends(unittest.TestCase):
             self.assertTrue(os.path.isfile(os.path.join(ws, "solution", "bc_patch.py")))
             self.assertTrue(os.path.isfile(os.path.join(ws, "solution", "qat_bc_recipe.json")))
             self.assertTrue(plan["forbid_post_convert_bc_edit"])
-            self.assertEqual(plan["levels"][0], "BC_EQUIV")
+            self.assertEqual(plan["levels"], ["BC_EQUIV", "BC_HPC", "B"])
+            self.assertNotIn("BC_STAGE_HBO", plan["levels"])
+            base_rec = _read_json(os.path.join(ws, "solution", "qat_bc_recipe.json"))
+            self.assertNotIn("stage_hbo", base_rec)
 
             # Lock shared/ and scripts/bench.sh
             subprocess.run(
@@ -101,20 +107,27 @@ class TestAkoUnifiedBackends(unittest.TestCase):
                     "plan-qat-bc",
                     "--workspace", ws,
                     "--scan-json", scan_file,
-                    "--allow-e1",
                 ],
                 check=True,
             )
-            q_doc = json.load(open(os.path.join(ws, "state", "qat_bc_candidates.json"), encoding="utf-8"))
+            q_doc = _read_json(os.path.join(ws, "state", "qat_bc_candidates.json"))
+            e1_doc = _read_json(os.path.join(ws, "state", "qat_bc_e1_candidates.json"))
             step_names = [s["name"] for s in q_doc["steps"]]
-            self.assertEqual(len(q_doc["steps"]), 5)
+            # Phase-1 trunk queue is strictly pure E0 (4 steps: 1 BC_EQUIV + 2 BC_HPC + 1 lg=60; 0 E1 mixed in!)
+            self.assertEqual(len(q_doc["steps"]), 4)
+            self.assertEqual(q_doc["tier"], "E0")
+            self.assertTrue(all(s.get("tier") == "E0" and not s["name"].startswith("e1_") for s in q_doc["steps"]))
+            # Phase-2 E1 queue is pre-staged separately for the post-E0 `ako/e1-opt` branch
+            self.assertEqual(e1_doc["tier"], "E1")
+            self.assertEqual(e1_doc["branch"], "ako/e1-opt")
+            self.assertGreaterEqual(len(e1_doc["steps"]), 2)
             # Default policy: (1) NO L2M search (`lock_l2m_quota_*` absent), (2) ONLY `lg=60` single value searched
             self.assertEqual([n for n in step_names if n.startswith("lock_l2m_quota_")], [])
             self.assertEqual([n for n in step_names if n.startswith("sweep_max_lg_")], ["sweep_max_lg_60"])
-            base_opts = json.load(open(os.path.join(ws, "solution", "compile_opts.json"), encoding="utf-8"))
+            base_opts = _read_json(os.path.join(ws, "solution", "compile_opts.json"))
             self.assertIsNone(base_opts.get("max_l2m_mb"))
 
-            # Apply step 2 (L1M HpcContext for <=8 convs) and verify shared/ integrity remains intact
+            # Apply E0 step 2 (L1M HpcContext for <=8 convs) and verify shared/ integrity remains intact
             subprocess.run(
                 [
                     sys.executable,
@@ -125,11 +138,11 @@ class TestAkoUnifiedBackends(unittest.TestCase):
                 ],
                 check=True,
             )
-            rec = json.load(open(os.path.join(ws, "solution", "qat_bc_recipe.json"), encoding="utf-8"))
+            rec = _read_json(os.path.join(ws, "solution", "qat_bc_recipe.json"))
             self.assertEqual(len(rec["regions"]), 1)
             self.assertEqual(rec["regions"][0]["memory_space"], "L1M")
 
-            # Run baseline and iter-1 via bench.sh --mock-board and verify check_gates.py -> CANDIDATE
+            # Run baseline and iter-1 via bench.sh --mock-board and verify check_gates.py -> E0 CANDIDATE
             env_base = dict(os.environ, AKO_MOCK_LAT_US="200.0", AKO_MOCK_SPREAD_US="1.0")
             subprocess.run(["bash", "scripts/bench.sh", "baseline", "--mock-board"], cwd=ws, env=env_base, check=True)
             env_cand = dict(os.environ, AKO_MOCK_LAT_US="150.0", AKO_MOCK_SPREAD_US="1.0")
@@ -147,10 +160,51 @@ class TestAkoUnifiedBackends(unittest.TestCase):
                 ],
                 check=True,
             )
-            verdict = json.load(open(verdict_json, encoding="utf-8"))
+            verdict = _read_json(verdict_json)
             self.assertEqual(verdict["verdict"], "CANDIDATE")
             self.assertEqual(verdict["gates"]["integrity"]["status"], "PASS")
             self.assertAlmostEqual(verdict["net_gain_us"], 50.0, places=2)
+
+            # Commit sealed E0 winner on trunk, then start post-E0 isolated E1 branch (`ako/e1-opt`)
+            subprocess.run(["git", "config", "user.email", "ako@test.local"], cwd=ws, check=True)
+            subprocess.run(["git", "config", "user.name", "AKO Test"], cwd=ws, check=True)
+            subprocess.run(["git", "add", "-A"], cwd=ws, check=True)
+            subprocess.run(["git", "commit", "-m", "feat: seal E0 winner"], cwd=ws, check=True)
+            trunk_br = subprocess.check_output(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=ws, text=True).strip()
+
+            subprocess.run(
+                [
+                    sys.executable,
+                    os.path.join(SCRIPTS_DIR, "ako_unified_driver.py"),
+                    "init-e1-branch",
+                    "--workspace", ws,
+                ],
+                check=True,
+            )
+            cur_br = subprocess.check_output(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=ws, text=True).strip()
+            self.assertEqual(cur_br, "ako/e1-opt")
+
+            # Apply E1 step 1 on `ako/e1-opt` -> mutates E1 spec only on `ako/e1-opt`, leaving trunk E0 untouched
+            subprocess.run(
+                [
+                    sys.executable,
+                    os.path.join(SCRIPTS_DIR, "ako_unified_driver.py"),
+                    "apply-step",
+                    "--workspace", ws,
+                    "--step", "1",
+                ],
+                check=True,
+            )
+            e1_eq = _read_json(os.path.join(ws, "solution", "qat_bc_equiv_spec.json"))
+            e1_meta = _read_json(os.path.join(ws, "solution", "solution_meta.json"))
+            self.assertTrue(e1_eq["allow_e1_commute"])
+            self.assertEqual(e1_meta["equivalence_tier"], "E1")
+
+            # Switching back to trunk with `-f` (or inspecting trunk git tree) confirms E0 trunk stays 100% pure E0
+            trunk_eq_raw = subprocess.check_output(
+                ["git", "show", f"{trunk_br}:solution/qat_bc_equiv_spec.json"], cwd=ws, text=True
+            )
+            self.assertFalse(json.loads(trunk_eq_raw).get("allow_e1_commute", False))
 
     def test_decoupled_equiv_scan_steps_and_e0_bitwise_gate(self):
         import ako_unified_driver as aud

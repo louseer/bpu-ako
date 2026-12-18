@@ -91,7 +91,9 @@ __all__ = [
     "inspect_reference_hbm",
     "is_decomposed_sdpa_region",
     "is_pure_const_tree",
+    "is_spatial_splitting_tiling",
     "is_swiglu_or_linear_mlp_region",
+    "is_token_3d_generic_region",
     "mod_prefix_hit",
     "parse_mod_name",
     "partition_into_l1m_blocks",
@@ -350,6 +352,47 @@ def is_warp_grid_tensor(ty: RankedTensorType) -> bool:
         return False
     sh = list(ty.shape)
     return sh[3] == 2 and sh[1] >= 4 and sh[2] >= 4
+
+
+def is_spatial_splitting_tiling(tiling: Optional[Sequence[Tuple[int, int]]]) -> bool:
+    """Return True if `tiling` actually splits any axis (`tiling_num > 1`).
+
+    Empirical finding (V1, 1204T1):
+      - `tiling=[(1, 1)]` (all `num <= 1`) is a non-splitting sentinel that passes
+        `convert()` / `b30-opt` halo safety while activating explicit `Layout`
+        and `MemorySpace` lowering inside `hbdk.fusion` (unlike `tiling=None`,
+        where `L1M` and `L2M` compile to byte-identical HBMs).
+      - Any entry with `num > 1` (e.g. `[(-3, 32)]` or `[(1, 2)]`) performs
+        real spatial tiling and triggers halo overlap explosion / stride-2
+        codegen failure on `3x3` conv chains.
+    """
+    if not tiling:
+        return False
+    return any(int(num) > 1 for _, num in tiling)
+
+
+def is_token_3d_generic_region(region_ops: Sequence[Operation]) -> bool:
+    """Return True if `region_ops` contains 0 4D Conv ops and its non-constant
+    activation compute ops operate on 3D token tensors (`rank == 3`).
+
+    Empirical finding (V2, 1204T1 `ate0` / `dit0_blk0`): wrapping 3D token blocks
+    in Generic `HpcContext` (`name` not in `{MLP, QKV_PROJECTION}`) fails `b30-opt`
+    with `Codegen Failed`.
+    """
+    conv_cnt = sum(1 for o in region_ops if o.name in ("hbir.conv", "hbir.conv2d", "hbir.convtranspose"))
+    if conv_cnt > 0:
+        return False
+    const_memo: Dict[Value, bool] = {}
+    act_ranks: List[int] = []
+    for o in region_ops:
+        if not o.name.startswith("hbir.") or o.name in ("hbir.constant", "hbir.info"):
+            continue
+        if len(o.results) == 1 and is_pure_const_tree(o.results[0], const_memo):
+            continue
+        for r in o.results:
+            if isinstance(r.type, RankedTensorType):
+                act_ranks.append(r.type.rank)
+    return bool(act_ranks) and all(rk == 3 for rk in act_ranks)
 
 
 def has_spatial_halo_conv(region_ops: Sequence[Operation]) -> bool:
@@ -1607,14 +1650,22 @@ class QatBcHpcEditor:
             if is_swiglu_or_linear_mlp_region(region_ops):
                 raise ValueError(
                     f"Refusing to wrap pure Linear/SwiGLU MLP region '{spec.name}' (0 Conv2d, >=2 Linear/Matmul) "
-                    f"in manual HpcContext (Forbidden Zone #6: generic MLP codegen fails in MlpCodegen.cpp and "
-                    f"MLP_UP/DOWN split regresses latency by +17.0% and DDR by +31.7%)."
+                    f"in manual HpcContext (Forbidden Zone #6: generic MLP codegen fails in MlpCodegen.cpp, "
+                    f"MLP_UP/DOWN split regresses latency by +17.0% / DDR +31.7%, and full-graph 8xMLP under "
+                    f"tight 12 MiB L2M regresses +1.51 ms via +115..130 MiB L2M contention)."
+                )
+            if is_token_3d_generic_region(region_ops) and spec.name not in ("MLP", "QKV_PROJECTION"):
+                raise ValueError(
+                    f"Refusing to wrap 3D token region '{spec.name}' (0 Conv2d, rank-3 outputs) in Generic "
+                    f"HpcContext (Empirical V2: triggers b30-opt Codegen Failed). Pass allow_forbidden_ops=True "
+                    f"only for explicit negative/diagnostic tests."
                 )
 
-        if spec.tiling and not spec.allow_halo_tiling and has_spatial_halo_conv(region_ops):
+        if is_spatial_splitting_tiling(spec.tiling) and not spec.allow_halo_tiling and has_spatial_halo_conv(region_ops):
             raise ValueError(
                 f"Refusing explicit spatial tiling {spec.tiling} on 3x3/halo Conv region '{spec.name}' "
-                f"(Forbidden Zone #3: causes +35.4% DDR/latency regression or compile crash). Use tiling=None."
+                f"(Forbidden Zone #3: causes +35.4% DDR/latency regression or stride-2 compile crash). "
+                f"Use tiling=None (transpose folding) or non-splitting tiling=[(1, 1)] (layout/memory activation)."
             )
 
         if not spec.allow_dangling_pre_process:

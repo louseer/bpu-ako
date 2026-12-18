@@ -410,12 +410,27 @@ def cmd_apply(args: argparse.Namespace) -> None:
             os.environ.pop("MAX_LAYER_GROUP_SIZE", None)
         if args.max_l2m_size_none:
             ckw["max_l2m_size"] = None
+        if args.alloc_l2m_only_for_specified:
+            ckw["alloc_l2m_only_for_specified"] = True
+        if args.print_l2m_search_report:
+            ckw["print_l2m_search_report"] = True
         if args.cache_dir:
             eff_cache_dir = os.path.abspath(args.cache_dir)
             if eff_cache_dir.startswith("/horizon-bucket/"):
                 import hashlib, tempfile
                 h_tag = hashlib.sha256(eff_cache_dir.encode()).hexdigest()[:10]
                 eff_cache_dir = os.path.join(tempfile.gettempdir(), f"hbdk_cache_{os.getuid()}_{h_tag}")
+            lg_tag = f"lg{args.max_layer_group_size}" if args.max_layer_group_size is not None else "lgdef"
+            l2m_tag = (
+                "l2mNone"
+                if args.max_l2m_size_none
+                else (f"l2m{ckw['max_l2m_size']}" if "max_l2m_size" in ckw else "l2mdef")
+            )
+            if args.alloc_l2m_only_for_specified:
+                l2m_tag += "_specOnly"
+            eff_cache_dir = os.path.join(
+                eff_cache_dir, f"ehpc_{int(bool(args.enable_hpc))}_b{args.balance}_{lg_tag}_{l2m_tag}"
+            )
             os.makedirs(eff_cache_dir, exist_ok=True)
             ckw["cache_mode"] = "enable"
             ckw["cache_path"] = eff_cache_dir
@@ -568,11 +583,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp_app.add_argument("--jobs", type=int, default=16)
     sp_app.add_argument("--input-no-padding", action="store_true", default=False)
     sp_app.add_argument("--output-no-padding", action="store_true", default=False)
-    sp_app.add_argument("--max-l2m-mb", type=float, default=None, help="Top-level max_l2m_size in MiB (0 disables L2M)")
+    sp_app.add_argument("--max-l2m-mb", type=float, default=None, help="Baseline max_l2m_size in MiB (auto-locked to --ref-hbm by default; 0 disables L2M)")
     sp_app.add_argument("--enable-hpc", dest="enable_hpc", action="store_true", default=True)
     sp_app.add_argument("--disable-hpc", dest="enable_hpc", action="store_false")
-    sp_app.add_argument("--max-layer-group-size", type=int, default=None, help="Top-level HBDK4 kwarg (e.g. 60)")
-    sp_app.add_argument("--max-l2m-size-none", action="store_true", help="Top-level max_l2m_size=None")
+    sp_app.add_argument("--max-layer-group-size", type=int, default=None, help="Top-level HBDK4 kwarg (recommend single value 60)")
+    sp_app.add_argument("--max-l2m-size-none", action="store_true", default=False, help="Explicit opt-in only: top-level max_l2m_size=None (disabled by default to keep L2M locked to baseline)")
+    sp_app.add_argument("--alloc-l2m-only-for-specified", action="store_true", default=False, help="Explicit opt-in only: pass alloc_l2m_only_for_specified=True to hbdk4.compile() (disabled by default)")
+    sp_app.add_argument("--print-l2m-search-report", action="store_true", default=False, help="Explicit opt-in only: pass print_l2m_search_report=True to hbdk4.compile() (disabled by default)")
     sp_app.set_defaults(func=cmd_apply)
 
     sp_del = sub.add_parser("delta", help="Compare module union latency & 7-unit busy delta between two perf JSONs.")

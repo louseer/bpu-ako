@@ -5,11 +5,5 @@
   "shared_nhwc_producers": [],
   "regions": [],
   "skip_regions": [],
-  "stage_hbo": {
-    "enabled": false,
-    "stage_lgs": [],
-    "no_input_no_padding": false,
-    "no_output_no_padding": false
-  },
   "notes": "Decoupled `BC_HPC` recipe consumed by `bpu-qat-bc-hpc-opt` (HpcContext + Pure-NHWC + L1M/L2M residency). Algebraic equivalence passes live in `solution/qat_bc_equiv_spec.json` (`bpu-qat-bc-equiv-opt`). Post-convert .bc edits are strictly forbidden."
 }

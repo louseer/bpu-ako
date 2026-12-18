@@ -3,8 +3,8 @@
 
 Supports BOTH optimization backends under the same CORR / NOISE / HACK gates:
   - `--backend pytorch` (default): Level A PyTorch / HBIR Python rewrites + Level B compile options
-  - `--backend qat_bc`: Export-free QAT `.bc` optimization orchestrated via `bpu-qat-bc-hpc-opt`
-    (Graph Passes G1-G4, L1M/L2M block-level HpcContext, compile options, and stage `.hbo link`)
+  - `--backend qat_bc`: Export-free QAT `.bc` optimization orchestrated via `bpu-qat-bc-equiv-opt` + `bpu-qat-bc-hpc-opt`
+    (pre-convert algebraic equivalence passes, L1M/L2M block-level HpcContext, baseline L2M lock, and single-point `lg=60` compile options)
 
 Supports all 4 J6P & S6P development boards in `~/.horizon/.env.board` and dynamically scales
 compute peak TOPS from live on-board BPU clock frequency (`--freq-hz` / `--probe-live-freq`).
@@ -316,7 +316,7 @@ def create(args):
         "BENCH_VERSION": "bench-v2",
     }
 
-    levels = ["A", "B"] if args.backend == "pytorch" else ["BC_EQUIV", "BC_HPC", "B", "BC_STAGE_HBO"]
+    levels = ["A", "B"] if args.backend == "pytorch" else ["BC_EQUIV", "BC_HPC", "B"]
     plan = {
         "exp": args.name,
         "model_name": args.name,

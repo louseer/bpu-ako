@@ -305,21 +305,28 @@ def test_graph_passes_and_ref_hbm(
             print(f"[test_full_block_hpc_dominance] PASS blocks={len(raw_blocks)}")
 
 
-def test_v32_l1m_analyzer_and_stage_hbo(sample_bc: str, march: str) -> None:
-    """Verify v3.2 tri-source L1M Occupancy analyzer + lossless stage `.hbo` `link` pipeline."""
+def test_v34_l1m_analyzer_and_streamlined_search(sample_bc: str) -> None:
+    """Verify v3.4 tri-source L1M Occupancy analyzer, baseline L2M lock, warm-cache-first priming, and tiling=[(1,1)] guardrails."""
     from l1m_occupancy_analyzer import (
         audit_deployment_l2m_quota,
         classify_spill_and_prescribe,
         compute_no_halo_closed_loop_tiling,
         run_tri_source_l1m_analysis,
     )
-    from stage_hbo_pipeline import (
-        compile_and_link_stages,
-        partition_full_bc_into_stages,
-        scan_narrow_waist_cuts,
+    from fast_hpc_search import (
+        build_parser as build_search_parser,
+        build_pruned_candidates,
+        split_warm_cache_primers,
     )
+    from apply_full_recipe import build_parser as build_apply_parser
+    from qat_bc_hpc_editor import is_spatial_splitting_tiling
 
-    # 1. Halo tiling guardrail & no-halo scaling formula
+    # 1. Halo tiling guardrail & non-splitting sentinel tiling=[(1, 1)]
+    assert not is_spatial_splitting_tiling(None)
+    assert not is_spatial_splitting_tiling([(1, 1)])
+    assert is_spatial_splitting_tiling([(1, 2)])
+    assert is_spatial_splitting_tiling([(-3, 32)])
+
     n_blk, st_blk = compute_no_halo_closed_loop_tiling(n_cur=16, l1m_max_mb=3.4, has_halo_conv=True)
     assert n_blk is None and st_blk == "BLOCKED_SPATIAL_HALO_CONV"
     n_ok, st_ok = compute_no_halo_closed_loop_tiling(n_cur=16, l1m_max_mb=3.4, has_halo_conv=False, target_l1m_mb=6.8)
@@ -333,7 +340,7 @@ def test_v32_l1m_analyzer_and_stage_hbo(sample_bc: str, march: str) -> None:
     q_mis = audit_deployment_l2m_quota(configured_l2m_mb=6.0, target_deploy_l2m_mb=12.0)
     assert not q_mis["compliant"] and q_mis["status"] == "UNDER_DEPLOY_QUOTA"
 
-    # 3. 4-class L1M spill prescription routing
+    # 3. 4-class L1M spill prescription routing (v3.4: no .hbo staging in default prescription)
     p_hard = classify_spill_and_prescribe("m.attn", 4.0, 2.0, True, False, 10)
     assert p_hard["category"] == "HARD_ZONE_OPERATOR_FUSION"
     p_skip = classify_spill_and_prescribe("m.enc", 4.2, 5.0, False, True, 120)
@@ -342,8 +349,9 @@ def test_v32_l1m_analyzer_and_stage_hbo(sample_bc: str, march: str) -> None:
     assert p_tile["category"] == "BYPASS_OR_NO_HALO_TILING" and p_tile["recipe_hint"]["memory"] == "L1M"
     p_short = classify_spill_and_prescribe("m.conv", 4.5, 4.0, False, True, 20)
     assert p_short["category"] == "SHORT_CHAIN_BREAK" and p_short["recipe_hint"]["memory"] == "L1M"
+    assert "stage_hbo" not in p_short["action"] and "hbo" not in p_short["recipe_hint"]["lever"]
 
-    # 4. End-to-end tri-source analyzer + lossless 2-stage `.hbo` `link` & 0-byte simulator check
+    # 4. End-to-end tri-source analyzer
     with tempfile.TemporaryDirectory(dir="/tmp") as td:
         mock_occ = os.path.join(td, "mock_occ.json")
         with open(mock_occ, "w", encoding="utf-8") as f:
@@ -380,44 +388,57 @@ def test_v32_l1m_analyzer_and_stage_hbo(sample_bc: str, march: str) -> None:
         assert rep["schema_version"] == "3.2"
         assert rep["l2m_quota_audit"]["compliant"]
 
-        conv_m = QatBcHpcEditor.from_file(sample_bc).convert_and_prepare(march=march, assert_zero_hbtl=True)
-        conv_bc = os.path.join(td, "sample_conv.bc")
-        save(conv_m, conv_bc)
+    # 5. CLI defaults: baseline L2M locked (no L2M search flags by default), enable_hpc=True, warm_cache_first=True
+    sp = build_search_parser()
+    s_args = sp.parse_args(["--bc", sample_bc, "--out-dir", "/tmp/v34_test_out", "--max-l2m-mb", "12", "--sweep-lg", "60"])
+    assert s_args.enable_hpc is True
+    assert s_args.warm_cache_first is True
+    assert s_args.include_l2m_none is False
+    assert s_args.include_l2m_spec_only is False
+    assert s_args.print_l2m_search_report is False
 
-        cut_scan = scan_narrow_waist_cuts(conv_bc, min_stage_ops=2, window_ops=4, top_k=5)
-        assert cut_scan["top_narrow_waist_cuts"], f"Expected >=1 safe cut on {conv_bc}"
-        cut_idx = cut_scan["top_narrow_waist_cuts"][0]["cut_op_idx"]
+    cands_default = build_pruned_candidates(s_args)
+    assert all(not c.get("max_l2m_size_none") for c in cands_default), "Default search must not vary max_l2m_size"
+    assert all(not c.get("alloc_l2m_only_for_specified") for c in cands_default), "Default search must not enable specOnly"
+    # Verify L1M candidate uses non-splitting tiling=[(1,1)] when adaptive_mem != L1M
+    l1m_cands = [c for c in cands_default if "l1m_t11" in c["name"]]
+    if l1m_cands:
+        assert l1m_cands[0]["regions"][0].get("tiling") == [(1, 1)], l1m_cands[0]
 
-        stage_dir = os.path.join(td, "stages")
-        manifest = partition_full_bc_into_stages(
-            bc_path=conv_bc,
-            cut_indices=[cut_idx],
-            out_dir=stage_dir,
-            verify_sim=True,
-            sim_seed=101,
-        )
-        assert manifest["stage_count"] == 2
-        assert manifest["simulator_verification"]["passed"]
+    # Opt-in L2M spec-only flag adds candidate only when explicitly specified
+    s_args_opt = sp.parse_args([
+        "--bc", sample_bc, "--out-dir", "/tmp/v34_test_out", "--max-l2m-mb", "12",
+        "--sweep-lg", "60", "--include-l2m-spec-only",
+    ])
+    cands_opt = build_pruned_candidates(s_args_opt)
+    assert any(c.get("alloc_l2m_only_for_specified") for c in cands_opt)
 
-        orig_cwd_test = os.getcwd()
-        try:
-            os.chdir(td)
-            rel_linked_hbm = os.path.join("hbm_rel_out", "linked_staged.hbm")
-            linked_rep = compile_and_link_stages(
-                manifest_path=os.path.join("stages", "wiring_manifest.json"),
-                out_hbm_path=rel_linked_hbm,
-                march=march,
-                stage_lgs=[4, 32],
-                max_l2m_mb=12.0,
-                jobs=8,
-            )
-            linked_hbm = os.path.join(td, rel_linked_hbm)
-        finally:
-            os.chdir(orig_cwd_test)
-        assert linked_rep["linked_graphs"] == ["stage_0", "stage_1"]
-        assert all(sc.get("residual_hbtl_ops", []) == [] for sc in linked_rep["stage_compiles"])
-        assert os.path.isfile(linked_hbm) and os.path.getsize(linked_hbm) > 0
-    print("[test_v32_l1m_analyzer_and_stage_hbo] PASS (L1M 4-class router + 0-byte 2-stage HBO link)")
+    # 6. Warm-cache-first bucket primer splitting
+    mock_tasks = [
+        {"variant": {"name": "00_base", "kind": "base"}, "enable_hpc": True, "balance": 100, "base_max_layer_group_size": None, "max_l2m_bytes": 12582912},
+        {"variant": {"name": "02_hpc_a", "kind": "hpc"}, "enable_hpc": True, "balance": 100, "base_max_layer_group_size": None, "max_l2m_bytes": 12582912},
+        {"variant": {"name": "02b_hpc_b", "kind": "hpc"}, "enable_hpc": True, "balance": 100, "base_max_layer_group_size": None, "max_l2m_bytes": 12582912},
+        {"variant": {"name": "05_e0_lg60", "kind": "base", "max_layer_group_size": 60}, "enable_hpc": True, "balance": 100, "base_max_layer_group_size": None, "max_l2m_bytes": 12582912},
+        {"variant": {"name": "05c_hpc_lg60", "kind": "hpc", "max_layer_group_size": 60}, "enable_hpc": True, "balance": 100, "base_max_layer_group_size": None, "max_l2m_bytes": 12582912},
+    ]
+    primers, warm_rest = split_warm_cache_primers(mock_tasks)
+    assert [t["variant"]["name"] for t in primers] == ["00_base", "05_e0_lg60"], primers
+    assert [t["variant"]["name"] for t in warm_rest] == ["02_hpc_a", "02b_hpc_b", "05c_hpc_lg60"], warm_rest
+
+    # 7. apply_full_recipe CLI defaults: forbid post-convert edit, baseline L2M lock, opt-in flags False
+    ap_apply = build_apply_parser()
+    a_args = ap_apply.parse_args(["apply", "--bc", sample_bc, "--recipe", "r.json", "--out-qat", "o.bc"])
+    assert a_args.forbid_post_convert_edit is True
+    assert a_args.enable_hpc is True
+    assert a_args.max_l2m_size_none is False
+    assert a_args.alloc_l2m_only_for_specified is False
+    assert a_args.print_l2m_search_report is False
+
+    # 8. Confirm deprecated stage_hbo_pipeline.py is removed from skill scripts
+    assert not os.path.exists(os.path.join(SCRIPT_DIR, "stage_hbo_pipeline.py")), (
+        "stage_hbo_pipeline.py should be removed from v3.4 default skill scripts"
+    )
+    print("[test_v34_l1m_analyzer_and_streamlined_search] PASS (L1M router + baseline L2M lock + warm-cache priming + tiling=[(1,1)] + no .hbo)")
 
 
 def test_l2m_buffer_reuse_and_marginal_quota_sim() -> None:
@@ -488,32 +509,79 @@ def test_l2m_buffer_reuse_and_marginal_quota_sim() -> None:
     print("[test_l2m_buffer_reuse_and_marginal_quota_sim] PASS (load_ratio + 4/6/8/12M marginal yield sweet-spot)")
 
 
-def test_stage_hbo_cli_and_relative_path_guard() -> None:
-    """Regression test for v3.2.1/v3.2.2: relative `--out-hbm` resolution before `os.chdir` + padding/0-CPU CLI flags."""
-    import inspect
-    from stage_hbo_pipeline import build_parser, compile_and_link_stages
+def test_v34_tiling_sentinel_and_3d_token_guard(sample_bc: str, march: str) -> None:
+    """Verify non-splitting `tiling=[(1, 1)]` passes halo guardrails on 3x3 conv slices and lowers cleanly."""
+    from qat_bc_hpc_editor import has_spatial_halo_conv
 
-    parser = build_parser()
-    parsed = parser.parse_args([
-        "compile-link",
-        "--manifest", "rel_dir/wiring_manifest.json",
-        "--out-hbm", "hbm/v32_staged.hbm",
-        "--no-input-no-padding",
-        "--no-output-no-padding",
-        "--allow-cpu-ops",
-    ])
-    assert parsed.input_no_padding is False, parsed
-    assert parsed.output_no_padding is False, parsed
-    assert parsed.allow_cpu_ops is True, parsed
+    ed = QatBcHpcEditor.from_file(sample_bc)
+    ed.canonicalize_nhwc_4d()
+    ops = ed.ops
+    warp_set = ed.find_warp_branch_ops(set(ops[:-1]))
+    idxs = [
+        i
+        for i, op in enumerate(ops[:-1])
+        if op not in warp_set
+        and op not in ed._created_boundary_ops
+        and op.name not in ("hbir.warp", "hbir.grid_sample", "hbir.softmax", "hbir.info")
+    ]
+    if not idxs:
+        print("[test_v34_tiling_sentinel_and_3d_token_guard] SKIP (no eligible ops)")
+        return
 
-    src = inspect.getsource(compile_and_link_stages)
-    idx_abs = src.find("abs_out_hbm = os.path.abspath(out_hbm_path)")
-    idx_chdir = src.find("os.chdir(scratch_link)")
-    assert idx_abs != -1 and idx_chdir != -1 and idx_abs < idx_chdir, (
-        "Regression: abs_out_hbm must be resolved BEFORE os.chdir(scratch_link) to prevent hbdk-lld crash!"
+    # Non-splitting sentinel [(1, 1)] must pass even when 3x3 halo conv is present
+    b = ed.wrap_region(
+        HpcRegionSpec(
+            name="sentinel_t11_test",
+            op_indices=tuple(idxs),
+            in_layout=Layout.Ls16WxC,
+            out_layout=Layout.Ls16WxC,
+            tiling=[(1, 1)],
+            memory=MemorySpace.L1M,
+        )
     )
-    assert "hbdk_link(hbo_objs, abs_out_hbm)" in src, "hbdk_link must receive pre-resolved abs_out_hbm"
-    print("[test_stage_hbo_cli_and_relative_path_guard] PASS (v3.2.1/v3.2.2 relative --out-hbm & padding/0-CPU flags)")
+    assert b.op_count > 0
+    conv_m = ed.convert_and_prepare(march=march, assert_zero_hbtl=True)
+    fusions = QatBcHpcEditor.inspect_fusions(conv_m)
+    assert any("1" in f.get("tilingNum", "") for f in fusions), f"Expected tilingNum=[1] in {fusions}"
+
+    # Real spatial splitting [(1, 2)] must still be rejected on 3x3 halo conv regions
+    ed2 = QatBcHpcEditor.from_file(sample_bc)
+    if has_spatial_halo_conv(ed2.ops[:-1]):
+        caught = False
+        try:
+            ed2.wrap_region(
+                HpcRegionSpec(
+                    name="bad_split_12",
+                    op_indices=tuple(range(len(ed2.ops) - 1)),
+                    tiling=[(1, 2)],
+                )
+            )
+        except ValueError as exc:
+            caught = "halo" in str(exc).lower()
+        assert caught, "Expected halo tiling guardrail to reject spatial splitting tiling=[(1, 2)]"
+    # 3D token Generic HpcContext guard check (if --token3d-bc supplied)
+    print(f"[test_v34_tiling_sentinel_and_3d_token_guard] PASS (tiling=[(1,1)] lowered cleanly; [(1,2)] blocked on halo)")
+
+
+def test_v34_3d_token_generic_guard(token3d_bc: str) -> None:
+    """Verify 3D token non-Conv regions are rejected under Generic HpcContext."""
+    from qat_bc_hpc_editor import is_token_3d_generic_region, parse_mod_name
+
+    ed = QatBcHpcEditor.from_file(token3d_bc)
+    ops = ed.ops[:-1]
+    ln_idxs = [i for i, o in enumerate(ops) if "attn_norm" in parse_mod_name(o) or "mlp_norm" in parse_mod_name(o)]
+    assert ln_idxs, f"Expected norm ops in {token3d_bc}"
+    # Select the first single norm block (rank-3 activation, rank-1 const weights)
+    first_mod = parse_mod_name(ops[ln_idxs[0]])
+    blk_idxs = [i for i, o in enumerate(ops) if parse_mod_name(o) == first_mod]
+    assert is_token_3d_generic_region([ops[i] for i in blk_idxs]), "Expected 3D token norm block to be flagged"
+    caught = False
+    try:
+        ed.wrap_region(HpcRegionSpec(name="bad_3d_generic", op_indices=tuple(blk_idxs)))
+    except ValueError as exc:
+        caught = "3d token" in str(exc).lower()
+    assert caught, "Expected 3D token Generic HpcContext guardrail to raise ValueError"
+    print(f"[test_v34_3d_token_generic_guard] PASS (blocked Generic wrap on 3D token region '{first_mod}')")
 
 
 def main() -> None:
@@ -521,6 +589,7 @@ def main() -> None:
     ap.add_argument("--sample-bc", required=True, help="Any 4D QAT slice .bc")
     ap.add_argument("--warp-bc", default=None, help="Optional QAT slice .bc containing hbir.warp")
     ap.add_argument("--layernorm-bc", default=None, help="Optional QAT slice .bc containing 4D hbir.layernorm")
+    ap.add_argument("--token3d-bc", default=None, help="Optional QAT slice .bc containing 3D token norm/MLP ops")
     ap.add_argument("--full-bc", default=None, help="Optional full-model QAT .bc for recipe integration test")
     ap.add_argument("--full-recipe", default=None, help="Optional recipe JSON for --full-bc")
     ap.add_argument("--g1-bc", default=None, help="Optional QAT .bc containing sibling 1x1 conv/linear groups")
@@ -537,12 +606,14 @@ def main() -> None:
         test_forbidden_warp_guard(args.warp_bc)
     if args.layernorm_bc:
         test_layernorm_bit_exact(args.layernorm_bc, args.march)
+    if args.token3d_bc:
+        test_v34_3d_token_generic_guard(args.token3d_bc)
     if args.full_bc and args.full_recipe:
         test_full_recipe_integration(args.full_bc, args.full_recipe, args.march)
     test_graph_passes_and_ref_hbm(args.g1_bc, args.g4_bc, args.ref_bc, args.ref_hbm, args.march)
-    test_v32_l1m_analyzer_and_stage_hbo(args.sample_bc, args.march)
+    test_v34_l1m_analyzer_and_streamlined_search(args.sample_bc)
     test_l2m_buffer_reuse_and_marginal_quota_sim()
-    test_stage_hbo_cli_and_relative_path_guard()
+    test_v34_tiling_sentinel_and_3d_token_guard(args.sample_bc, args.march)
     print("ALL TESTS PASSED")
 
 

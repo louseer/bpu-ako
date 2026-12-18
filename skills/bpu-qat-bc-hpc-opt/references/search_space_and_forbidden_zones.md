@@ -1,72 +1,74 @@
-# Multi-Lever Search Space, L1M-First Routing, Forbidden Zones & Verification Gates (v3.2)
+# Multi-Lever Search Space, L1M-First Routing, Empirical V1–V4 Findings & Forbidden Zones (v3.4)
 
-Battle-tested engineering rules distilled from **11 production models** (`e2e_dt_3in1`, `god-lidar`, `static-common`, `static-maptr`, `static-maptr_logic`, `static-others_head`, `parking-ar`, `e2e_stage2`, `e2e_stage3`, `traffic_light`, `god_park_sanwang_sdf`, `ADF-2B MLP`) and 450+ J6P (`nash-p` / B30P) compilation and on-board runs.
+Battle-tested engineering rules distilled from **12 production models** (`1204T1 dt_3in1_20hz_int8`, `e2e_dt_3in1`, `god-lidar`, `static-common`, `static-maptr`, `static-maptr_logic`, `static-others_head`, `parking-ar`, `e2e_stage2`, `e2e_stage3`, `traffic_light`, `god_park_sanwang_sdf`, `ADF-2B MLP`) and 550+ J6P (`nash-p` / B30P) compilation and on-board runs across HBDK 4.11–4.16.1.
 
 ---
 
-## 1. Why Naive Mega-HPC Yielded 0% on Many Production Models (Five Root Causes)
+## 1. Why Naive Mega-HPC Yielded 0% (or Wasted Hours) on Production Models
 
 1. **Blanket `remove_io_op` vs Deployment HBM IO Contract Mismatch**:
    - Compiling a QAT `.bc` without stripping boundary ops leaves `f32 -> f16/si8/si16` VPU casts/quantizers that add `+410 ~ +850 us` (`e2e_stage2`, `god-lidar`, `e2e_stage3`), completely masking internal speedups.
-   - Conversely, calling `fn.remove_io_op(["Dequantize", "Quantize", "Cast"])` across all ports clobbers `float32` outputs mandated by the deployment contract (`god-lidar` `occupancy_velocity`, all 37 `maptr` outputs, all 16 `others_head` outputs).
+   - Conversely, calling `fn.remove_io_op(["Dequantize", "Quantize", "Cast"])` across all ports clobbers `float32` outputs mandated by the deployment contract (`god-lidar`, `maptr`, `others_head`).
    - **Fix**: Pass `--ref-hbm` (`align_io_to_reference_hbm`), which matches every input/output port by name, erases dead unused inputs, peels only the ops needed to hit exact `(dtype, shape)`, and syncs `sym_name`.
-2. **Hardcoded `MemorySpace.L2M` Under `max_l2m_size=0` + Monolithic Mega-HPC**:
-   - OTA2.2 multi-model baselines set `max_l2m_size=0`, rendering `MemorySpace.L2M` a no-op; `MemorySpace.L1M` is required (`choose_adaptive_hpc_memory(0) == "L1M"`, `-22.9 us` on `god-lidar` `lidar_neck.blocks`).
-   - Wrapping 56–107 Convs into one `Mega-HPC` region causes L1M eviction and breaks async DMA/TAE overlap (`god-lidar` `bev_encoder` `+48.6 us` regression).
-   - **Fix**: `partition_into_l1m_blocks` splits `>16`-Conv modules into `<=12`-Conv sub-blocks, and `apply_full_recipe.py --skip-regions` prunes negative-margin regions.
-3. **Automatic Transpose Folding in HBDK 4.14+ Without Algebraic Graph Passes**:
-   - `b30-opt` in HBDK 4.14+ already folds simple single-chain 4D NCHW↔NHWC transposes, making layout-only wrapping a 0% no-op on simple backbones.
-   - **Fix**: Apply algebraic HBIR/backend passes G1–G4 (`qat_bc_graph_passes.py`) that `b30-opt` does **not** perform automatically.
-4. **Hardcoding `enable_hpc=True` & Ignoring Layer-Group / Balance Co-Optimization**:
-   - `enable_hpc=True` wins `-2.2%` on `e2e_stage3` (Flash-SDPA) but regresses `+6.2%` on `1124B1_stage1` and `+0.2% ~ +0.5%` on `others_head` / `traffic_light`.
-   - Top-level `max_layer_group_size=60` (single-point sweet spot; do NOT sweep `32/48/84` by default to avoid cold-cache blowup, and keep `max_l2m_size` strictly identical to baseline unless L2M search is explicitly requested) and `balance` (`100 vs 2`) recover group-boundary stalls (`maptr` `-5.23%`, `maptr_logic` `-4.75%`, `others_head` `-1.4%`, `static-common` `-7.16%`) with 100% E0 Bit-Exactness.
-5. **Cross-Toolchain Version Drift**:
-   - Moving a 4.11.7 / 4.9.7 / 4.8.3 baseline HBM to 4.14.4 introduces compiler drift (e.g. `+0.60%` on `god-lidar`). Always audit `ref_hbm.toolkit_version` via `scan --ref-hbm` and benchmark against a same-version, same-contract baseline.
+2. **Silent Ignore of `MemorySpace` / `Layout` When `tiling=None` (Empirical V1)**:
+   - Under HBDK 4.14–4.16.1, wrapping a region with `tiling=None` silently ignores `MemorySpace.L1M` vs `MemorySpace.L2M` and `Layout` differences (producing **byte-identical HBMs** with identical SHA-256). Even so, `tiling=None` still triggers HBIR transpose folding (e.g. `dyn_bev` `3 -> 2` `hbdk.transpose`, `-10.37%` E0 BE).
+   - **Fix**: To genuinely activate `Ls16WxC` and Tier-1 `MemorySpace.L1M` vs Tier-2 `L2M` differentiation without triggering 3×3 halo tiling explosions, bind the non-splitting sentinel **`tiling=[(1, 1)]`** (`dyn_bev` yielded 4 distinct SHAs, `Ls16WxC` fastest at `-5.25%` BE). Never confuse `MemorySpace.Auto` (`-1`) with auto on-chip placement — it lowers identically to `MemorySpace.Ddr` (verified byte-identical SHA).
+3. **Unnecessary `.hbo` Staging & Unrequested L2M Compile Searches (v3.4 Time-Savings Rule)**:
+   - **`.hbo` multi-stage `hbdk-lld link` removed from default workflow**: Empirical verification on `traffic_light` and `1204T1` (`staged_1610_lg60_60`: `42.133 ms` vs single-graph `39.851 ms`, **`+2.282 ms / +5.73%` regression**, L2M traffic `+308.7 MiB`, compile cost `168.5 min`) confirmed that inter-stage Cut Tax rarely pays off and breaks single-entry deployment.
+   - **L2M compile parameters strictly locked to baseline by default**: Never sweep `max_l2m_size`, `max_l2m_size=None`, or `alloc_l2m_only_for_specified=True` unless the user explicitly opts in (`--include-l2m-none` / `--include-l2m-spec-only`). On `1204T1`, an uncached `alloc_l2m_only_for_specified=True` compile alone consumed **`215.6 min`** (`3.6 h`) and still lost to the baseline-L2M winner (`40.018 ms` vs `39.851 ms`).
+   - **Warm-cache-first single-point `lg=60`**: Always lock `max_l2m_size` to `--ref-hbm`, default `enable_hpc=True` (`1204T1` alone: `43.966 -> 40.817 ms`, `-3.150 ms / -7.16%` BE), search **only `lg=60`** (`--sweep-lg 60`), and prime ONE candidate per `(enable_hpc, balance, lg, l2m)` cache bucket first (`38 min` warm vs `185+ min` cold — **4.9× compile speedup**).
+4. **Monolithic Mega-HPC & Isolated-Slice MLP Overfitting (Empirical V3)**:
+   - Wrapping 56–107 Convs into one `Mega-HPC` region causes L1M eviction (`god-lidar` `+48.6 us`). Use `partition_into_l1m_blocks` (`<=12` Convs/block) and `apply_full_recipe.py --skip-regions` Leave-One-Out pruning.
+   - Wrapping `name="MLP"` can look attractive on an isolated large-M slice (`1204T1` `ate0`: `-15.7 us` BE with Add, `-25.9 us` E1 without Add), yet regresses on small-M slices (`dit0_blk0`: `+10..+70 us`) AND regresses **`+1.51 ms`** on the full 1204T1 graph (`41.360 ms` vs `39.851 ms`) because 8×MLP injects `+115..+130 MiB` L2M contention and `+37..+39 MiB` DDR spill under the 12 MiB L2M cap.
+5. **Useless B30 Environment Variable Sweeps (Empirical V4)**:
+   - Verified on HBDK 4.16.1: 6 B30 compiler env vars (`B30_DISABLE_RESIZE_MERGE`, `B30_ENABLE_SPLIT_MATMUL`, `B30_OPT_LAYOUT`, `B30_USE_L1M_FIRST`, etc.) are strictly neutral (`±2 us`), and `COMPRESS_ENABLE=1` crashes compilation. Only `enable_hpc=True`, `max_layer_group_size=60`, and (opt-in only) `alloc_l2m_only_for_specified=True` produce real schedule changes.
 
 ---
 
 ## 2. Four Bottleneck Regimes & Actionable Routing Matrix
 
-`scan_and_slice_bc.py scan` classifies every model into one of four actionable regimes instead of giving up early:
+`scan_and_slice_bc.py scan` classifies every model into one of four actionable regimes:
 
-| Regime | Diagnostic Signature | Primary Winning Levers |
+| Regime | Diagnostic Signature | Primary Winning Levers (v3.4 Single-Graph Streamlined) |
 |---|---|---|
-| **Regime 1: 4D Conv Spill / Multi-Branch Transpose** | `eligible_region_count >= 1`, `SpillM > 0` or multi-branch / 4D LayerNorm / PixelShuffle | `--ref-hbm` + Pass G1/G2/G3 + Adaptive `L1M/L2M` Block-HPC (`<=12` Convs/block) + `--ab-enable-hpc` / `--sweep-lg` |
-| **Regime 2: 4D Conv TAE Compute-Saturated** | `tae_us / union_us > 88%`, `trans_us < 3%`, `SpillM == 0` | `--ref-hbm` + Pass G1 (sibling `1x1` fusion) + Pass G4 (`--allow-e1` `Resize2d<->1x1Conv`) + `--sweep-lg 60` |
-| **Regime 3: Low 4D Span (`< 8%`) / Mixed Pipeline** | `eligible_perf_pct < 8%` | Skip slice search; run full-graph `fast_hpc_search.py` with `--ref-hbm --cache-dir --ab-enable-hpc --sweep-lg 60 --sweep-balance 2` (+ `--allow-e1` if approved) |
-| **Regime 4: Matmul / Attention SDPA / VAE Dominated** | `eligible_region_count == 0` | Skip manual 4D `HpcContext`; run Pass G1/G2/G3 (including 0-CPU `hbtl` cast repair) + `--ab-enable-hpc` + `--sweep-lg` |
+| **Regime 1: 4D Conv Spill / Multi-Branch Transpose** | `eligible_region_count >= 1`, `SpillM > 0` or multi-branch / 4D LayerNorm / PixelShuffle | `--ref-hbm` (lock baseline L2M) + `enable_hpc=True` + `--sweep-lg 60` + Warm-Cache-First `--cache-dir` + Adaptive `L1M/L2M` Block-HPC (`tiling=None` fold + `tiling=[(1,1)]` `L1M` activation) + full-graph LOO `--skip-regions` |
+| **Regime 2: 4D Conv TAE Compute-Saturated** | `tae_us / union_us > 88%`, `trans_us < 3%`, `SpillM == 0` | `--ref-hbm` + `enable_hpc=True` + `--sweep-lg 60` (delegate algebraic Conv1x1/Resize passes to `bpu-qat-bc-equiv-opt`) |
+| **Regime 3: Low 4D Span (`< 8%`) / Mixed Pipeline** | `eligible_perf_pct < 8%` | Skip slice search; run full-graph `fast_hpc_search.py` with `--ref-hbm --cache-dir --sweep-lg 60 --sweep-balance 2` (optional `--ab-enable-hpc`) |
+| **Regime 4: Matmul / Attention SDPA / VAE Dominated** | `eligible_region_count == 0` | Skip manual 4D `HpcContext` (and never wrap 3D tokens or pure MLP); run `--ref-hbm` + `enable_hpc=True` + `--sweep-lg 60` |
 
 ---
 
-## 3. Five-Dimensional Optimization Levers Ranked by Payoff
+## 3. Optimization Levers Ranked by Verified Payoff vs Compile Cost (v3.4)
 
-| Dim | Lever | Equivalence | Typical Gain |
-|---|---|---|---|
-| **1** | **Reference HBM Per-Port IO Alignment (`--ref-hbm`)** | Exact Deployment Contract | Eliminates `+410 ~ +850 us` boundary Quantize/Dequantize/Cast overhead |
-| **2A** | **Pass G1: Sibling `1x1 Conv / Linear` Horizontal Fusion** | **E0 Bit-Exact** | `-120 ~ -326 us` per multi-branch head (`e2e_stage2` `vehicle`+`vrumerge` 10->2 convs) |
-| **2B** | **Pass G2 & G3: Inverse Transpose / Dup-FQ Bypass & `hbtl` CPU Cast -> VPU `CAST_TYPE`** | **E0 Bit-Exact** | `-120 ~ -130 us` CPU stall removal & strict `0 CPU` compliance (`others_head`) |
-| **2C** | **Pass G4 (`--allow-e1`): Upsample `Resize2d -> 1x1 Conv(C_out <= C_in)` Commutation** | **E1 (`cos >= 0.999`)** | `75%+` MAC & VPU channel reduction (`-155.8 us / -2.78%` on `static-common`) |
-| **3** | **Adaptive `L1M / L2M` Block-Level `HpcContext` + Pure-NHWC** | **E0 Bit-Exact** | `-3.8% ~ -14.8%` slice, `-0.4% ~ -1.5%` full-graph when pruned via marginal ablation |
-| **4** | **Scheduler Co-Optimization (`enable_hpc` A/B, top-level `max_layer_group_size`, `balance`)** | **E0 Bit-Exact** | `-1.4% ~ -7.2%` whole-model latency (`maptr` `-5.23%`, `maptr_logic` `-4.75%`, `static-common` `-7.16%`) |
+| Priority | Lever | Equivalence | Typical Gain | Compile Cost |
+|---|---|---|---|---|
+| **1** | **Reference HBM Per-Port IO Alignment & Baseline L2M Lock (`--ref-hbm`)** | Exact Contract | Eliminates `+410 ~ +850 us` boundary Quantize/Dequantize/Cast overhead | Baseline 1× |
+| **2** | **`enable_hpc=True` + Single-Point `max_layer_group_size=60` (with Warm-Cache-First `--cache-dir`)** | **E0 Bit-Exact** | `-1.4% ~ -9.4%` whole-model (`1204T1` `43.966 -> 39.851 ms`, `maptr` `-5.23%`, `static-common` `-7.16%`) | 1 cold primer (`1×`), siblings **4.9× faster** |
+| **3** | **Adaptive `L1M / L2M` Block-Level `HpcContext` + Pure-NHWC (`tiling=None` & `tiling=[(1,1)]`) + Full-Graph LOO** | **E0 Bit-Exact** | `-3.8% ~ -14.8%` slice (`dyn_bev` `-10.37%` / `-5.25%`); `-0.4% ~ -1.5%` full-graph after LOO pruning | Warm-cache incremental (~38 min on 1204T1) |
+| **4** | **Read-Only Offline `analyze-l1m` / `analyze-l2m` Diagnostics** | Read-Only | Pinpoints low-watermark L1M spills & `load_ratio` sweet spot (`4/6/8/12 MiB`) | **0 compile cost** (~30 s) |
+| **Opt-in Only** | **Explicit L2M Compile Knobs (`--include-l2m-spec-only` / `--include-l2m-none`)** | **E0 Bit-Exact** | Zero-L2M fallback (`1204T1` `40.018 ms` @ `0 MiB L2M`, `-0.467 ms` vs 4.12.0 ref) when user wants to reclaim L2M for co-running models | Cold cache (~215 min on 1204T1) — **OFF by default** |
+
+*(Note: Pre-convert algebraic equivalence passes — Global Quant-Aware CSE, loop-invariant hoisting, sibling 1×1 Conv/Linear horizontal fusion, bounded f16 clip elimination, tile hoisting — are owned by `bpu-qat-bc-equiv-opt` and run before `bpu-qat-bc-hpc-opt`.)*
 
 ---
 
-## 4. Six Hard Engineering Forbidden Zones (Auto-Guarded)
+## 4. Seven Hard Engineering Forbidden Zones (Auto-Guarded in `qat_bc_hpc_editor.py`)
 
 | # | Forbidden Action | Failure Mechanism | Observed Impact | Auto-Guard |
 |---|---|---|---|---|
 | **1** | Wrapping VPU `hbir.warp` inside `HpcContext` | Breaks grid quant scale folding | **Bit-Exact FAIL** | Auto-rejected; hoisted via `find_warp_branch_ops` + `move_branch_before` |
 | **2** | Splitting cross-boundary fixed-point scale pairs (6D `pixel_shuffle`) | Breaks scale propagation across `hbir.fusion` | `convert()` crash | Keep producer + 6D `pixel_shuffle` + consumer in ONE region |
-| **3** | Spatial tiling (`(-3, 32)`) on 3×3/halo Conv regions, or `vpuPrefetch` | Halo overlap explodes DDR reads; `vpuPrefetch` triggers `SIGILL` | **`+35.4%` latency/DDR** | Auto-rejected by `has_spatial_halo_conv`; keep `tiling=None` |
-| **4** | Wrapping or fusing across Attention SDPA (`hbir.softmax` / decomposed SDPA) | Blocks HBDK4 automatic Flash-SDPA | **`+26.2%` latency & `12.5×` DDR** | Auto-rejected in both `HpcContext` and Pass G1 `_feeds_decomposed_sdpa` |
+| **3** | Real spatial splitting `tiling` (`num > 1`, e.g. `(-3, 32)` or `(1, 2)`) on 3×3/halo Conv, or `vpuPrefetch` | Halo overlap explodes DDR reads / stride-2 chain fails; `vpuPrefetch` triggers `SIGILL` | **`+35.4%` latency/DDR or compile crash** | Auto-rejected by `is_spatial_splitting_tiling` + `has_spatial_halo_conv`; use `tiling=None` or non-splitting `tiling=[(1, 1)]` |
+| **4** | Wrapping or fusing across Attention SDPA (`hbir.softmax` / decomposed SDPA) | Blocks HBDK4 automatic Flash-SDPA | **`+26.2%` latency & `12.5×` DDR** | Auto-rejected in `HpcContext` and Pass G1 `_feeds_decomposed_sdpa` |
 | **5** | Leaving dangling exit `activation_pre_process` at `HpcContext` exit | Extra VPU quantize across boundary | **`+36 us` & ±1..4 LSB drift** | Auto-trimmed by `trim_dangling_exit_pre_process` |
-| **6** | Wrapping pure Linear / SwiGLU MLP blocks (`0 Conv2d`, `>=2 Linear/Matmul`) | `MlpCodegen.cpp` failure / f16 DDR spill | **`+17.0%` latency, `+31.7%` DDR** | Auto-rejected by `is_swiglu_or_linear_mlp_region` |
+| **6** | Wrapping pure Linear / SwiGLU MLP blocks (`0 Conv2d`, `>=2 Linear/Matmul`) | `MlpCodegen.cpp` failure / f16 DDR spill / full-graph L2M contention (`+115..130 MiB`) | **`+17.0%` (ADF-2B) / `+1.51 ms` (1204T1 full-graph)** | Auto-rejected by `is_swiglu_or_linear_mlp_region` |
+| **7** | Wrapping 3D token regions (`0 Conv2d`, rank-3 outputs) in Generic `HpcContext` | Unsupported rank-3 generic fusion codegen (V2 `tf_dyn`) | **`b30-opt Codegen Failed`** | Auto-rejected by `is_token_3d_generic_region` |
 
 ---
 
 ## 5. Two-Tier Verification Gate (E0 Bit-Exact & E1 Cosine-Gated)
 
 - **Tier E0 (Default — Mandatory for all IR/HPC/Scheduler candidates)**:
-  - `100%` byte-for-byte `uint8` equality (`diff_bytes == 0`) across **all** output ports on **3 random seeds (`101, 202, 303`)**, exact IO `(name, dtype, shape)` parity, and `0 CPU hbtl`.
-- **Tier E1 (Opt-in `--allow-e1` ONLY — e.g. Pass G4 `Resize2d <-> 1x1 Conv`)**:
-  - Must achieve `0 CPU hbtl` (ensuring `Resize2d` runs on BPU `si8/si16/f16`, never CPU `f32`), exact IO `(name, dtype, shape)` parity, and `cos_sim >= 0.999` (default `--e1-min-cos 0.999`) across all outputs on all 3 seeds, reported explicitly as `E1_COSINE_GATED` with `max_abs` and `cos_sim` so users can decide whether to adopt E0 or E1.
+  - `100%` byte-for-byte `uint8` equality (`diff_bytes == 0`) across **all** output ports on **3 random seeds (`101, 202, 303`)**, exact IO `(name, dtype, shape)` parity, `0 CPU hbtl`, and baseline L2M quota compliance.
+- **Tier E1 (Opt-in `--allow-e1` ONLY)**:
+  - Must achieve `0 CPU hbtl`, exact IO `(name, dtype, shape)` parity, and `cos_sim >= 0.999` (default `--e1-min-cos 0.999`) across all outputs on all 3 seeds, reported explicitly as `E1_COSINE_GATED` with `max_abs` and `cos_sim`.

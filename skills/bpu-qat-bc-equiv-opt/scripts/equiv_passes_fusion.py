@@ -380,6 +380,180 @@ def _feeds_decomposed_sdpa(lin_op: Operation, protect_attention_qkv: bool = True
     return False
 
 
+def _extract_positive_scalar_const(op: Operation) -> Optional[float]:
+    cur = op
+    for _ in range(4):
+        if not isinstance(cur, Operation):
+            return None
+        if str(cur.name) in ("hbir.reshape", "hbir.cast_type", "qnt.barrier") and len(cur.operands) == 1:
+            cur = cur.operands[0].owner
+            continue
+        break
+    if not isinstance(cur, Operation) or str(cur.name) != "hbir.constant":
+        return None
+    if "values" not in {str(na.name) for na in cur.attributes}:
+        return None
+    try:
+        arr = np.array(cur.attributes["values"]).astype(np.float64).ravel()
+    except Exception:
+        return None
+    if arr.size != 1:
+        return None
+    val = float(arr[0])
+    if not np.isfinite(val) or val <= 0.0 or val > 1e-2:
+        return None
+    return val
+
+
+def _unwrap_cast_barrier(val: Value) -> Value:
+    cur = val
+    for _ in range(3):
+        ow = cur.owner
+        if isinstance(ow, Operation) and str(ow.name) in ("qnt.barrier", "hbir.cast_type") and len(ow.operands) == 1:
+            cur = ow.operands[0]
+            continue
+        break
+    return cur
+
+
+def _match_decomposed_rmsnorm(mul_op: Operation, pos_of: Dict[Operation, int]) -> Optional[Dict[str, Any]]:
+    """Match hand-unrolled RMSNorm: `x * rsqrt(reduce_mean(x * x, dims=[rank-1], keepDim=true) + eps)`
+    (with or without intermediate f16->f32->f16 casts & `qnt.barrier` around `out_mul`).
+    """
+    if str(mul_op.name) != "hbir.mul" or len(mul_op.operands) != 2:
+        return None
+    replace_op = mul_op
+    out_ty = mul_op.results[0].type
+    if not hasattr(out_ty, "shape"):
+        return None
+    out_sh = list(out_ty.shape)
+    rank = len(out_sh)
+    if rank < 2:
+        return None
+
+    u0 = _unwrap_cast_barrier(mul_op.operands[0])
+    u1 = _unwrap_cast_barrier(mul_op.operands[1])
+    if isinstance(u0.owner, Operation) and str(u0.owner.name) == "hbir.rsqrt":
+        rsqrt_val, x_val = u0, u1
+    elif isinstance(u1.owner, Operation) and str(u1.owner.name) == "hbir.rsqrt":
+        rsqrt_val, x_val = u1, u0
+    else:
+        return None
+
+    if list(x_val.type.shape) != out_sh:
+        return None
+    if str(x_val.type.element_type) != str(out_ty.element_type):
+        uses = list(mul_op.results[0].uses)
+        if (
+            len(uses) == 1
+            and str(uses[0].owner.name) == "hbir.cast_type"
+            and len(uses[0].owner.results) == 1
+            and str(uses[0].owner.results[0].type.element_type) == str(x_val.type.element_type)
+        ):
+            replace_op = uses[0].owner
+            out_ty = replace_op.results[0].type
+        else:
+            return None
+
+    if all(len(list(r.uses)) == 0 for r in replace_op.results):
+        return None
+
+    rsqrt_op = rsqrt_val.owner
+    if len(rsqrt_op.operands) != 1:
+        return None
+
+    add_val = rsqrt_op.operands[0]
+    add_op = add_val.owner
+    if not isinstance(add_op, Operation) or str(add_op.name) != "hbir.add" or len(list(add_val.uses)) != 1:
+        return None
+    if len(add_op.operands) != 2:
+        return None
+
+    eps0 = _extract_positive_scalar_const(add_op.operands[0].owner)
+    eps1 = _extract_positive_scalar_const(add_op.operands[1].owner)
+    if eps0 is not None:
+        eps, mean_val = eps0, add_op.operands[1]
+    elif eps1 is not None:
+        eps, mean_val = eps1, add_op.operands[0]
+    else:
+        return None
+
+    mean_op = mean_val.owner
+    if not isinstance(mean_op, Operation) or str(mean_op.name) != "hbir.reduce_mean" or len(list(mean_val.uses)) != 1:
+        return None
+    mean_attrs = {str(na.name): str(na.attr) for na in mean_op.attributes}
+    if "true" not in mean_attrs.get("keepDim", "").lower():
+        return None
+    dims = _int_list(mean_op, "dims")
+    if dims not in ([rank - 1], [-1]):
+        return None
+
+    sq_val = mean_op.operands[0]
+    sq_op = sq_val.owner
+    if not isinstance(sq_op, Operation) or str(sq_op.name) != "hbir.mul":
+        return None
+    if len(sq_op.operands) != 2 or sq_op.operands[0] != x_val or sq_op.operands[1] != x_val:
+        return None
+
+    return {
+        "out_mul_op": mul_op,
+        "replace_op": replace_op,
+        "out_mul_idx": pos_of.get(mul_op, -1),
+        "x_val": x_val,
+        "shape": out_sh,
+        "norm_dim": rank - 1,
+        "eps": eps,
+        "dtype": str(out_ty.element_type),
+        "mod": parse_mod_from_loc(mul_op) or parse_mod_from_loc(rsqrt_op),
+    }
+
+
+def apply_decomposed_rmsnorm_fusion(module, max_sites: Optional[int] = None) -> Dict[str, Any]:
+    """Pass `E1-RMSNORM` (E1 Opt-In): Fold `x * rsqrt(mean(x^2) + eps)` into native `hbir.rms_norm`."""
+    assert_pre_convert_qat_bc(module)
+    if hbir is None or not hasattr(hbir, "rms_norm"):
+        return {"fused_rmsnorm_count": 0, "sites": [], "skipped_reason": "hbir.rms_norm unavailable"}
+
+    block = module.functions[0].op.regions[0].blocks[0]
+    ops = list(block.operations)
+    pos_of = {op: i for i, op in enumerate(ops)}
+    matched: List[Dict[str, Any]] = []
+    for op in ops[:-1]:
+        if all(len(list(r.uses)) == 0 for r in op.results):
+            continue
+        site = _match_decomposed_rmsnorm(op, pos_of)
+        if site is not None:
+            matched.append(site)
+            if max_sites is not None and len(matched) >= max_sites:
+                break
+
+    rewritten: List[Dict[str, Any]] = []
+    with module.module.context:
+        for site in matched:
+            out_mul_op: Operation = site["out_mul_op"]
+            replace_op: Operation = site["replace_op"]
+            x_val: Value = site["x_val"]
+            with out_mul_op.location, InsertionPoint(replace_op):
+                fused = hbir.rms_norm(
+                    x_val,
+                    [int(site["norm_dim"])],
+                    float(site["eps"]),
+                    output_type=replace_op.results[0].type,
+                )
+                replace_op.results[0].replace_all_uses_with(getattr(fused, "value", fused))
+            rewritten.append({
+                "out_mul_idx": site["out_mul_idx"],
+                "shape": site["shape"],
+                "norm_dim": site["norm_dim"],
+                "eps": site["eps"],
+                "dtype": site["dtype"],
+                "mod": site["mod"],
+            })
+
+    module.module.operation.verify()
+    return {"fused_rmsnorm_count": len(rewritten), "sites": rewritten}
+
+
 def _match_resize2d_to_conv1x1(conv_op: Operation, pos_of: Dict[Operation, int]) -> Optional[Dict[str, Any]]:
     w_info = _extract_conv1x1_weight_fq(conv_op)
     if w_info is None:
@@ -448,7 +622,10 @@ def scan_fusion_and_commutation(
 
     conv_buckets: Dict[Tuple[Any, ...], List[Tuple[int, Operation, int]]] = collections.defaultdict(list)
     lin_buckets: Dict[Tuple[Any, ...], List[Tuple[int, Operation, int]]] = collections.defaultdict(list)
+    conv_e1_buckets: Dict[Tuple[Any, ...], List[Tuple[int, Operation, int]]] = collections.defaultdict(list)
+    lin_e1_buckets: Dict[Tuple[Any, ...], List[Tuple[int, Operation, int]]] = collections.defaultdict(list)
     commute_sites: List[Dict[str, Any]] = []
+    rmsnorm_sites: List[Dict[str, Any]] = []
 
     for idx, op in enumerate(ops):
         if all(len(list(r.uses)) == 0 for r in op.results):
@@ -460,6 +637,7 @@ def scan_fusion_and_commutation(
             okind, osig = _classify_branch_output_quant(op)
             if okind != "mixed_out_fq":
                 conv_buckets[(root_val, ipath, in_ch, hyper, okind, osig)].append((idx, op, out_ch))
+                conv_e1_buckets[(root_val, ipath, in_ch, hyper)].append((idx, op, out_ch))
 
         l_info = _extract_linear_weight_fq(op)
         if l_info is not None and not _feeds_decomposed_sdpa(op, protect_attention_qkv=protect_attention_qkv):
@@ -468,6 +646,7 @@ def scan_fusion_and_commutation(
             okind, osig = _classify_branch_output_quant(op)
             if okind != "mixed_out_fq":
                 lin_buckets[(root_val, ipath, in_ch, hyper, okind, osig)].append((idx, op, out_ch))
+                lin_e1_buckets[(root_val, ipath, in_ch, hyper)].append((idx, op, out_ch))
 
         site = _match_resize2d_to_conv1x1(op, pos_of)
         if site is not None:
@@ -480,6 +659,17 @@ def scan_fusion_and_commutation(
                 "out_ch": site["out_ch"],
                 "mac_saving_pct": site["mac_saving_pct"],
                 "mod": site["mod"],
+            })
+
+        rms_site = _match_decomposed_rmsnorm(op, pos_of)
+        if rms_site is not None:
+            rmsnorm_sites.append({
+                "out_mul_idx": rms_site["out_mul_idx"],
+                "shape": rms_site["shape"],
+                "norm_dim": rms_site["norm_dim"],
+                "eps": rms_site["eps"],
+                "dtype": rms_site["dtype"],
+                "mod": rms_site["mod"],
             })
 
     conv_groups = []
@@ -508,6 +698,15 @@ def scan_fusion_and_commutation(
                 "mod_sample": parse_mod_from_loc(sample_op),
             })
 
+    e1_conv_group_total = sum(
+        len(_chunk_sibling_items(raw_items, lambda x: x[2], max_conv_out_channels))
+        for raw_items in conv_e1_buckets.values()
+    )
+    e1_lin_group_total = sum(
+        len(_chunk_sibling_items(raw_items, lambda x: x[2], max_linear_out_channels))
+        for raw_items in lin_e1_buckets.values()
+    )
+
     return {
         "conv1x1_group_count": len(conv_groups),
         "conv1x1_branches_saved": sum(g["branch_count"] - 1 for g in conv_groups),
@@ -517,6 +716,10 @@ def scan_fusion_and_commutation(
         "linear_groups": linear_groups,
         "resize_conv1x1_count": len(commute_sites),
         "resize_conv1x1_sites": commute_sites,
+        "decomposed_rmsnorm_count": len(rmsnorm_sites),
+        "decomposed_rmsnorm_sites": rmsnorm_sites,
+        "e1_mixed_out_fq_extra_conv_groups": max(0, e1_conv_group_total - len(conv_groups)),
+        "e1_mixed_out_fq_extra_linear_groups": max(0, e1_lin_group_total - len(linear_groups)),
     }
 
 

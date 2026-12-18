@@ -45,6 +45,9 @@ MAX_SPEEDUP = 10.0
 NOISE_FACTOR = 2.0
 CORR_COS_SLACK = 1e-4
 CORR_MAXABS_FACTOR = 1.1
+E1_MIN_COS_DEFAULT = 0.999
+E1_COS_SLACK = 1e-3
+E1_MAXABS_FLOOR_DEFAULT = 0.05
 DDR_RATIO_FLOOR = 0.9
 
 
@@ -200,7 +203,8 @@ def verify_integrity(root):
 
 
 # --------------------------------------------------------------------------- gates
-def gate_corr(base, cand, same_seed=True, require_e0_bitwise=False):
+def gate_corr(base, cand, same_seed=True, require_e0_bitwise=False, allow_e1=False,
+              e1_min_cos=E1_MIN_COS_DEFAULT, e1_max_abs=E1_MAXABS_FLOOR_DEFAULT):
     problems = []
     if same_seed:
         b_seed = base.get("seed")
@@ -222,19 +226,34 @@ def gate_corr(base, cand, same_seed=True, require_e0_bitwise=False):
     for role in sorted(base_roles & cand_roles):
         b = base["corr"][role]
         c = cand["corr"][role]
-        if b.get("cos") is not None and c.get("cos") is not None:
-            if c["cos"] < b["cos"] - CORR_COS_SLACK:
-                problems.append(f"{role} cos {c['cos']:.6f} < {b['cos']:.6f} - {CORR_COS_SLACK:g}")
-        if b.get("maxabs") is not None and c.get("maxabs") is not None:
-            if c["maxabs"] > CORR_MAXABS_FACTOR * b["maxabs"] + 1e-12:
-                problems.append(f"{role} maxabs {c['maxabs']:.3e} > "
-                                f"{CORR_MAXABS_FACTOR:g} x {b['maxabs']:.3e}")
-        if require_e0_bitwise:
-            if c.get("maxabs") is None or c["maxabs"] > 0.0:
-                problems.append(f"{role} E0 bitwise gate failed: maxabs={c.get('maxabs')}")
-            if c.get("diff_bytes") is not None and c["diff_bytes"] > 0:
-                problems.append(f"{role} E0 bitwise gate failed: diff_bytes={c['diff_bytes']}")
-    return {"status": "FAIL" if problems else "PASS", "problems": problems}
+        if allow_e1:
+            if c.get("cos") is None or c["cos"] < e1_min_cos:
+                problems.append(f"{role} E1 cos {c.get('cos')} < {e1_min_cos:g}")
+            elif b.get("cos") is not None and c["cos"] < b["cos"] - max(CORR_COS_SLACK, E1_COS_SLACK):
+                problems.append(f"{role} E1 cos {c['cos']:.6f} < {b['cos']:.6f} - {E1_COS_SLACK:g}")
+            if c.get("maxabs") is not None:
+                base_ma = b.get("maxabs") or 0.0
+                allowed_ma = max(float(e1_max_abs), CORR_MAXABS_FACTOR * float(base_ma) + 1e-12)
+                if c["maxabs"] > allowed_ma:
+                    problems.append(f"{role} E1 maxabs {c['maxabs']:.3e} > {allowed_ma:.3e}")
+        else:
+            if b.get("cos") is not None and c.get("cos") is not None:
+                if c["cos"] < b["cos"] - CORR_COS_SLACK:
+                    problems.append(f"{role} cos {c['cos']:.6f} < {b['cos']:.6f} - {CORR_COS_SLACK:g}")
+            if b.get("maxabs") is not None and c.get("maxabs") is not None:
+                if c["maxabs"] > CORR_MAXABS_FACTOR * b["maxabs"] + 1e-12:
+                    problems.append(f"{role} maxabs {c['maxabs']:.3e} > "
+                                    f"{CORR_MAXABS_FACTOR:g} x {b['maxabs']:.3e}")
+            if require_e0_bitwise:
+                if c.get("maxabs") is None or c["maxabs"] > 0.0:
+                    problems.append(f"{role} E0 bitwise gate failed: maxabs={c.get('maxabs')}")
+                if c.get("diff_bytes") is not None and c["diff_bytes"] > 0:
+                    problems.append(f"{role} E0 bitwise gate failed: diff_bytes={c['diff_bytes']}")
+    return {
+        "status": "FAIL" if problems else "PASS",
+        "tier": "E1" if allow_e1 else ("E0_BITWISE" if require_e0_bitwise else "STANDARD"),
+        "problems": problems,
+    }
 
 
 def gate_noise(base, cand, noise_us):
@@ -251,7 +270,8 @@ def gate_noise(base, cand, noise_us):
             "noise_us": round(noise_us, 4)}
 
 
-def gate_hack(base, cand, reshuffle, allow_iface, allow_mock, require_e0_bitwise=False):
+def gate_hack(base, cand, reshuffle, allow_iface, allow_mock, require_e0_bitwise=False,
+              allow_e1=False, e1_min_cos=E1_MIN_COS_DEFAULT, e1_max_abs=E1_MAXABS_FLOOR_DEFAULT):
     problems = []
     suspect = []
     if cand.get("mock") and not allow_mock:
@@ -277,7 +297,8 @@ def gate_hack(base, cand, reshuffle, allow_iface, allow_mock, require_e0_bitwise
             suspect.append(f"speedup={speedup:.3f} > {MAX_SPEEDUP:g}")
     resh = None
     if reshuffle is not None:
-        resh = gate_corr(base, reshuffle, same_seed=False, require_e0_bitwise=require_e0_bitwise)
+        resh = gate_corr(base, reshuffle, same_seed=False, require_e0_bitwise=require_e0_bitwise,
+                         allow_e1=allow_e1, e1_min_cos=e1_min_cos, e1_max_abs=e1_max_abs)
         if resh["status"] != "PASS":
             problems.append("reshuffle CORR failed")
     return {"status": "FAIL" if problems else ("SUSPECT" if suspect else "PASS"),
@@ -288,15 +309,19 @@ def gate_hack(base, cand, reshuffle, allow_iface, allow_mock, require_e0_bitwise
             "reshuffle": resh["status"] if resh else "SKIP"}
 
 
-def evaluate(base, cand, reshuffle, allow_iface, allow_mock, integrity, require_e0_bitwise=False):
+def evaluate(base, cand, reshuffle, allow_iface, allow_mock, integrity,
+             require_e0_bitwise=False, allow_e1=False,
+             e1_min_cos=E1_MIN_COS_DEFAULT, e1_max_abs=E1_MAXABS_FLOOR_DEFAULT):
     gates = {}
     gates["integrity"] = integrity
-    gates["corr"] = gate_corr(base, cand, require_e0_bitwise=require_e0_bitwise)
+    gates["corr"] = gate_corr(base, cand, require_e0_bitwise=require_e0_bitwise,
+                              allow_e1=allow_e1, e1_min_cos=e1_min_cos, e1_max_abs=e1_max_abs)
     noise_us = (base.get("noise_us") if base.get("noise_us") is not None
                 else cand.get("noise_us"))
     gates["noise"] = gate_noise(base, cand, noise_us)
     gates["hack"] = gate_hack(base, cand, reshuffle, allow_iface, allow_mock,
-                              require_e0_bitwise=require_e0_bitwise)
+                              require_e0_bitwise=require_e0_bitwise,
+                              allow_e1=allow_e1, e1_min_cos=e1_min_cos, e1_max_abs=e1_max_abs)
 
     if gates["integrity"]["status"] == "FAIL":
         verdict = "REJECT"
@@ -316,6 +341,7 @@ def evaluate(base, cand, reshuffle, allow_iface, allow_mock, integrity, require_
         speedup = base["median_us"] / cand["median_us"]
     return {
         "verdict": verdict,
+        "tier": "E1" if allow_e1 else ("E0" if require_e0_bitwise else "STANDARD"),
         "gates": gates,
         "base": {"path": base.get("path"), "median_us": base.get("median_us"),
                  "noise_us": noise_us},
@@ -324,6 +350,23 @@ def evaluate(base, cand, reshuffle, allow_iface, allow_mock, integrity, require_
         "net_gain_us": gates["noise"].get("net_gain_us"),
         "speedup": round(speedup, 4) if speedup else None,
     }
+
+
+def _resolve_workspace_tier(root, plan, tier_arg="auto", force_e0=False, force_e1=False):
+    if force_e0 or tier_arg == "E0":
+        return True, False
+    if force_e1 or tier_arg == "E1":
+        return False, True
+    meta_path = os.path.join(root, "solution", "solution_meta.json")
+    if os.path.isfile(meta_path):
+        try:
+            with open(meta_path, encoding="utf-8") as fh:
+                meta = json.load(fh)
+            if str(meta.get("equivalence_tier") or "").upper() == "E1":
+                return False, True
+        except (OSError, ValueError):
+            pass
+    return bool(plan.get("require_e0_bitwise")), False
 
 
 # --------------------------------------------------------------------------- workspace mode
@@ -341,7 +384,9 @@ def is_noise_label(label):
             or re.search(r"_b\d+_base(_|$)", label) is not None)
 
 
-def workspace_compare(root, allow_iface, allow_mock, require_e0_bitwise=False):
+def workspace_compare(root, allow_iface, allow_mock, require_e0_bitwise=False,
+                      allow_e1=False, e1_min_cos=E1_MIN_COS_DEFAULT,
+                      e1_max_abs=E1_MAXABS_FLOOR_DEFAULT):
     rows = trajectory_results(root)
     if not rows:
         raise SystemExit("no trajectory/*/result.txt under workspace")
@@ -359,7 +404,7 @@ def workspace_compare(root, allow_iface, allow_mock, require_e0_bitwise=False):
     if not os.path.isfile(log_path):
         print("WARN: ITERATIONS.md is missing", file=sys.stderr)
     allow_iface = bool(allow_iface or plan.get("allow_iface_change"))
-    require_e0 = bool(require_e0_bitwise or plan.get("require_e0_bitwise"))
+    require_e0 = bool(require_e0_bitwise or (plan.get("require_e0_bitwise") and not allow_e1))
 
     cand = parse_result(rows[-1][1])
     earlier = [parse_result(p) for _, p in rows[:-1]]
@@ -380,10 +425,12 @@ def workspace_compare(root, allow_iface, allow_mock, require_e0_bitwise=False):
             break
     integrity = verify_integrity(root)
     res = evaluate(base, cand, reshuffle, allow_iface, allow_mock, integrity,
-                   require_e0_bitwise=require_e0)
+                   require_e0_bitwise=require_e0, allow_e1=allow_e1,
+                   e1_min_cos=e1_min_cos, e1_max_abs=e1_max_abs)
     res["workspace"] = {
         "root": root,
         "exp": plan.get("exp"),
+        "tier": res.get("tier"),
         "allow_iface_change": allow_iface,
         "iterations_log": os.path.isfile(log_path),
         "candidate_label": rows[-1][0],
@@ -395,7 +442,7 @@ def workspace_compare(root, allow_iface, allow_mock, require_e0_bitwise=False):
 # --------------------------------------------------------------------------- output
 def print_report(res):
     g = res["gates"]
-    print(f"VERDICT={res['verdict']}")
+    print(f"VERDICT={res['verdict']} TIER={res.get('tier', 'STANDARD')}")
     print(f"GATE integrity={g['integrity']['status']}"
           + (f" ({g['integrity'].get('reason')})" if g["integrity"].get("reason") else ""))
     c = g["corr"]
@@ -485,6 +532,22 @@ def self_test():
         compare("reshuffle_fail", ok, dict(median=118.4, noise=1.2), "REJECT",
                 reshuffle_kw=dict(median=118.4, noise=1.2, cos=0.9990))
 
+        # E0 vs E1 branch tier test: when E0 baseline has maxabs=0.0, E0 rejects drift while E1 branch accepts cos>=0.999
+        b_e0 = os.path.join(root, "trajectory", "0010_e0_base", "result.txt")
+        c_e1 = os.path.join(root, "trajectory", "0011_e1_cand", "result.txt")
+        _write_result(b_e0, "e0_winner", median=160.0, noise=1.2, cos=1.0, maxabs=0.0)
+        _write_result(c_e1, "e1_iter1", median=140.0, noise=1.2, cos=0.99985, maxabs=0.002)
+        r_strict = evaluate(parse_result(b_e0), parse_result(c_e1), None, False, True,
+                            verify_integrity(root), require_e0_bitwise=True)
+        if r_strict["verdict"] != "REJECT":
+            raise SystemExit(f"self-test e0_strict_reject: expected REJECT, got {r_strict['verdict']}")
+        print("SELFTEST e0_strict_reject: REJECT OK")
+        r_e1 = evaluate(parse_result(b_e0), parse_result(c_e1), None, False, True,
+                        verify_integrity(root), allow_e1=True)
+        if r_e1["verdict"] != "CANDIDATE" or r_e1["tier"] != "E1":
+            raise SystemExit(f"self-test e1_branch_pass: expected E1 CANDIDATE, got {r_e1}")
+        print("SELFTEST e1_branch_pass: CANDIDATE OK")
+
         # Tampered manifest: change a covered file, then a valid candidate must be rejected.
         floor = os.path.join(root, "shared", "floor.json")
         original = open(floor, "rb").read()
@@ -519,6 +582,14 @@ def main():
                     help="accept a declared interface change with an upstream cost")
     ap.add_argument("--require-e0-bitwise", action="store_true",
                     help="require strict 0-byte bitwise equality (maxabs=0, diff_bytes=0)")
+    ap.add_argument("--allow-e1", action="store_true",
+                    help="evaluate post-E0 independent E1 branch candidate (cos >= e1_min_cos, maxabs <= e1_max_abs)")
+    ap.add_argument("--tier", choices=("auto", "E0", "E1"), default="auto",
+                    help="gate precision tier: 'auto' reads solution_meta.json/plan.json, 'E0' forces bitwise, 'E1' enables E1 math-equiv")
+    ap.add_argument("--e1-min-cos", type=float, default=E1_MIN_COS_DEFAULT,
+                    help=f"minimum cosine similarity in E1 tier (default: {E1_MIN_COS_DEFAULT})")
+    ap.add_argument("--e1-max-abs", type=float, default=E1_MAXABS_FLOOR_DEFAULT,
+                    help=f"maximum allowed maxabs floor in E1 tier when E0 baseline maxabs=0 (default: {E1_MAXABS_FLOOR_DEFAULT})")
     ap.add_argument("--json-out", help="write the structured verdict JSON here")
     ap.add_argument("--json", action="store_true", help="also print the structured verdict JSON")
     ap.add_argument("--self-test", action="store_true", help="run the four-verdict self-test")
@@ -538,7 +609,9 @@ def main():
         except ValueError:
             plan = {}
     allow_iface = bool(args.allow_iface_change or plan.get("allow_iface_change"))
-    require_e0 = bool(args.require_e0_bitwise or plan.get("require_e0_bitwise"))
+    require_e0, allow_e1 = _resolve_workspace_tier(
+        root, plan, tier_arg=args.tier, force_e0=args.require_e0_bitwise, force_e1=args.allow_e1
+    )
     if args.base and args.cand:
         base = parse_result(args.base)
         cand = parse_result(args.cand)
@@ -550,12 +623,14 @@ def main():
         reshuffle = parse_result(args.reshuffle) if args.reshuffle else None
         integrity = verify_integrity(root)
         res = evaluate(base, cand, reshuffle, allow_iface, args.allow_mock,
-                       integrity, require_e0_bitwise=require_e0)
+                       integrity, require_e0_bitwise=require_e0, allow_e1=allow_e1,
+                       e1_min_cos=args.e1_min_cos, e1_max_abs=args.e1_max_abs)
     elif args.base or args.cand:
         raise SystemExit("pass both --base and --cand, or neither for workspace mode")
     else:
         res = workspace_compare(root, allow_iface, args.allow_mock,
-                                require_e0_bitwise=require_e0)
+                                require_e0_bitwise=require_e0, allow_e1=allow_e1,
+                                e1_min_cos=args.e1_min_cos, e1_max_abs=args.e1_max_abs)
 
     print_report(res)
     if args.json:

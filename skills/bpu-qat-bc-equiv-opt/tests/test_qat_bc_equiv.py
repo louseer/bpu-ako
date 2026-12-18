@@ -90,6 +90,14 @@ class TestQatBcEquivDecoupled(unittest.TestCase):
         self.assertEqual(ns.cmd, "scan")
         self.assertEqual(ns.max_linear_out_channels, 16384)
 
+        ns_e1 = parser.parse_args([
+            "apply", "--bc", "in.bc", "--out-bc", "out.bc",
+            "--allow-e1-commute", "--allow-e1-rmsnorm", "--allow-e1-mixed-out-fq",
+        ])
+        self.assertTrue(ns_e1.allow_e1_commute)
+        self.assertTrue(ns_e1.allow_e1_rmsnorm)
+        self.assertTrue(ns_e1.allow_e1_mixed_out_fq)
+
         with tempfile.TemporaryDirectory() as td:
             p = os.path.join(td, "custom_patch.py")
             with open(p, "w", encoding="utf-8") as fh:
