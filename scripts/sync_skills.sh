@@ -113,30 +113,17 @@ cmd_deploy_remote() {
       local src="$REPO_ROOT/skills/$s"
       local expected_sha
       expected_sha="$(tree_sha "$src")"
-      tar -C "$REPO_ROOT/skills" \
-        --exclude='__pycache__' --exclude='*.pyc' --exclude='.DS_Store' --exclude='*.bak*' \
-        -cf - "$s" \
-        | ssh "$host" "mkdir -p ~/.claude/skills && rm -rf ~/.claude/skills/$s && tar -C ~/.claude/skills -xf -"
       local remote_sha
-      remote_sha="$(ssh "$host" "python3 - \"\$HOME/.claude/skills/$s\"" <<'PY'
-import hashlib, os, sys
-root = os.path.abspath(sys.argv[1])
-h = hashlib.sha256()
-for dp, dns, fns in os.walk(root):
-    dns[:] = sorted(d for d in dns if d != "__pycache__")
-    for fn in sorted(fns):
-        if fn.endswith(".pyc") or fn == ".DS_Store" or ".bak" in fn:
-            continue
-        fp = os.path.join(dp, fn)
-        rel = os.path.relpath(fp, root).replace(os.sep, "/")
-        fh = hashlib.sha256()
-        with open(fp, "rb") as f:
-            for chunk in iter(lambda: f.read(1 << 20), b""):
-                fh.update(chunk)
-        h.update(f"{rel}:{fh.hexdigest()}\n".encode("utf-8"))
-print(h.hexdigest())
-PY
-)"
+      # Use pure base64+tarfile via `python3 -c` over `ssh -T` (no `&&` or `>` in remote cmd)
+      # so Jumpserver/bastion gateways like blj.horizon.cc never drop binary streams or chained commands.
+      remote_sha="$(
+        COPYFILE_DISABLE=1 tar -C "$REPO_ROOT/skills" \
+          --exclude='__pycache__' --exclude='*.pyc' --exclude='.DS_Store' --exclude='*.bak*' --exclude='._*' \
+          -czf - "$s" \
+        | base64 \
+        | ssh -T "$host" "python3 -c 'import base64, hashlib, io, os, shutil, sys, tarfile; raw = base64.b64decode(sys.stdin.read()); base = os.path.expanduser(\"~/.claude/skills\"); target = os.path.join(base, \"$s\"); os.makedirs(base, exist_ok=True); shutil.rmtree(target, ignore_errors=True); tf = tarfile.open(fileobj=io.BytesIO(raw), mode=\"r:gz\"); tf.extractall(base); h = hashlib.sha256(); [h.update(f\"{os.path.relpath(os.path.join(dp, fn), target).replace(os.sep, chr(47))}:{hashlib.sha256(open(os.path.join(dp, fn), chr(114)+chr(98)).read()).hexdigest()}\\n\".encode()) for dp, dns, fns in os.walk(target) for _ in [dns.__setitem__(slice(None), sorted(d for d in dns if d != \"__pycache__\"))] for fn in sorted(fns) if not (fn.endswith(\".pyc\") or fn == \".DS_Store\" or \".bak\" in fn or fn.startswith(\"._\"))]; print(h.hexdigest())'"
+      )"
+      remote_sha="$(printf '%s' "$remote_sha" | tr -d '\r\n' | tail -n 1)"
       if [ "$expected_sha" != "$remote_sha" ]; then
         echo "ERROR: SHA mismatch on $host/$s (expected ${expected_sha:0:12}, got ${remote_sha:0:12})" >&2
         exit 1
