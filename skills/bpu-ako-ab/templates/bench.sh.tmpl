@@ -88,8 +88,8 @@ else
       printf '%s\n' "$SEED" > "$ROOT/state/seed"
       ;;
     *)
-      SEED=$(plan_get eval_seed 2>/dev/null || echo 1234)
-      case "$SEED" in ''|*[!0-9]*) SEED=1234;; esac
+      SEED=$(plan_get eval_seed 2>/dev/null || echo 101)
+      case "$SEED" in ''|*[!0-9]*) SEED=101;; esac
       ;;
   esac
 fi

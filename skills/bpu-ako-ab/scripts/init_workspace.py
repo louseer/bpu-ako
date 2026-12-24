@@ -21,7 +21,12 @@ import sys
 from typing import NoReturn, Optional
 
 SKILL_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPTS_DIR = os.path.join(SKILL_ROOT, "scripts")
 TEMPLATES = os.path.join(SKILL_ROOT, "templates")
+if SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, SCRIPTS_DIR)
+
+import recipe_matcher as _recipe_matcher  # noqa: E402
 
 HWPERF_SCRIPTS = os.path.abspath(
     os.path.join(SKILL_ROOT, "..", "bpu-hwperf-analyzer", "scripts")
@@ -338,13 +343,23 @@ def create(args):
         "require_e0_bitwise": bool(args.require_e0_bitwise),
         "batch_cap": args.batch_cap,
         "compile_jobs": args.compile_jobs,
-        "eval_seed": 1234,
+        "eval_seed": 101,
+        "eval_seeds": [101, 202, 303],
+        "correctness_mode": "E0" if args.require_e0_bitwise else "E0_FIRST_THEN_E1",
+        "budget_hours": 24,
+        "progress_doc_url": None,
         "runner_dir": runner,
         "perf_skill_dir": perf_dir,
         "qat_bc_equiv_skill_dir": qat_bc_equiv_skill if args.backend == "qat_bc" else None,
         "qat_bc_skill_dir": qat_bc_skill if args.backend == "qat_bc" else None,
+        "source_qat_bc_origin": os.path.abspath(os.path.expanduser(args.qat_bc)) if (args.backend == "qat_bc" and args.qat_bc) else None,
+        "source_ref_hbm_origin": os.path.abspath(os.path.expanduser(args.ref_hbm)) if (args.backend == "qat_bc" and args.ref_hbm) else None,
         "iface": {"changed": False, "change": "", "upstream_cost_us": 0.0},
-        "stop": {"max_stall_iterations": 3},
+        "stop": {
+            "max_stall_iterations": 3,
+            "max_consecutive_gate_fails_same_mechanism": 2,
+            "budget_hours": 24,
+        },
         "note": "march_perf is the hbdk4-perf spelling; march_compile is the Python compile() spelling.",
     }
     write_file(os.path.join(root, "plan.json"), json.dumps(plan, indent=2) + "\n")
@@ -422,12 +437,90 @@ def create(args):
     os.makedirs(os.path.join(root, "state"), exist_ok=True)
     write_file(os.path.join(root, "state", "seed"), "0\n")
 
+    # Optional Recipe-Seeded AKO Warm-Start (`--seed-recipe` or `--recipe-kb`) for `qat_bc`
+    seed_meta = None
+    if args.backend == "qat_bc" and (args.seed_recipe or args.recipe_kb):
+        staged_bc = os.path.join(root, "shared", "qat_source", "model_qat.bc")
+        target_bc = staged_bc if os.path.isfile(staged_bc) else (
+            os.path.abspath(os.path.expanduser(args.qat_bc)) if args.qat_bc else None
+        )
+        chosen_seed_path = args.seed_recipe
+        match_doc = None
+        if not chosen_seed_path and args.recipe_kb:
+            if not target_bc or not os.path.isfile(target_bc):
+                die("--recipe-kb requires --qat-bc pointing to an existing pre-convert QAT .bc file")
+            match_doc = _recipe_matcher.match_bc_against_kb(
+                bc_path=target_bc,
+                kb_path=args.recipe_kb,
+                march=info["march_perf"],
+                allow_e1=bool(args.allow_e1_seed),
+                allow_mock=bool(args.allow_mock_seed),
+            )
+            write_file(
+                os.path.join(root, "state", "recipe_kb_match.json"),
+                json.dumps(match_doc, indent=2, ensure_ascii=False) + "\n",
+            )
+            best = match_doc.get("best_match")
+            decision = match_doc.get("decision")
+            if best and decision in ("STRICT_REPRO", "RETRAIN_REPLAY", "WARM_START_AKO"):
+                chosen_seed_path = best.get("resolved_json_abs_path")
+                if decision in ("STRICT_REPRO", "RETRAIN_REPLAY"):
+                    print(
+                        f"[KB MATCH] decision={decision} ({best['model_id']}__{best['tier']}, score={best['score']}). "
+                        f"Hint: zero-agent 1-compile replay is available via {best.get('script_abs_path')}; "
+                        f"still staging seed recipe for AKO workspace."
+                    )
+                else:
+                    print(
+                        f"[KB MATCH] decision=WARM_START_AKO ({best['model_id']}__{best['tier']}, score={best['score']})"
+                    )
+            else:
+                print(
+                    f"[KB MATCH] decision=COLD_START_AKO (no recipe reached score >= {_recipe_matcher.WARM_START_THRESHOLD:.2f}); "
+                    f"proceeding with clean cold-start AKO workspace."
+                )
+
+        if chosen_seed_path:
+            seed_bundle, diff_report = _recipe_matcher.load_and_prune_seed_recipe(
+                seed_recipe_path=chosen_seed_path,
+                target_bc_path=target_bc,
+                allow_e1_seed=bool(args.allow_e1_seed),
+            )
+            if match_doc is not None:
+                seed_bundle["kb_match_decision"] = match_doc.get("decision")
+                seed_bundle["kb_match_score"] = (match_doc.get("best_match") or {}).get("score")
+            write_file(
+                os.path.join(root, "state", "seed_recipe.json"),
+                json.dumps(seed_bundle, indent=2, ensure_ascii=False) + "\n",
+            )
+            write_file(
+                os.path.join(root, "state", "seed_recipe_diff.json"),
+                json.dumps(diff_report, indent=2, ensure_ascii=False) + "\n",
+            )
+            seed_meta = {
+                "source_model_id": seed_bundle["source_model_id"],
+                "source_tier": seed_bundle["source_tier"],
+                "source_recipe_json": seed_bundle["source_recipe_json"],
+                "kb_match_decision": seed_bundle.get("kb_match_decision"),
+                "kb_match_score": seed_bundle.get("kb_match_score"),
+                "regions_kept": diff_report["regions_kept"],
+                "regions_dropped": len(diff_report["regions_dropped"]),
+                "l2m_relock_enforced": True,
+            }
+            plan["seed_recipe"] = seed_meta
+            write_file(os.path.join(root, "plan.json"), json.dumps(plan, indent=2) + "\n")
+
     made_git = git_init(root)
     print(f"workspace: {root}")
     print(f"experiment: {args.name}  backend: {args.backend}  board: {args.board} ({info['chip']} @ {info['clock_ghz']} GHz [{info['freq_source']}])  cores: {mapping['CORES']}")
     print(f"march: perf={info['march_perf']} compile={info['march_compile']}  L2M={info['whole_chip_l2m_mb']} MiB")
     print(f"levels: {', '.join(levels)}  batch_cap: {args.batch_cap}  compile_jobs: {args.compile_jobs}")
     print(f"floor: memory={jnum(mem_floor)} us compute={jnum(compute_floor)} us floor={jnum(floor_us)} us")
+    if seed_meta:
+        print(
+            f"seed_recipe: {seed_meta['source_model_id']}__{seed_meta['source_tier']} "
+            f"(regions kept={seed_meta['regions_kept']} dropped={seed_meta['regions_dropped']}, baseline L2M re-lock enforced)"
+        )
     if made_git:
         print("git: initialized")
 
@@ -441,6 +534,14 @@ def main():
                     help="optimization backend: pytorch (Level A/B) or qat_bc (export-free QAT .bc via bpu-qat-bc-hpc-opt)")
     ap.add_argument("--qat-bc", default=None, help="pre-convert QAT .bc path to stage when --backend qat_bc")
     ap.add_argument("--ref-hbm", default=None, help="optional reference deployment .hbm for IO contract alignment")
+    ap.add_argument("--seed-recipe", default=None,
+                    help="optional exported recipe (recipe_resolved.json / <model>__<tier>.yaml / asset dir) to warm-start qat_bc AKO")
+    ap.add_argument("--recipe-kb", default=None,
+                    help="optional multi-recipe KB directory or index.json; auto-matches best seed recipe for --qat-bc")
+    ap.add_argument("--allow-e1-seed", action="store_true", default=False,
+                    help="allow selecting/loading an E1 recipe as warm-start seed (default: E0 only)")
+    ap.add_argument("--allow-mock-seed", action="store_true", default=False,
+                    help="offline test only: allow matching mock recipes inside --recipe-kb")
     ap.add_argument("--board", help="10.64.61.147 / 10.68.6.101 / 10.64.61.25 (J6P) or 10.103.122.120 (S6P)")
     ap.add_argument("--chip", help="J6P or S6P")
     ap.add_argument("--freq-hz", type=int, default=None, help="explicit BPU clock in Hz (e.g. 1650000000 for boosted J6P)")

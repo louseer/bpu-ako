@@ -825,6 +825,7 @@ pre {{ overflow-x: auto; font-size: 12px; background: var(--surface-0); padding:
       <li><b>Phase-1 E0 主干只读工作区（<code>ako-e0-sealed</code>）</b>：<code>{_esc(e0_ws)}</code></li>
       {f"<li><b>Phase-2 独立 E1 分支工作树（<code>ako/e1-opt</code>）</b>：<code>{_esc(e1_ws)}</code></li>" if e1_ws else ""}
       {f"<li><b>OE-bucket 持久化归档根路径</b>：<code>{_esc(oe_prefix_uri)}</code></li>" if oe_prefix_uri else ""}
+      {f"<li><b>零 Agent 一键复现配方包（<code>export-recipes</code>）</b>：<code>{_esc(os.path.join(e0_ws, 'deliverables', 'recipes', 'index.json'))}</code></li>" if os.path.isfile(os.path.join(e0_ws, "deliverables", "recipes", "index.json")) else ""}
       <li><b>三项硬验收凭证</b>：① <code>check_gates.py</code> 门禁判决通过；② 零外链自包含 HTML 结构校验通过；③ <code>OE-bucket + hviz</code> 静态链接 HTTP 200 可达。</li>
     </ul>
     <details>

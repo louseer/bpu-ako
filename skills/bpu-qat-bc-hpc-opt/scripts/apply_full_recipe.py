@@ -230,21 +230,20 @@ def cmd_apply(args: argparse.Namespace) -> None:
             sub_name = r_name if len(cluster_op_sets) == 1 else f"{r_name}_c{cl_idx}"
 
             if r_cfg.get("nhwc", True):
-                # Track ops inside `target_ops`: canonicalize_subregion_nhwc replaces NCHW ops
-                # at the same InsertionPoint with new NHWC ops carrying identical Locations!
-                ops_before = set(ed.ops)
+                # Track surviving + newly rewritten ops directly from `ed._last_canonicalized_ops`
+                # (captured BEFORE `op.erase()` runs, eliminating C++ MLIR pointer-reuse aliasing!).
                 nhwc_stats = ed.canonicalize_subregion_nhwc(
                     target_ops,
                     allow_nchw_island_fallback=bool(r_cfg.get("allow_nchw_island_fallback", True)),
                 )
-                ops_after = ed.ops
-                surviving_orig = [o for o in ops_after if o in target_ops]
-                newly_rewritten = [
-                    o
-                    for o in ops_after
-                    if o not in ops_before and o not in ed._created_boundary_ops
-                ]
-                active_cluster_set = set(surviving_orig) | set(newly_rewritten)
+                ops_after_set = set(ed.ops)
+                if nhwc_stats.get("skipped_non_spatial_4d_region"):
+                    active_cluster_set = {o for o in ops_after_set if o in target_ops}
+                else:
+                    active_cluster_set = {
+                        o for o in ed._last_canonicalized_ops
+                        if o in ops_after_set and o not in ed._created_boundary_ops
+                    }
             else:
                 nhwc_stats = {}
                 active_cluster_set = {o for o in ed.ops if o in target_ops}

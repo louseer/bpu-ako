@@ -1,0 +1,645 @@
+#!/usr/bin/env python3
+"""Zero-Agent, Zero-Skill-Dependency Deterministic Recipe Reproducer (`_shared_runtime/repro_runner.py`).
+
+Bundled directly into `<out_dir>/assets/_shared_runtime/` by `export_recipes.py` and invoked
+by the standalone `<model>__<tier>.sh` wrapper. Requires ONLY the target Python environment
+with `hbdk4` installed (zero Claude / Agent / `~/.claude/skills` dependency).
+
+Enforces Fail-Closed Gates:
+  - G2 (exit 4):   Verify `RUNTIME_MANIFEST.sha256` + asset config integrity before execution.
+  - G3 (exit 5):   Probe active `hbdk4` toolchain digest vs bound recipe `toolchain_digest`.
+  - G3.5 (exit 7): On `MODEL_BC` override / SHA drift, verify 6-layer MLIR topology & quant-schema
+                   fingerprint BEFORE compiling (passes weights/min-max-only retrains silently;
+                   fails fast on structural/quant-schema drift unless `ALLOW_TOPOLOGY_DRIFT=1`).
+  - G4 (exit 6):   In Strict Repro mode, assert `sha256(out.hbm) == expected_hbm_sha256`.
+  - G5:            In Override mode (`MODEL_BC` / `REF_HBM` / `ALLOW_TOOLCHAIN_DRIFT=1` /
+                   `ALLOW_TOPOLOGY_DRIFT=1`), write structured `repro_receipt.json` flagging
+                   `requires_board_revalidation: true`.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+RUNTIME_DIR = os.path.dirname(os.path.abspath(__file__))
+if RUNTIME_DIR not in sys.path:
+    sys.path.insert(0, RUNTIME_DIR)
+
+import toolchain_probe as tp  # noqa: E402
+import topology_fingerprint as tfp  # noqa: E402
+
+EXIT_OK = 0
+EXIT_RUNTIME_INTEGRITY = 4
+EXIT_TOOLCHAIN_DRIFT = 5
+EXIT_SHA_MISMATCH = 6
+EXIT_TOPOLOGY_DRIFT = 7
+EXIT_CONFIG_ERROR = 2
+
+
+def sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _verify_manifest(manifest_path: str, base_dir: str) -> Tuple[bool, List[str]]:
+    errors: List[str] = []
+    if not os.path.isfile(manifest_path):
+        return False, [f"missing manifest: {manifest_path}"]
+    with open(manifest_path, encoding="utf-8") as fh:
+        for raw_line in fh:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split(None, 1)
+            if len(parts) != 2:
+                errors.append(f"malformed manifest line: {line}")
+                continue
+            exp_sha, rel_path = parts[0], parts[1].lstrip("*")
+            full = os.path.join(base_dir, rel_path)
+            if not os.path.isfile(full):
+                errors.append(f"missing file: {rel_path}")
+                continue
+            act_sha = sha256_file(full)
+            if act_sha != exp_sha:
+                errors.append(f"sha mismatch for {rel_path}: expected={exp_sha[:12]} actual={act_sha[:12]}")
+    return len(errors) == 0, errors
+
+
+def _resolve_rel(recipes_root: str, maybe_rel: Optional[str]) -> Optional[str]:
+    if not maybe_rel:
+        return None
+    if os.path.isabs(maybe_rel):
+        return maybe_rel
+    return os.path.abspath(os.path.join(recipes_root, maybe_rel))
+
+
+def _has_active_equiv_stage(equiv_spec: Dict[str, Any]) -> bool:
+    return any(
+        bool(equiv_spec.get(k))
+        for k in (
+            "enable_bc_patch",
+            "enable_redundancy_elim",
+            "enable_cse",
+            "enable_sibling_fusion",
+            "allow_e1_commute",
+            "allow_e1_rmsnorm_fusion",
+            "allow_e1_mixed_out_fq",
+        )
+    )
+
+
+def _run_snapshot_compile(
+    snapshot_bc: str,
+    out_hbm: str,
+    recipe_doc: Dict[str, Any],
+    compile_opts: Dict[str, Any],
+    jobs: int,
+    cache_dir: Optional[str],
+    ref_hbm: Optional[str] = None,
+) -> None:
+    from hbdk4.compiler import compile as hbdk_compile, load  # type: ignore
+
+    contract = recipe_doc.get("contract") or {}
+    stage2 = (recipe_doc.get("pipeline") or {}).get("stage2_hpc_and_compile") or {}
+    # Snapshot mode: match apply_full_recipe.py defaults (debug=True unless explicitly False; inspect ref_hbm if present)
+    eff_debug = contract.get("debug_info")
+    if eff_debug is None:
+        eff_debug = True
+    eff_l2m = contract.get("baseline_l2m_bytes")
+    if ref_hbm and os.path.isfile(ref_hbm) and (contract.get("debug_info") is None or eff_l2m is None):
+        hpc_dir = os.path.join(RUNTIME_DIR, "hpc")
+        if hpc_dir not in sys.path:
+            sys.path.insert(0, hpc_dir)
+        try:
+            from qat_bc_graph_passes import inspect_reference_hbm  # type: ignore
+
+            ref_info = inspect_reference_hbm(ref_hbm)
+            if contract.get("debug_info") is None and ref_info.get("has_debug_info") is not None:
+                eff_debug = bool(ref_info["has_debug_info"])
+            if eff_l2m is None and ref_info.get("max_l2m_bytes") is not None:
+                eff_l2m = int(ref_info["max_l2m_bytes"])
+        except Exception:
+            pass
+
+    # Also mirror apply_full_recipe.py shared-host adaptive load throttling so snapshot & full use identical `jobs`
+    eff_jobs = int(jobs)
+    try:
+        load1 = os.getloadavg()[0]
+        ncpu = os.cpu_count() or 1
+        if load1 > 0.75 * ncpu and eff_jobs > 8:
+            eff_jobs = max(8, eff_jobs // 2)
+    except (AttributeError, OSError):
+        pass
+
+    ckw: Dict[str, Any] = {
+        "march": str(contract.get("march") or "nash-p"),
+        "opt": int(stage2.get("opt", compile_opts.get("opt", 2))),
+        "jobs": eff_jobs,
+        "balance": int(stage2.get("balance", compile_opts.get("balance", 100))),
+        "debug": bool(eff_debug),
+        "enable_hpc": bool(stage2.get("enable_hpc", True)),
+    }
+    if contract.get("input_no_padding"):
+        ckw["input_no_padding"] = True
+    if contract.get("output_no_padding"):
+        ckw["output_no_padding"] = True
+    if eff_l2m is not None:
+        ckw["max_l2m_size"] = int(eff_l2m)
+    lg = stage2.get("max_layer_group_size")
+    if lg is not None:
+        ckw["max_layer_group_size"] = int(lg)
+        os.environ["MAX_LAYER_GROUP_SIZE"] = str(int(lg))
+    if compile_opts.get("enable_merge_layer"):
+        ckw["enable_merge_layer"] = True
+    if compile_opts.get("max_time_per_fc") is not None:
+        ckw["max_time_per_fc"] = float(compile_opts["max_time_per_fc"])
+    if compile_opts.get("alloc_l2m_only_for_specified"):
+        ckw["alloc_l2m_only_for_specified"] = True
+    if cache_dir:
+        os.makedirs(cache_dir, exist_ok=True)
+        ckw["cache_mode"] = "enable"
+        ckw["cache_path"] = os.path.abspath(cache_dir)
+
+    prev_cwd = os.getcwd()
+    with tempfile.TemporaryDirectory(prefix="ako_repro_snap_") as scratch:
+        scratch_hbm = os.path.join(scratch, os.path.basename(out_hbm))
+        try:
+            os.chdir(scratch)
+            hbdk_compile(load(snapshot_bc), scratch_hbm, **ckw)
+        finally:
+            try:
+                os.chdir(prev_cwd)
+            except OSError:
+                pass
+        os.makedirs(os.path.dirname(os.path.abspath(out_hbm)), exist_ok=True)
+        shutil.copyfile(scratch_hbm, out_hbm)
+
+
+def _run_qat_bc_full(
+    recipes_root: str,
+    recipe_doc: Dict[str, Any],
+    src_bc: str,
+    ref_hbm: Optional[str],
+    out_hbm: str,
+    work_dir: str,
+    jobs: int,
+    cache_dir: Optional[str],
+    dry_run: bool,
+) -> List[List[str]]:
+    pipeline = recipe_doc.get("pipeline") or {}
+    stage1 = pipeline.get("stage1_equiv") or {}
+    stage2 = pipeline.get("stage2_hpc_and_compile") or {}
+    contract = recipe_doc.get("contract") or {}
+
+    equiv_spec_path = _resolve_rel(recipes_root, stage1.get("spec_file"))
+    hpc_recipe_path = _resolve_rel(recipes_root, stage2.get("recipe_file"))
+    compile_opts_path = _resolve_rel(recipes_root, stage2.get("compile_opts_file"))
+    patch_py_path = _resolve_rel(recipes_root, stage1.get("patch_py"))
+
+    if not hpc_recipe_path or not os.path.isfile(hpc_recipe_path):
+        raise RuntimeError(f"Missing bundled hpc_recipe.json: {hpc_recipe_path}")
+    if not compile_opts_path or not os.path.isfile(compile_opts_path):
+        raise RuntimeError(f"Missing bundled compile_opts.json: {compile_opts_path}")
+
+    equiv_spec = json.load(open(equiv_spec_path, encoding="utf-8")) if (equiv_spec_path and os.path.isfile(equiv_spec_path)) else {}
+    hpc_recipe = json.load(open(hpc_recipe_path, encoding="utf-8"))
+    compile_opts = json.load(open(compile_opts_path, encoding="utf-8"))
+
+    equiv_cli = os.path.join(RUNTIME_DIR, "equiv", "run_qat_bc_equiv.py")
+    hpc_cli = os.path.join(RUNTIME_DIR, "hpc", "apply_full_recipe.py")
+    march = str(contract.get("march") or "nash-p")
+
+    planned_cmds: List[List[str]] = []
+    stage1_bc = src_bc
+
+    if stage1.get("enabled") and _has_active_equiv_stage(equiv_spec):
+        if not os.path.isfile(equiv_cli):
+            raise RuntimeError(f"Missing frozen equiv runtime script: {equiv_cli}")
+        stage1_bc = os.path.join(work_dir, "model_equiv_qat.bc")
+        cmd_eq = [
+            sys.executable,
+            equiv_cli,
+            "apply",
+            "--bc", src_bc,
+            "--out-bc", stage1_bc,
+            "--spec", equiv_spec_path,
+            "--march", march,
+            "--out-report", os.path.join(work_dir, "qat_equiv_report.json"),
+        ]
+        if equiv_spec.get("verify_convert_preflight"):
+            cmd_eq.append("--verify-convert-preflight")
+            if equiv_spec.get("expected_max_hbtl") is not None:
+                cmd_eq.extend(["--expected-max-hbtl", str(int(equiv_spec["expected_max_hbtl"]))])
+        if patch_py_path and os.path.isfile(patch_py_path) and equiv_spec.get("enable_bc_patch"):
+            cmd_eq.extend(["--patch-py", patch_py_path])
+        planned_cmds.append(cmd_eq)
+
+    if not os.path.isfile(hpc_cli):
+        raise RuntimeError(f"Missing frozen hpc runtime script: {hpc_cli}")
+
+    cmd_hpc = [
+        sys.executable,
+        hpc_cli,
+        "apply",
+        "--bc", stage1_bc,
+        "--recipe", hpc_recipe_path,
+        "--out-qat", os.path.join(work_dir, "model_opt_qat.bc"),
+        "--out-conv", os.path.join(work_dir, "model_convert.bc"),
+        "--out-hbm", out_hbm,
+        "--out-report", os.path.join(work_dir, "qat_apply_report.json"),
+        "--march", march,
+        "--opt", str(int(stage2.get("opt", compile_opts.get("opt", 2)))),
+        "--balance", str(int(stage2.get("balance", compile_opts.get("balance", 100)))),
+        "--jobs", str(int(jobs)),
+        "--forbid-post-convert-edit",
+    ]
+    if cache_dir:
+        os.makedirs(cache_dir, exist_ok=True)
+        cmd_hpc.extend(["--cache-dir", os.path.abspath(cache_dir)])
+    if ref_hbm and os.path.isfile(ref_hbm):
+        cmd_hpc.extend(["--ref-hbm", ref_hbm])
+    if hpc_recipe.get("replace_index_type") or equiv_spec.get("replace_index_type"):
+        cmd_hpc.append("--replace-index-type")
+    skip_regs = hpc_recipe.get("skip_regions") or []
+    if skip_regs:
+        cmd_hpc.extend(["--skip-regions", ",".join(str(r) for r in skip_regs)])
+    if stage2.get("enable_hpc", compile_opts.get("enable_hpc")) is False:
+        cmd_hpc.append("--disable-hpc")
+    else:
+        cmd_hpc.append("--enable-hpc")
+    lg = stage2.get("max_layer_group_size", compile_opts.get("max_layer_group_size"))
+    if lg is not None:
+        cmd_hpc.extend(["--max-layer-group-size", str(int(lg))])
+    dbg = contract.get("debug_info")
+    if dbg is True:
+        cmd_hpc.append("--debug")
+    elif dbg is False:
+        cmd_hpc.append("--no-debug")
+    if compile_opts.get("enable_merge_layer"):
+        cmd_hpc.append("--enable-merge-layer")
+    if compile_opts.get("max_time_per_fc") is not None:
+        cmd_hpc.extend(["--max-time-per-fc", str(float(compile_opts["max_time_per_fc"]))])
+    if contract.get("baseline_l2m_bytes") is not None:
+        cmd_hpc.extend(["--max-l2m-mb", str(float(contract["baseline_l2m_bytes"]) / (1024.0 * 1024.0))])
+    elif compile_opts.get("max_l2m_mb") is not None:
+        cmd_hpc.extend(["--max-l2m-mb", str(float(compile_opts["max_l2m_mb"]))])
+    if compile_opts.get("alloc_l2m_only_for_specified"):
+        cmd_hpc.append("--alloc-l2m-only-for-specified")
+    if compile_opts.get("print_l2m_search_report"):
+        cmd_hpc.append("--print-l2m-search-report")
+    if contract.get("input_no_padding") or compile_opts.get("input_no_padding"):
+        cmd_hpc.append("--input-no-padding")
+    if contract.get("output_no_padding") or compile_opts.get("output_no_padding"):
+        cmd_hpc.append("--output-no-padding")
+    planned_cmds.append(cmd_hpc)
+
+    if not dry_run:
+        for cmd in planned_cmds:
+            subprocess.run(cmd, check=True)
+    return planned_cmds
+
+
+def _run_pytorch_repro(
+    recipes_root: str,
+    recipe_doc: Dict[str, Any],
+    out_hbm: str,
+    work_dir: str,
+    dry_run: bool,
+) -> List[List[str]]:
+    pt = (recipe_doc.get("pipeline") or {}).get("pytorch") or {}
+    build_py = _resolve_rel(recipes_root, pt.get("build_py"))
+    plan_json = _resolve_rel(recipes_root, pt.get("plan_json"))
+    if not build_py or not os.path.isfile(build_py):
+        raise RuntimeError(f"Missing bundled PyTorch build.py: {build_py}")
+
+    # Stage an isolated pseudo-workspace layout matching solution/build.py expectations
+    stage_root = os.path.join(work_dir, "pt_stage")
+    sol_dir = os.path.join(stage_root, "solution")
+    sh_wl_dir = os.path.join(stage_root, "shared", "workloads")
+    os.makedirs(sol_dir, exist_ok=True)
+    os.makedirs(sh_wl_dir, exist_ok=True)
+    for key, dst_name in (
+        ("build_py", "build.py"),
+        ("model_patch_py", "model_patch.py"),
+        ("compile_opts_file", "compile_opts.json"),
+    ):
+        src = _resolve_rel(recipes_root, pt.get(key))
+        if src and os.path.isfile(src):
+            shutil.copy2(src, os.path.join(sol_dir, dst_name))
+    if plan_json and os.path.isfile(plan_json):
+        shutil.copy2(plan_json, os.path.join(stage_root, "plan.json"))
+    iface_src = _resolve_rel(recipes_root, pt.get("iface_spec_json"))
+    if iface_src and os.path.isfile(iface_src):
+        shutil.copy2(iface_src, os.path.join(sh_wl_dir, "iface_spec.json"))
+
+    pt_out = os.path.join(work_dir, "pt_build_out")
+    cmd = [
+        sys.executable,
+        os.path.join(sol_dir, "build.py"),
+        "--plan", os.path.join(stage_root, "plan.json"),
+        "--out", pt_out,
+        "--label", "repro",
+        "--seed", str(int((recipe_doc.get("acceptance") or {}).get("eval_seeds", [101])[0])),
+    ]
+    if not dry_run:
+        subprocess.run(cmd, check=True)
+        built_hbm = os.path.join(pt_out, "model.hbm")
+        if not os.path.isfile(built_hbm):
+            raise RuntimeError(f"PyTorch build.py did not emit {built_hbm}")
+        os.makedirs(os.path.dirname(os.path.abspath(out_hbm)), exist_ok=True)
+        shutil.copyfile(built_hbm, out_hbm)
+    return [cmd]
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="Zero-agent deterministic AKO recipe runner")
+    ap.add_argument("--recipe-json", required=True, help="Path to assets/<model>__<tier>/recipe_resolved.json")
+    ap.add_argument("--recipes-root", required=True, help="Root directory of exported recipes/")
+    ap.add_argument("--out-hbm", default=None, help="Output .hbm file path (required unless --dry-run)")
+    ap.add_argument("--model-bc", default=None, help="Override input pre-convert QAT .bc path")
+    ap.add_argument("--ref-hbm", default=None, help="Override reference .hbm path ('none' disables)")
+    ap.add_argument("--repro-mode", choices=("full", "snapshot"), default="full")
+    ap.add_argument("--jobs", type=int, default=None)
+    ap.add_argument("--cache-dir", default=None)
+    ap.add_argument("--work-dir", default=None)
+    ap.add_argument("--allow-toolchain-drift", action="store_true", default=False)
+    ap.add_argument("--allow-topology-drift", action="store_true", default=False)
+    ap.add_argument("--dry-run", action="store_true", default=False)
+    args = ap.parse_args(argv)
+
+    t0 = time.time()
+    recipes_root = os.path.abspath(args.recipes_root)
+    recipe_json_path = os.path.abspath(args.recipe_json)
+    if not os.path.isfile(recipe_json_path):
+        print(f"[G2 FAIL] Recipe JSON missing: {recipe_json_path}", file=sys.stderr)
+        return EXIT_RUNTIME_INTEGRITY
+
+    recipe_doc = json.load(open(recipe_json_path, encoding="utf-8"))
+    backend = str(recipe_doc.get("backend") or "qat_bc")
+    tier = str(recipe_doc.get("tier") or "e0")
+    acceptance = recipe_doc.get("acceptance") or {}
+    if acceptance.get("acceptance_status") == "UNVERIFIED_DRAFT":
+        print(
+            f"[WARN] Recipe {recipe_doc.get('model_id')}__{tier} is marked UNVERIFIED_DRAFT (not board-accepted).",
+            file=sys.stderr,
+        )
+
+    # Gate G2: Verify frozen runtime & recipe asset manifests
+    rt_ok, rt_errs = _verify_manifest(os.path.join(RUNTIME_DIR, "RUNTIME_MANIFEST.sha256"), RUNTIME_DIR)
+    asset_dir = os.path.dirname(recipe_json_path)
+    as_ok, as_errs = _verify_manifest(os.path.join(asset_dir, "ASSET_MANIFEST.sha256"), asset_dir)
+    if not rt_ok or not as_ok:
+        print("[G2 FAIL] Runtime or recipe asset integrity verification failed:", file=sys.stderr)
+        for err in rt_errs + as_errs:
+            print(f"  - {err}", file=sys.stderr)
+        return EXIT_RUNTIME_INTEGRITY
+
+    # Gate G3: Probe active toolchain & compare against bound fingerprint
+    expected_tc = recipe_doc.get("toolchain") or {}
+    actual_tc = tp.probe_toolchain(include_pytorch=(backend == "pytorch"))
+    tc_match, tc_diffs = tp.compare_toolchains(expected_tc, actual_tc)
+    if not tc_match and not args.allow_toolchain_drift:
+        print("[G3 FAIL] Toolchain fingerprint mismatch (pass ALLOW_TOOLCHAIN_DRIFT=1 to override):", file=sys.stderr)
+        for d in tc_diffs:
+            print(f"  - {d}", file=sys.stderr)
+        return EXIT_TOOLCHAIN_DRIFT
+
+    contract = recipe_doc.get("contract") or {}
+    stage2 = (recipe_doc.get("pipeline") or {}).get("stage2_hpc_and_compile") or {}
+    eff_jobs = int(args.jobs or stage2.get("jobs_default") or 16)
+
+    # Resolve input .bc and ref .hbm (and detect Override Mode)
+    override_reasons: List[str] = []
+    if not tc_match:
+        override_reasons.append("toolchain_drift")
+
+    default_bc = _resolve_rel(recipes_root, contract.get("input_bc_bundled")) or contract.get("input_bc_default")
+    src_bc = os.path.abspath(os.path.expanduser(args.model_bc)) if args.model_bc else default_bc
+    if args.model_bc:
+        override_reasons.append("model_bc_override")
+
+    default_ref = _resolve_rel(recipes_root, contract.get("ref_hbm_bundled")) or contract.get("ref_hbm_default")
+    if args.ref_hbm is not None:
+        ref_hbm = None if args.ref_hbm.lower() == "none" else os.path.abspath(os.path.expanduser(args.ref_hbm))
+        override_reasons.append("ref_hbm_override")
+    else:
+        ref_hbm = default_ref
+
+    # Input SHA drift check even if path stayed unchanged
+    bc_sha_changed = False
+    if backend == "qat_bc" and src_bc and os.path.isfile(src_bc):
+        exp_in_sha = contract.get("input_bc_sha256")
+        act_in_sha = sha256_file(src_bc)
+        if exp_in_sha and act_in_sha != exp_in_sha:
+            bc_sha_changed = True
+            if "model_bc_override" not in override_reasons:
+                override_reasons.append("input_bc_sha_changed")
+
+    # Gate G3.5: Pre-compile 6-layer MLIR Topology & Quant-Schema Guard on MODEL_BC override / SHA drift
+    expected_topo_fp = contract.get("topology_fingerprint")
+    topology_match: Optional[bool] = None
+    topology_digest_expected: Optional[str] = (expected_topo_fp or {}).get("topology_sha256")
+    topology_digest_actual: Optional[str] = None
+    topology_diffs: List[str] = []
+
+    if backend == "qat_bc" and expected_topo_fp and src_bc and os.path.isfile(src_bc):
+        if "model_bc_override" in override_reasons or bc_sha_changed:
+            try:
+                actual_topo_fp, _ = tfp.extract_bc_topology_and_signature(src_bc)
+                topology_digest_actual = actual_topo_fp.get("topology_sha256")
+                topology_match, topology_diffs = tfp.compare_topology_fingerprints(expected_topo_fp, actual_topo_fp)
+            except Exception as exc:
+                topology_match = False
+                topology_diffs = [f"failed to extract actual topology_fingerprint: {exc}"]
+
+            if topology_match:
+                print(
+                    f"[G3.5 PASS] Same-topology & same-quant-schema verified "
+                    f"(topology_sha256={str(topology_digest_actual or '')[:23]}...; weights/calibration-only retrain).",
+                    file=sys.stderr,
+                )
+            else:
+                if not args.allow_topology_drift:
+                    print("[G3.5 FAIL] Input QAT .bc topology or quant schema drifted from recipe!", file=sys.stderr)
+                    for d in topology_diffs:
+                        print(f"  - {d}", file=sys.stderr)
+                    print(
+                        "  Recommended: start a recipe-seeded AKO warm-start workspace instead of blind replay:\n"
+                        f"    init_workspace.py --backend qat_bc --qat-bc {src_bc} --seed-recipe {recipe_json_path}\n"
+                        "  Or force replay (at your own risk) with ALLOW_TOPOLOGY_DRIFT=1.",
+                        file=sys.stderr,
+                    )
+                    return EXIT_TOPOLOGY_DRIFT
+                override_reasons.append("topology_drift_allowed")
+                print(
+                    f"[G3.5 WARN] Topology/quant drift overridden via ALLOW_TOPOLOGY_DRIFT=1: {topology_diffs}",
+                    file=sys.stderr,
+                )
+        else:
+            # Strict identical input_bc_sha256 implies identical topology
+            topology_match = True
+            topology_digest_actual = topology_digest_expected
+
+    eff_mode = args.repro_mode
+    snapshot_bc = _resolve_rel(recipes_root, (recipe_doc.get("pipeline") or {}).get("converted_snapshot_bc"))
+    if eff_mode == "snapshot":
+        if "model_bc_override" in override_reasons or "input_bc_sha_changed" in override_reasons:
+            print("[INFO] Input MODEL_BC changed; forcing REPRO_MODE=full instead of snapshot.", file=sys.stderr)
+            eff_mode = "full"
+        elif not snapshot_bc or not os.path.isfile(snapshot_bc):
+            print("[CONFIG FAIL] REPRO_MODE=snapshot requested but converted_snapshot.bc was not bundled.", file=sys.stderr)
+            return EXIT_CONFIG_ERROR
+
+    is_override = len(override_reasons) > 0
+    if is_override:
+        print(
+            f"[OVERRIDE_MODE] Active overrides={override_reasons}. "
+            f"Strict expected_hbm_sha256 equality check is relaxed; board revalidation is required.",
+            file=sys.stderr,
+        )
+
+    # Inject explicit whitelisted env vars declared in recipe (after shell scrub)
+    explicit_env = stage2.get("explicit_env") or {}
+    for k, v in explicit_env.items():
+        os.environ[str(k)] = str(v)
+
+    if not args.dry_run and not args.out_hbm:
+        print("[CONFIG FAIL] --out-hbm is required unless --dry-run is set.", file=sys.stderr)
+        return EXIT_CONFIG_ERROR
+
+    out_hbm = os.path.abspath(args.out_hbm) if args.out_hbm else os.path.abspath("./dry_run_model.hbm")
+    tmp_ctx = None
+    if args.work_dir:
+        work_dir = os.path.abspath(args.work_dir)
+        os.makedirs(work_dir, exist_ok=True)
+    else:
+        tmp_ctx = tempfile.TemporaryDirectory(prefix="ako_repro_work_")
+        work_dir = tmp_ctx.name
+
+    try:
+        if backend == "qat_bc":
+            if eff_mode == "full":
+                if not src_bc or not os.path.isfile(src_bc):
+                    print(f"[CONFIG FAIL] Input QAT .bc not found: {src_bc}", file=sys.stderr)
+                    return EXIT_CONFIG_ERROR
+                cmds = _run_qat_bc_full(
+                    recipes_root=recipes_root,
+                    recipe_doc=recipe_doc,
+                    src_bc=src_bc,
+                    ref_hbm=ref_hbm,
+                    out_hbm=out_hbm,
+                    work_dir=work_dir,
+                    jobs=eff_jobs,
+                    cache_dir=args.cache_dir,
+                    dry_run=args.dry_run,
+                )
+            else:
+                assert snapshot_bc is not None
+                cmds = [[f"hbdk4.compiler.compile({snapshot_bc} -> {out_hbm})"]]
+                if not args.dry_run:
+                    compile_opts_path = _resolve_rel(recipes_root, stage2.get("compile_opts_file"))
+                    compile_opts = json.load(open(compile_opts_path, encoding="utf-8")) if compile_opts_path else {}
+                    _run_snapshot_compile(snapshot_bc, out_hbm, recipe_doc, compile_opts, eff_jobs, args.cache_dir, ref_hbm=ref_hbm)
+        elif backend == "pytorch":
+            cmds = _run_pytorch_repro(recipes_root, recipe_doc, out_hbm, work_dir, args.dry_run)
+        else:
+            print(f"[CONFIG FAIL] Unsupported backend: {backend}", file=sys.stderr)
+            return EXIT_CONFIG_ERROR
+
+        if args.dry_run:
+            summary = {
+                "dry_run": True,
+                "model_id": recipe_doc.get("model_id"),
+                "tier": tier,
+                "backend": backend,
+                "repro_mode": eff_mode,
+                "override_mode": is_override,
+                "override_reasons": override_reasons,
+                "toolchain_match": tc_match,
+                "toolchain_diffs": tc_diffs,
+                "topology_match": topology_match,
+                "topology_digest_expected": topology_digest_expected,
+                "topology_digest_actual": topology_digest_actual,
+                "topology_diffs": topology_diffs,
+                "src_bc": src_bc,
+                "ref_hbm": ref_hbm,
+                "expected_hbm_sha256": acceptance.get("expected_hbm_sha256"),
+                "planned_commands": cmds,
+            }
+            print(json.dumps(summary, indent=2, ensure_ascii=False))
+            return EXIT_OK
+
+        if not os.path.isfile(out_hbm):
+            print(f"[ERROR] Compilation completed but output HBM missing: {out_hbm}", file=sys.stderr)
+            return EXIT_CONFIG_ERROR
+
+        out_sha = sha256_file(out_hbm)
+        out_bytes = os.path.getsize(out_hbm)
+        exp_sha = acceptance.get("expected_hbm_sha256")
+        sha_matched = bool(exp_sha and out_sha == exp_sha)
+
+        # Gate G4: Strict deterministic SHA check when not in override mode
+        if not is_override and exp_sha and not sha_matched:
+            print(
+                f"[G4 FAIL] Output HBM SHA-256 mismatch under Strict Repro!\n"
+                f"  expected: {exp_sha} ({acceptance.get('expected_hbm_bytes')} bytes)\n"
+                f"  actual:   {out_sha} ({out_bytes} bytes)",
+                file=sys.stderr,
+            )
+            return EXIT_SHA_MISMATCH
+
+        # Gate G5: Write structured receipt next to out_hbm
+        receipt = {
+            "model_id": recipe_doc.get("model_id"),
+            "tier": tier,
+            "backend": backend,
+            "repro_mode": eff_mode,
+            "override_mode": is_override,
+            "override_reasons": override_reasons,
+            "requires_board_revalidation": is_override,
+            "revalidation_gate": (
+                "E0: 3-Seed (101,202,303) 0-Byte Bit-Exact + 5-run hwperf"
+                if tier == "e0"
+                else "E1: 3-Seed min_cos >= 0.999 + 5-run hwperf"
+            ),
+            "toolchain_match": tc_match,
+            "toolchain_digest_expected": expected_tc.get("toolchain_digest"),
+            "toolchain_digest_actual": actual_tc.get("toolchain_digest"),
+            "topology_match": topology_match,
+            "topology_digest_expected": topology_digest_expected,
+            "topology_digest_actual": topology_digest_actual,
+            "topology_diffs": topology_diffs,
+            "output_hbm": out_hbm,
+            "output_hbm_sha256": out_sha,
+            "output_hbm_bytes": out_bytes,
+            "expected_hbm_sha256": exp_sha,
+            "sha256_exact_match": sha_matched,
+            "elapsed_sec": round(time.time() - t0, 2),
+        }
+        receipt_path = os.path.splitext(out_hbm)[0] + ".repro_receipt.json"
+        with open(receipt_path, "w", encoding="utf-8") as fh:
+            json.dump(receipt, fh, indent=2, ensure_ascii=False)
+
+        verdict_tag = "EXACT_MATCH" if sha_matched else ("OVERRIDE_BUILT" if is_override else "BUILT_NO_REF_SHA")
+        print(f"REPRO_VERIFY={verdict_tag} hbm={out_hbm} sha256={out_sha[:16]} bytes={out_bytes} receipt={receipt_path}")
+        if is_override:
+            print(f"[REVALIDATE] requires_board_revalidation=True ({receipt['revalidation_gate']})")
+        return EXIT_OK
+    finally:
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

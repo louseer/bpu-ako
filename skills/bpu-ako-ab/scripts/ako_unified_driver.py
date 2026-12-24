@@ -27,9 +27,17 @@ import glob
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from typing import Any, Dict, List, Optional, Tuple
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+import recipe_matcher as _recipe_matcher  # noqa: E402
+import toolchain_probe as _toolchain_probe  # noqa: E402
 
 
 def _parse_build_from_result(result_txt: str) -> Optional[str]:
@@ -53,6 +61,28 @@ def _infer_baseline_l2m_mb(scan_doc: Dict[str, Any], base_compile_opts: Dict[str
     return None
 
 
+def _clean_seed_region(reg: Dict[str, Any], baseline_l2m_mb: Optional[float]) -> Dict[str, Any]:
+    out = {k: copy.deepcopy(v) for k, v in reg.items() if not str(k).startswith("_")}
+    if baseline_l2m_mb is not None and baseline_l2m_mb <= 0.0:
+        out["memory"] = "L1M"
+        out["memory_space"] = "L1M"
+    return out
+
+
+def _sanitize_seed_compile_opts_patch(
+    raw_patch: Dict[str, Any],
+    base_compile_opts: Dict[str, Any],
+    allow_l2m_search: bool,
+) -> Dict[str, Any]:
+    patch: Dict[str, Any] = {}
+    for k, v in (raw_patch or {}).items():
+        if not allow_l2m_search and k in ("max_l2m_size", "max_l2m_mb"):
+            continue
+        if base_compile_opts.get(k) != v:
+            patch[k] = v
+    return patch
+
+
 def generate_candidates_from_scan(
     scan_doc: Dict[str, Any],
     base_compile_opts: Dict[str, Any],
@@ -61,9 +91,18 @@ def generate_candidates_from_scan(
     equiv_scan_doc: Optional[Dict[str, Any]] = None,
     allow_l2m_search: bool = False,
     sweep_lgs: Tuple[int, ...] = (60,),
+    seed_recipe_doc: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """Translate decoupled `bpu-qat-bc-equiv-opt` + `bpu-qat-bc-hpc-opt` scan reports into
     strict single-variable AKO iteration steps (`BC_EQUIV -> BC_HPC -> B`).
+
+    When `seed_recipe_doc` is supplied (Recipe-Seeded AKO Warm-Start), emits:
+      1. Step 1 (`seed_replay_<model>`): Full statically-pruned seed recipe combo
+         (equiv_spec + matched HPC regions + portable compile_opts, baseline L2M locked).
+      2. Prioritized single-variable seed decomposition fallback steps (equiv-only,
+         then equiv + HPC regions) so any regression in Step 1 isolates cleanly.
+      3. Deduplicated incremental cold-start opportunities discovered on the new `.bc`
+         that were not already covered by the seed recipe.
 
     Default search-space policy:
       1. L2M search is DISABLED by default (`allow_l2m_search=False`); `max_l2m_size` / `max_l2m_mb`
@@ -71,7 +110,12 @@ def generate_candidates_from_scan(
       2. `max_layer_group_size` search evaluates ONLY `lg=60` (`sweep_lgs=(60,)`) by default.
     """
     regime_raw = str(scan_doc.get("regime") or scan_doc.get("recommended_regime") or "REGIME_1")
-    candidates_raw = scan_doc.get("candidates") or scan_doc.get("top_modules") or []
+    candidates_raw = (
+        scan_doc.get("candidates")
+        or scan_doc.get("top_candidates")
+        or scan_doc.get("top_modules")
+        or []
+    )
     baseline_l2m_mb = _infer_baseline_l2m_mb(scan_doc, base_compile_opts)
 
     steps: List[Dict[str, Any]] = []
@@ -101,31 +145,166 @@ def generate_candidates_from_scan(
         "skip_regions": [],
     }
 
+    seeded_region_prefixes: set = set()
+    seeded_lgs: set = set()
+    seed_covered_cse_redund = False
+    seed_covered_sibling_fuse = False
+    seed_covered_qkv_fuse = False
+
+    if seed_recipe_doc:
+        src_model = str(seed_recipe_doc.get("source_model_id") or "seed")
+        src_tier = str(seed_recipe_doc.get("source_tier") or "e0")
+        src_gain = seed_recipe_doc.get("source_gain_pct")
+        gain_tag = f", source gain={src_gain}%" if src_gain is not None else ""
+
+        seed_eq = copy.deepcopy(cur_equiv)
+        seed_eq.update(copy.deepcopy(seed_recipe_doc.get("equiv_spec") or {}))
+        if not allow_e1:
+            seed_eq["allow_e1_commute"] = False
+            seed_eq["allow_e1_rmsnorm_fusion"] = False
+            seed_eq["allow_e1_mixed_out_fq"] = False
+
+        raw_seed_hpc = copy.deepcopy(seed_recipe_doc.get("hpc_recipe") or {})
+        seed_regions = [
+            _clean_seed_region(r, baseline_l2m_mb)
+            for r in (raw_seed_hpc.get("regions") or [])
+        ]
+        seed_hpc: Dict[str, Any] = {
+            "backend": "qat_bc",
+            "forbid_post_convert_bc_edit": True,
+            "replace_index_type": bool(raw_seed_hpc.get("replace_index_type", True)),
+            "shared_nhwc_producers": copy.deepcopy(raw_seed_hpc.get("shared_nhwc_producers") or []),
+            "regions": seed_regions,
+            "skip_regions": copy.deepcopy(raw_seed_hpc.get("skip_regions") or []),
+        }
+        for reg in seed_regions:
+            for p in _recipe_matcher._extract_region_prefixes(reg):
+                seeded_region_prefixes.add(p)
+
+        seed_opts_patch = _sanitize_seed_compile_opts_patch(
+            seed_recipe_doc.get("compile_opts_patch") or {},
+            base_compile_opts=base_compile_opts,
+            allow_l2m_search=allow_l2m_search,
+        )
+        if "max_layer_group_size" in seed_opts_patch:
+            seeded_lgs.add(int(seed_opts_patch["max_layer_group_size"]))
+
+        seed_levels: List[str] = []
+        if any(seed_eq.get(k) for k in ("enable_bc_patch", "enable_redundancy_elim", "enable_cse", "enable_sibling_fusion")):
+            seed_levels.append("BC_EQUIV")
+        if seed_regions or seed_hpc["shared_nhwc_producers"]:
+            seed_levels.append("BC_HPC")
+        if seed_opts_patch:
+            seed_levels.append("B")
+        if not seed_levels:
+            seed_levels = ["BC_EQUIV"]
+
+        seed_step: Dict[str, Any] = {
+            "step_id": len(steps) + 1,
+            "name": f"seed_replay_{src_model}_{src_tier}",
+            "layer": "d+c+b",
+            "path_kind": "seed-warm-start",
+            "opp_id": "O-R1-00",
+            "levels": seed_levels,
+            "target_metric": "span_us",
+            "hypothesis": (
+                f"[Warm-Start Seed Replay] Apply pruned seed recipe '{src_model}__{src_tier}' "
+                f"({len(seed_regions)} matched HPC regions, baseline L2M freshly locked{gain_tag})"
+            ),
+            "equiv_spec": copy.deepcopy(seed_eq),
+            "recipe": copy.deepcopy(seed_hpc),
+            "compile_opts_patch": copy.deepcopy(seed_opts_patch),
+            "seed_origin": f"{src_model}__{src_tier}",
+        }
+        if seed_recipe_doc.get("bc_patch_source") and seed_eq.get("enable_bc_patch"):
+            seed_step["bc_patch_source"] = seed_recipe_doc["bc_patch_source"]
+        steps.append(seed_step)
+
+        # Single-variable fallback decomposition when combo has multiple active axes
+        has_eq_axis = "BC_EQUIV" in seed_levels
+        has_hpc_axis = "BC_HPC" in seed_levels
+        has_b_axis = "B" in seed_levels
+        if has_eq_axis and (has_hpc_axis or has_b_axis):
+            empty_hpc = copy.deepcopy(cur_recipe)
+            eq_only_step: Dict[str, Any] = {
+                "step_id": len(steps) + 1,
+                "name": f"seed_decomp_equiv_only_{src_model}",
+                "layer": "d",
+                "path_kind": "ir-only",
+                "opp_id": "O-R1-00",
+                "levels": ["BC_EQUIV"],
+                "target_metric": "span_us",
+                "hypothesis": f"[Warm-Start Decomposition] Isolate seed '{src_model}__{src_tier}' BC_EQUIV passes only (baseline compile_opts & no HPC)",
+                "equiv_spec": copy.deepcopy(seed_eq),
+                "recipe": empty_hpc,
+                "compile_opts_patch": {},
+                "seed_origin": f"{src_model}__{src_tier}",
+            }
+            if seed_recipe_doc.get("bc_patch_source") and seed_eq.get("enable_bc_patch"):
+                eq_only_step["bc_patch_source"] = seed_recipe_doc["bc_patch_source"]
+            steps.append(eq_only_step)
+
+        if has_hpc_axis and has_b_axis:
+            hpc_only_step: Dict[str, Any] = {
+                "step_id": len(steps) + 1,
+                "name": f"seed_decomp_equiv_hpc_{src_model}",
+                "layer": "c",
+                "path_kind": "ir-only",
+                "opp_id": "O-R1-00",
+                "levels": ["BC_EQUIV", "BC_HPC"] if has_eq_axis else ["BC_HPC"],
+                "target_metric": "st_mb",
+                "hypothesis": f"[Warm-Start Decomposition] Isolate seed '{src_model}__{src_tier}' matched HPC regions without compile_opts patch",
+                "equiv_spec": copy.deepcopy(seed_eq),
+                "recipe": copy.deepcopy(seed_hpc),
+                "compile_opts_patch": {},
+                "seed_origin": f"{src_model}__{src_tier}",
+            }
+            if seed_recipe_doc.get("bc_patch_source") and seed_eq.get("enable_bc_patch"):
+                hpc_only_step["bc_patch_source"] = seed_recipe_doc["bc_patch_source"]
+            steps.append(hpc_only_step)
+
+        # Advance baseline cursor for incremental new-opportunity steps
+        cur_equiv = copy.deepcopy(seed_eq)
+        cur_recipe = copy.deepcopy(seed_hpc)
+        seed_covered_cse_redund = bool(seed_eq.get("enable_cse") and seed_eq.get("enable_redundancy_elim"))
+        seed_covered_sibling_fuse = bool(seed_eq.get("enable_sibling_fusion"))
+        seed_covered_qkv_fuse = bool(seed_eq.get("enable_sibling_fusion") and not seed_eq.get("protect_attention_qkv", True))
+
     if equiv_scan_doc is not None:
         cse_cnt = int((equiv_scan_doc.get("e_cse") or {}).get("total_cse_eliminated") or 0)
         red_cnt = sum(int(v) for v in (equiv_scan_doc.get("e_redund") or {}).values())
-        steps.append({
-            "step_id": len(steps) + 1,
-            "name": "e0_cse_and_redundancy_elim",
-            "levels": ["BC_EQUIV"],
-            "target_metric": "span_us",
-            "hypothesis": (
-                f"Apply pre-convert E0 equivalence passes E-REDUND ({red_cnt} rewrites: bounded f16 clip / "
-                f"concat const fold / tile hoist) + E-CSE ({cse_cnt} duplicate ops across steps/blocks)"
-            ),
-            "equiv_spec": copy.deepcopy(cur_equiv),
-            "recipe": copy.deepcopy(cur_recipe),
-            "compile_opts_patch": {},
-        })
+        if not seed_covered_cse_redund:
+            cur_equiv = copy.deepcopy(cur_equiv)
+            cur_equiv["enable_redundancy_elim"] = True
+            cur_equiv["enable_cse"] = True
+            steps.append({
+                "step_id": len(steps) + 1,
+                "name": "e0_cse_and_redundancy_elim",
+                "layer": "d",
+                "path_kind": "ir-only",
+                "opp_id": "O-R1-01",
+                "levels": ["BC_EQUIV"],
+                "target_metric": "span_us",
+                "hypothesis": (
+                    f"Apply pre-convert E0 equivalence passes E-REDUND ({red_cnt} rewrites: bounded f16 clip / "
+                    f"concat const fold / tile hoist) + E-CSE ({cse_cnt} duplicate ops across steps/blocks)"
+                ),
+                "equiv_spec": copy.deepcopy(cur_equiv),
+                "recipe": copy.deepcopy(cur_recipe),
+                "compile_opts_patch": {},
+            })
 
         fuse_after = equiv_scan_doc.get("e_fuse_unlocked_after_cse") or {}
         strict_groups = int(fuse_after.get("conv1x1_group_count") or 0) + int(fuse_after.get("linear_group_count") or 0)
-        if strict_groups > 0:
+        if strict_groups > 0 and not seed_covered_sibling_fuse:
             cur_equiv = copy.deepcopy(cur_equiv)
             cur_equiv["enable_sibling_fusion"] = True
             steps.append({
                 "step_id": len(steps) + 1,
                 "name": "e0_sibling_projection_fusion",
+                "layer": "d",
+                "path_kind": "ir-only",
+                "opp_id": "O-R1-01",
                 "levels": ["BC_EQUIV"],
                 "target_metric": "ld_mb",
                 "hypothesis": (
@@ -138,13 +317,16 @@ def generate_candidates_from_scan(
             })
 
         qkv_iso = equiv_scan_doc.get("e_fuse_unlocked_if_qkv_norm_isolated") or {}
-        if int(qkv_iso.get("linear_group_count") or 0) > int(fuse_after.get("linear_group_count") or 0):
+        if int(qkv_iso.get("linear_group_count") or 0) > int(fuse_after.get("linear_group_count") or 0) and not seed_covered_qkv_fuse:
             eq_qkv = copy.deepcopy(cur_equiv)
             eq_qkv["enable_sibling_fusion"] = True
             eq_qkv["protect_attention_qkv"] = False
             steps.append({
                 "step_id": len(steps) + 1,
                 "name": "e0_norm_isolated_qkv_fusion",
+                "layer": "d",
+                "path_kind": "ir-only",
+                "opp_id": "O-R1-01",
                 "levels": ["BC_EQUIV"],
                 "target_metric": "tae_busy_us",
                 "hypothesis": (
@@ -155,11 +337,14 @@ def generate_candidates_from_scan(
                 "recipe": copy.deepcopy(cur_recipe),
                 "compile_opts_patch": {},
             })
-    else:
+    elif not seed_recipe_doc:
         cur_equiv["enable_sibling_fusion"] = True
         steps.append({
             "step_id": 1,
             "name": "e0_pre_convert_equiv_passes",
+            "layer": "d",
+            "path_kind": "ir-only",
+            "opp_id": "O-R1-01",
             "levels": ["BC_EQUIV"],
             "target_metric": "span_us",
             "hypothesis": "Apply decoupled pre-convert E0 equivalence passes (E-REDUND + E-CSE + E-FUSE via bpu-qat-bc-equiv-opt)",
@@ -176,15 +361,18 @@ def generate_candidates_from_scan(
     #      so HBDK4 genuinely activates `b30fusion.generic` + Tier-1 L1M/L2M differentiation
     #      without redundant entry `trans_layout` or 3x3 halo tiling explosions;
     #   3) Respect baseline L2M lock: if baseline has L2M disabled (`<= 0`), force `L1M`.
-    if "4" not in regime_raw and "2" not in regime_raw:
+    regime_upper = regime_raw.upper()
+    is_skip_hpc_regime = any(tok in regime_upper for tok in ("REGIME_2", "REGIME_4")) or regime_upper in ("2", "4")
+    if not is_skip_hpc_regime:
+        eligible_cands = [m for m in candidates_raw if m.get("eligible", True) is not False]
         ordered_cands = sorted(
-            candidates_raw,
+            eligible_cands,
             key=lambda m: ("BARRIER_RISK_OVERLAP" in (m.get("flags") or []),),
         )
-        added_regions: List[Dict[str, Any]] = []
+        added_regions: List[Dict[str, Any]] = copy.deepcopy(cur_recipe.get("regions") or [])
         for idx, mod in enumerate(ordered_cands[:4]):
             prefix = mod.get("prefix") or mod.get("mod_prefix") or mod.get("module") or mod.get("name")
-            if not prefix:
+            if not prefix or prefix in seeded_region_prefixes:
                 continue
             conv_cnt = int(mod.get("conv_count") or mod.get("conv2d") or mod.get("eligible_convs") or 4)
             if conv_cnt <= 0:
@@ -216,6 +404,9 @@ def generate_candidates_from_scan(
             steps.append({
                 "step_id": len(steps) + 1,
                 "name": f"hpc_region_{reg_entry['name']}_{mem_space}",
+                "layer": "c",
+                "path_kind": "ir-only",
+                "opp_id": "O-R1-02",
                 "levels": ["BC_HPC"],
                 "target_metric": "st_mb",
                 "hypothesis": (
@@ -229,13 +420,16 @@ def generate_candidates_from_scan(
             })
         cur_recipe["regions"] = copy.deepcopy(added_regions)
 
-    # Compiler schedule sweep (`B`: single value `lg=60` by default to avoid cold-cache blowup)
+    # Compiler schedule sweep (`b`: single value `lg=60` by default to avoid cold-cache blowup)
     for lg in sweep_lgs:
-        if base_compile_opts.get("max_layer_group_size") == lg:
+        if base_compile_opts.get("max_layer_group_size") == lg or lg in seeded_lgs:
             continue
         steps.append({
             "step_id": len(steps) + 1,
             "name": f"sweep_max_lg_{lg}",
+            "layer": "b",
+            "path_kind": "compile-knobs",
+            "opp_id": "O-R1-01",
             "levels": ["B"],
             "target_metric": "ld_mb",
             "hypothesis": f"Tune compiler max_layer_group_size={lg} (single-point sweet spot, keeping L2M identical to baseline)",
@@ -251,6 +445,9 @@ def generate_candidates_from_scan(
             steps.append({
                 "step_id": len(steps) + 1,
                 "name": f"lock_l2m_quota_{int(sweet_l2m)}m",
+                "layer": "b",
+                "path_kind": "compile-knobs",
+                "opp_id": "O-R1-02",
                 "levels": ["B"],
                 "target_metric": "LL2M",
                 "hypothesis": f"Explicit opt-in L2M quota search {sweet_l2m:.0f} MiB (chip total {whole_chip_l2m_mb:.0f} MiB)",
@@ -412,6 +609,26 @@ def cmd_plan_qat_bc(args: argparse.Namespace) -> None:
 
     sweep_lgs = tuple(int(x.strip()) for x in str(args.sweep_lg).split(",") if x.strip())
     scan_doc = json.load(open(scan_json, encoding="utf-8"))
+
+    # Resolve optional seed recipe (explicit --seed-recipe > state/seed_recipe.json)
+    seed_recipe_doc: Optional[Dict[str, Any]] = None
+    src_bc_ws = os.path.join(ws, "shared", "qat_source", "model_qat.bc")
+    if getattr(args, "seed_recipe", None):
+        seed_recipe_doc, diff_rep = _recipe_matcher.load_and_prune_seed_recipe(
+            seed_recipe_path=args.seed_recipe,
+            target_bc_path=src_bc_ws if os.path.isfile(src_bc_ws) else None,
+            allow_e1_seed=bool(getattr(args, "allow_e1_seed", False)),
+        )
+        os.makedirs(os.path.join(ws, "state"), exist_ok=True)
+        with open(os.path.join(ws, "state", "seed_recipe.json"), "w", encoding="utf-8") as fh:
+            json.dump(seed_recipe_doc, fh, indent=2, ensure_ascii=False)
+        with open(os.path.join(ws, "state", "seed_recipe_diff.json"), "w", encoding="utf-8") as fh:
+            json.dump(diff_rep, fh, indent=2, ensure_ascii=False)
+    else:
+        default_seed_json = os.path.join(ws, "state", "seed_recipe.json")
+        if os.path.isfile(default_seed_json):
+            seed_recipe_doc = json.load(open(default_seed_json, encoding="utf-8"))
+
     # Phase 1 (Trunk): High-priority E0 ONLY (`allow_e1=False`)
     e0_steps = generate_candidates_from_scan(
         scan_doc=scan_doc,
@@ -421,6 +638,7 @@ def cmd_plan_qat_bc(args: argparse.Namespace) -> None:
         equiv_scan_doc=equiv_scan_doc,
         allow_l2m_search=bool(args.allow_l2m_search),
         sweep_lgs=sweep_lgs,
+        seed_recipe_doc=seed_recipe_doc,
     )
     out_q = args.out or os.path.join(ws, "state", "qat_bc_candidates.json")
     os.makedirs(os.path.dirname(out_q), exist_ok=True)
@@ -431,13 +649,23 @@ def cmd_plan_qat_bc(args: argparse.Namespace) -> None:
                 "phase": "PHASE_1_E0_HIGH_PRIORITY",
                 "tier": "E0",
                 "scan_source": scan_json,
+                "seed_origin": (
+                    f"{seed_recipe_doc.get('source_model_id')}__{seed_recipe_doc.get('source_tier')}"
+                    if seed_recipe_doc
+                    else None
+                ),
                 "steps": e0_steps,
             },
             fh,
             indent=2,
             ensure_ascii=False,
         )
-    print(f"Generated {len(e0_steps)} Phase-1 (High-Priority E0) QAT-BC AKO steps -> {out_q}")
+    seed_note = (
+        f" (warm-started from {seed_recipe_doc['source_model_id']}__{seed_recipe_doc['source_tier']})"
+        if seed_recipe_doc
+        else ""
+    )
+    print(f"Generated {len(e0_steps)} Phase-1 (High-Priority E0) QAT-BC AKO steps{seed_note} -> {out_q}")
 
     # Phase 2 (Post-E0 Independent Branch): Pre-stage E1 queue in separate file `state/qat_bc_e1_candidates.json`
     if not args.no_e1_branch:
@@ -627,6 +855,9 @@ def cmd_apply_step(args: argparse.Namespace) -> None:
     new_meta = dict(meta)
     new_meta["iter"] = int(args.step)
     new_meta["equivalence_tier"] = step_tier
+    new_meta["layer"] = step.get("layer")
+    new_meta["path_kind"] = step.get("path_kind")
+    new_meta["opp_id"] = step.get("opp_id")
     new_meta["levels"] = list(step.get("levels") or ["BC_EQUIV"])
     new_meta["notes"] = step.get("hypothesis", "")
 
@@ -643,6 +874,9 @@ def cmd_apply_step(args: argparse.Namespace) -> None:
     if "recipe" in step:
         with open(rec_path, "w", encoding="utf-8") as fh:
             json.dump(step["recipe"], fh, indent=2, ensure_ascii=False)
+    bc_patch_src = step.get("bc_patch_source")
+    if bc_patch_src and os.path.isfile(bc_patch_src):
+        shutil.copy2(bc_patch_src, os.path.join(ws, "solution", "bc_patch.py"))
     with open(opts_path, "w", encoding="utf-8") as fh:
         json.dump(new_opts, fh, indent=2, ensure_ascii=False)
     with open(meta_path, "w", encoding="utf-8") as fh:
@@ -765,6 +999,85 @@ def cmd_report(args: argparse.Namespace) -> None:
         subprocess.run(cmd_sum, check=True)
 
 
+def cmd_triage(args: argparse.Namespace) -> None:
+    """Outer-loop Opportunity Identification: invoke summarize_opportunities.py on workspace."""
+    triage_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "summarize_opportunities.py")
+    cmd = [
+        sys.executable,
+        triage_py,
+        "--workspace", os.path.abspath(args.workspace),
+        "--round", str(int(args.round)),
+    ]
+    if args.prof_json:
+        cmd.extend(["--prof-json", args.prof_json])
+    if args.decoded_json:
+        cmd.extend(["--decoded-json", args.decoded_json])
+    if args.occ_json:
+        cmd.extend(["--occ-json", args.occ_json])
+    if args.out_json:
+        cmd.extend(["--out-json", args.out_json])
+    if args.append_iterations:
+        cmd.append("--append-iterations")
+    subprocess.run(cmd, check=True)
+
+
+def cmd_export_recipes(args: argparse.Namespace) -> None:
+    """Export zero-agent deterministic HBM reproduction recipes (`export_recipes.py`)."""
+    export_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "export_recipes.py")
+    cmd = [
+        sys.executable,
+        export_py,
+        "--out-dir", os.path.abspath(args.out_dir),
+        "--tier", args.tier,
+    ]
+    if args.workspace and not args.workspaces:
+        cmd.extend(["--workspace", os.path.abspath(args.workspace)])
+    if args.workspaces:
+        cmd.extend(["--workspaces", args.workspaces])
+    if args.e1_workspace:
+        cmd.extend(["--e1-workspace", os.path.abspath(args.e1_workspace)])
+    if args.e0_ref:
+        cmd.extend(["--e0-ref", args.e0_ref])
+    if args.allow_mock:
+        cmd.append("--allow-mock")
+    if args.bundle_source_bc:
+        cmd.append("--bundle-source-bc")
+    if args.bundle_ref_hbm:
+        cmd.append("--bundle-ref-hbm")
+    if args.bundle_converted_bc:
+        cmd.append("--bundle-converted-bc")
+    if args.oe_source_uri:
+        cmd.extend(["--oe-source-uri", args.oe_source_uri])
+    if getattr(args, "merge", False):
+        cmd.append("--merge")
+    subprocess.run(cmd, check=True)
+
+
+def cmd_match_recipe(args: argparse.Namespace) -> None:
+    """Match a pre-convert QAT `.bc` against a multi-recipe AKO knowledge base (`recipe_matcher.py`)."""
+    tc_digest = args.toolchain_digest
+    if tc_digest is None:
+        try:
+            tc_digest = _toolchain_probe.probe_toolchain(include_pytorch=False).get("toolchain_digest")
+        except Exception:
+            tc_digest = None
+    res = _recipe_matcher.match_bc_against_kb(
+        bc_path=args.bc,
+        kb_path=args.kb,
+        march=args.march,
+        allow_e1=bool(args.allow_e1),
+        allow_mock=bool(args.allow_mock),
+        current_toolchain_digest=tc_digest,
+        top_k=int(args.top_k),
+    )
+    txt = json.dumps(res, indent=2, ensure_ascii=False)
+    if args.out_json:
+        os.makedirs(os.path.dirname(os.path.abspath(args.out_json)), exist_ok=True)
+        with open(args.out_json, "w", encoding="utf-8") as fh:
+            fh.write(txt + "\n")
+    print(txt)
+
+
 def run_self_test() -> None:
     scan_l2m0 = {
         "regime": "REGIME_1_SPILL_OR_TRANSPOSE_4D_CONV",
@@ -839,6 +1152,19 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
+    p_tri = sub.add_parser(
+        "triage",
+        help="Outer-loop Round R opportunity identification (TAE-idle / TAE-efficiency / memory-occupancy / pipeline)",
+    )
+    p_tri.add_argument("--workspace", default=".")
+    p_tri.add_argument("--prof-json", default=None)
+    p_tri.add_argument("--decoded-json", default=None)
+    p_tri.add_argument("--occ-json", default=None)
+    p_tri.add_argument("--round", type=int, default=1)
+    p_tri.add_argument("--out-json", default=None)
+    p_tri.add_argument("--append-iterations", action="store_true")
+    p_tri.set_defaults(func=cmd_triage)
+
     p_plan = sub.add_parser(
         "plan-qat-bc",
         help="Generate Phase-1 (high-priority E0) trunk queue + Phase-2 (post-E0 isolated E1 branch) queue",
@@ -861,6 +1187,12 @@ def main() -> None:
         default="60",
         help="Comma-separated max_layer_group_size candidates to search (default: '60' single value)",
     )
+    p_plan.add_argument(
+        "--seed-recipe",
+        default=None,
+        help="Optional exported recipe (recipe_resolved.json / <model>__<tier>.yaml / asset dir) to warm-start candidate queue",
+    )
+    p_plan.add_argument("--allow-e1-seed", action="store_true", default=False, help="Allow E1 seed recipe when --seed-recipe is set")
     p_plan.add_argument("--out", default=None, help="Output path for Phase-1 E0 candidate queue")
     p_plan.add_argument("--out-e1", default=None, help="Output path for Phase-2 E1 branch candidate queue")
     p_plan.set_defaults(func=cmd_plan_qat_bc)
@@ -904,6 +1236,43 @@ def main() -> None:
     p_rep.add_argument("--oe-bucket-dir", default=None)
     p_rep.add_argument("--verify-playwright", action="store_true")
     p_rep.set_defaults(func=cmd_report)
+
+    p_exp = sub.add_parser(
+        "export-recipes",
+        help="Export zero-agent deterministic HBM reproduction recipes (<model>__<tier>.{yaml,sh} + index.json)",
+    )
+    p_exp.add_argument("--workspace", default=".", help="Single AKO workspace directory (default: .)")
+    p_exp.add_argument("--workspaces", default=None, help="Comma-separated list of AKO workspaces for batch export")
+    p_exp.add_argument("--e1-workspace", default=None, help="Optional `ako/e1-opt` branch worktree directory")
+    p_exp.add_argument("--e0-ref", default=None, help="Optional Git ref for E0 solution snapshot (default: ako-e0-sealed)")
+    p_exp.add_argument("--out-dir", required=True, help="Output directory for self-contained recipes package")
+    p_exp.add_argument("--tier", choices=("accepted", "e0", "e1", "all"), default="accepted")
+    p_exp.add_argument("--allow-mock", action="store_true", default=False)
+    p_exp.add_argument("--bundle-source-bc", action="store_true", default=False)
+    p_exp.add_argument("--bundle-ref-hbm", action="store_true", default=False)
+    p_exp.add_argument("--bundle-converted-bc", action="store_true", default=False)
+    p_exp.add_argument("--oe-source-uri", default=None)
+    p_exp.add_argument(
+        "--merge",
+        action="store_true",
+        default=False,
+        help="Incrementally merge exported recipes into existing <out-dir>/index.json knowledge base",
+    )
+    p_exp.set_defaults(func=cmd_export_recipes)
+
+    p_match = sub.add_parser(
+        "match-recipe",
+        help="Match a pre-convert QAT .bc against a multi-recipe KB (4-tier routing: STRICT_REPRO / RETRAIN_REPLAY / WARM_START_AKO / COLD_START_AKO)",
+    )
+    p_match.add_argument("--bc", required=True, help="Target pre-convert QAT .bc path")
+    p_match.add_argument("--kb", required=True, help="Multi-recipe KB directory or index.json path")
+    p_match.add_argument("--march", default="nash-p", help="Target BPU march (default: nash-p)")
+    p_match.add_argument("--allow-e1", action="store_true", default=False, help="Allow matching E1 recipes")
+    p_match.add_argument("--allow-mock", action="store_true", default=False, help="Offline test only: include mock recipes")
+    p_match.add_argument("--toolchain-digest", default=None, help="Optional toolchain_digest override for tie-breaking")
+    p_match.add_argument("--top-k", type=int, default=5, help="Number of ranked candidates to return")
+    p_match.add_argument("--out-json", default=None, help="Optional JSON report path")
+    p_match.set_defaults(func=cmd_match_recipe)
 
     args = ap.parse_args()
     args.func(args)

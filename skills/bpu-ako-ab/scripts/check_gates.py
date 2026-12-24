@@ -229,8 +229,12 @@ def gate_corr(base, cand, same_seed=True, require_e0_bitwise=False, allow_e1=Fal
         if allow_e1:
             if c.get("cos") is None or c["cos"] < e1_min_cos:
                 problems.append(f"{role} E1 cos {c.get('cos')} < {e1_min_cos:g}")
-            elif b.get("cos") is not None and c["cos"] < b["cos"] - max(CORR_COS_SLACK, E1_COS_SLACK):
-                problems.append(f"{role} E1 cos {c['cos']:.6f} < {b['cos']:.6f} - {E1_COS_SLACK:g}")
+            elif b.get("cos") is not None and c["cos"] < b["cos"] - CORR_COS_SLACK:
+                # E1 policy: task spec first; without spec require min_cos >= 0.999 AND not below baseline
+                # (when baseline is an E0 bitwise exact reference with cos=1.0, allow E1_COS_SLACK=1e-3).
+                e1_floor = b["cos"] - (E1_COS_SLACK if b["cos"] >= 0.999999 else CORR_COS_SLACK)
+                if c["cos"] < e1_floor:
+                    problems.append(f"{role} E1 cos {c['cos']:.6f} < baseline floor {e1_floor:.6f}")
             if c.get("maxabs") is not None:
                 base_ma = b.get("maxabs") or 0.0
                 allowed_ma = max(float(e1_max_abs), CORR_MAXABS_FACTOR * float(base_ma) + 1e-12)

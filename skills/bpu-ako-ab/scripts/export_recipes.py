@@ -1,0 +1,1084 @@
+#!/usr/bin/env python3
+"""Zero-Agent Deterministic Recipe Exporter for `bpu-ako-ab` (`export-recipes`).
+
+Exports accepted E0 (`ako-e0-sealed` / trunk) and optional E1 (`ako/e1-opt` branch/worktree)
+AKO optimization winners into a completely self-contained, zero-Agent, zero-Skill-directory
+reproduction package:
+
+  <out_dir>/
+  ├── index.json
+  ├── <model>__e0.yaml
+  ├── <model>__e0.sh             (chmod 0755; scrubs host env + verifies toolchain & SHA-256)
+  ├── <model>__e1.yaml           (optional, when E1 branch passed E1 gate)
+  ├── <model>__e1.sh
+  └── assets/
+      ├── _shared_runtime/       (frozen pure-Python equiv+hpc+repro runtime + RUNTIME_MANIFEST.sha256)
+      └── <model>__<tier>/       (recipe_resolved.json, ASSET_MANIFEST.sha256, configs, patches, optional sidecars)
+
+Standard library only (Python 3.10+).
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as _dt
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+import check_gates as cg  # noqa: E402
+import toolchain_probe as tp  # noqa: E402
+import topology_fingerprint as tfp  # noqa: E402
+
+SCHEMA_VERSION = "ako-recipe-v1"
+INDEX_SCHEMA_VERSION = "ako-recipe-index-v1"
+
+EQUIV_RUNTIME_FILES = (
+    "run_qat_bc_equiv.py",
+    "equiv_passes_cse_redund.py",
+    "equiv_passes_fusion.py",
+)
+HPC_RUNTIME_FILES = (
+    "apply_full_recipe.py",
+    "qat_bc_hpc_editor.py",
+    "qat_bc_graph_passes.py",
+)
+
+
+def sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _safe_slug(name: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", str(name).strip())
+    return slug.strip("._") or "model"
+
+
+def _read_json(path: str) -> Dict[str, Any]:
+    if not path or not os.path.isfile(path):
+        return {}
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    return data if isinstance(data, dict) else {}
+
+
+def _git_output(ws: str, args: Sequence[str]) -> Optional[str]:
+    p = subprocess.run(
+        ["git", *args],
+        cwd=ws,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if p.returncode != 0:
+        return None
+    return p.stdout.strip()
+
+
+def _git_show_text(ws: str, git_ref: str, rel_path: str) -> Optional[str]:
+    p = subprocess.run(
+        ["git", "show", f"{git_ref}:{rel_path}"],
+        cwd=ws,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if p.returncode != 0:
+        return None
+    return p.stdout
+
+
+def _git_ref_exists(ws: str, ref: str) -> bool:
+    return _git_output(ws, ["rev-parse", "--verify", "--quiet", ref]) is not None
+
+
+def _parse_build_path_from_result(result_txt: str) -> Optional[str]:
+    with open(result_txt, encoding="utf-8", errors="replace") as fh:
+        first = fh.readline()
+    m = re.search(r"\bbuild=(\S+)", first)
+    if not m or m.group(1) == "none":
+        return None
+    return m.group(1)
+
+
+def _write_sha_manifest(root_dir: str, manifest_filename: str, exclude_names: Sequence[str] = ()) -> str:
+    """Write deterministic `<sha256>  <rel_path>` manifest and return combined tree digest."""
+    excl = set(exclude_names) | {manifest_filename}
+    lines: List[str] = []
+    tree_h = hashlib.sha256()
+    for dirpath, dirnames, filenames in os.walk(root_dir):
+        dirnames[:] = sorted(d for d in dirnames if d != "__pycache__")
+        for fn in sorted(filenames):
+            if fn.endswith(".pyc") or fn == ".DS_Store":
+                continue
+            full = os.path.join(dirpath, fn)
+            rel = os.path.relpath(full, root_dir).replace(os.sep, "/")
+            if rel in excl or fn in excl:
+                continue
+            dig = sha256_file(full)
+            lines.append(f"{dig}  {rel}")
+            tree_h.update(f"{rel}\0{dig}\n".encode("utf-8"))
+    manifest_path = os.path.join(root_dir, manifest_filename)
+    with open(manifest_path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + ("\n" if lines else ""))
+    return f"sha256:{tree_h.hexdigest()}"
+
+
+def _to_yaml(obj: Any, indent: int = 0) -> str:
+    """Zero-dependency deterministic YAML serializer (valid YAML 1.2 + readable block style)."""
+    pad = " " * indent
+    if obj is None:
+        return "null"
+    if isinstance(obj, bool):
+        return "true" if obj else "false"
+    if isinstance(obj, (int, float)):
+        return json.dumps(obj)
+    if isinstance(obj, str):
+        return json.dumps(obj, ensure_ascii=False)
+    if isinstance(obj, list):
+        if not obj:
+            return "[]"
+        if all(isinstance(x, (str, int, float, bool, type(None))) for x in obj) and len(obj) <= 6:
+            return "[" + ", ".join(_to_yaml(x, 0) for x in obj) + "]"
+        lines = []
+        for item in obj:
+            if isinstance(item, dict) and item:
+                sub = _to_yaml(item, indent + 2).splitlines()
+                lines.append(f"{pad}- {sub[0].lstrip()}")
+                lines.extend(sub[1:])
+            else:
+                lines.append(f"{pad}- {_to_yaml(item, indent + 2)}")
+        return "\n".join(lines)
+    if isinstance(obj, dict):
+        if not obj:
+            return "{}"
+        lines = []
+        for k, v in obj.items():
+            key_str = str(k) if re.match(r"^[A-Za-z0-9_.-]+$", str(k)) else json.dumps(str(k), ensure_ascii=False)
+            if isinstance(v, dict) and v:
+                lines.append(f"{pad}{key_str}:")
+                lines.append(_to_yaml(v, indent + 2))
+            elif isinstance(v, list) and v and not (
+                all(isinstance(x, (str, int, float, bool, type(None))) for x in v) and len(v) <= 6
+            ):
+                lines.append(f"{pad}{key_str}:")
+                lines.append(_to_yaml(v, indent + 2))
+            else:
+                lines.append(f"{pad}{key_str}: {_to_yaml(v, indent + 2)}")
+        return "\n".join(lines)
+    return json.dumps(str(obj), ensure_ascii=False)
+
+
+def _stage_shared_runtime(
+    out_dir: str,
+    equiv_skill_dir: Optional[str],
+    hpc_skill_dir: Optional[str],
+    backend: str,
+) -> str:
+    """Freeze minimal pure-Python execution runtime into `<out_dir>/assets/_shared_runtime/`."""
+    rt_root = os.path.join(out_dir, "assets", "_shared_runtime")
+    os.makedirs(rt_root, exist_ok=True)
+
+    for core_name in ("toolchain_probe.py", "topology_fingerprint.py", "repro_runner.py"):
+        src = os.path.join(SCRIPT_DIR, core_name)
+        if not os.path.isfile(src):
+            raise FileNotFoundError(f"Missing core runtime script: {src}")
+        shutil.copy2(src, os.path.join(rt_root, core_name))
+
+    if backend == "qat_bc":
+        eq_dir = os.path.expanduser(equiv_skill_dir or "~/.claude/skills/bpu-qat-bc-equiv-opt")
+        hpc_dir = os.path.expanduser(hpc_skill_dir or "~/.claude/skills/bpu-qat-bc-hpc-opt")
+        eq_dst = os.path.join(rt_root, "equiv")
+        hpc_dst = os.path.join(rt_root, "hpc")
+        os.makedirs(eq_dst, exist_ok=True)
+        os.makedirs(hpc_dst, exist_ok=True)
+
+        for fn in EQUIV_RUNTIME_FILES:
+            src = os.path.join(eq_dir, "scripts", fn)
+            if not os.path.isfile(src):
+                raise FileNotFoundError(f"Missing bpu-qat-bc-equiv-opt script: {src}")
+            shutil.copy2(src, os.path.join(eq_dst, fn))
+
+        for fn in HPC_RUNTIME_FILES:
+            src = os.path.join(hpc_dir, "scripts", fn)
+            if not os.path.isfile(src):
+                raise FileNotFoundError(f"Missing bpu-qat-bc-hpc-opt script: {src}")
+            shutil.copy2(src, os.path.join(hpc_dst, fn))
+
+    return _write_sha_manifest(rt_root, "RUNTIME_MANIFEST.sha256")
+
+
+def _select_winner_and_gate(
+    ws: str,
+    tier: str,
+    allow_mock: bool,
+    allow_unverified: bool,
+) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]], Dict[str, Any]]:
+    """Run hard gate checks (`check_gates.py`) on workspace and return `(gate_verdict, winner_result, baseline_result)`."""
+    plan = _read_json(os.path.join(ws, "plan.json"))
+    rows = cg.trajectory_results(ws)
+    if not rows:
+        if allow_unverified:
+            return (
+                {"verdict": "UNVERIFIED", "acceptance_status": "UNVERIFIED_DRAFT"},
+                None,
+                {},
+            )
+        raise RuntimeError(f"Workspace {ws} has no trajectory/*/result.txt; cannot export accepted recipe.")
+
+    parsed_rows = [(name, p, cg.parse_result(p)) for name, p in rows]
+    base_row = next((r for name, _, r in parsed_rows if name.endswith("_baseline")), parsed_rows[0][2])
+
+    # Choose candidate respecting strict E0 vs E1 trajectory isolation
+    cand_row: Optional[Dict[str, Any]] = None
+    if tier == "e1":
+        tier_rows = [(name, p, r) for name, p, r in parsed_rows if "_e1-" in name or name.endswith("_e1")]
+        search_rows = tier_rows if tier_rows else parsed_rows
+        preferred_suffixes: Tuple[str, ...] = ("_e1-final", "_e1-best", "_final", "_best")
+    else:
+        tier_rows = [(name, p, r) for name, p, r in parsed_rows if "_e1-" not in name and not name.endswith("_e1")]
+        search_rows = tier_rows if tier_rows else parsed_rows
+        preferred_suffixes = ("_final", "_best")
+
+    for suffix in preferred_suffixes:
+        hit = next((r for name, _, r in reversed(search_rows) if name.endswith(suffix)), None)
+        if hit is not None:
+            cand_row = hit
+            break
+    if cand_row is None:
+        non_base = [
+            r
+            for name, _, r in search_rows
+            if not name.endswith("_baseline") and "reshuffle" not in name
+        ]
+        cand_row = non_base[-1] if non_base else search_rows[-1][2]
+    assert cand_row is not None
+
+    reshuffle_row = next((r for name, _, r in reversed(parsed_rows) if "reshuffle" in name), None)
+    integrity = cg.verify_integrity(ws)
+    require_e0 = (tier == "e0") and bool(plan.get("require_e0_bitwise", True))
+    allow_e1 = tier == "e1"
+    allow_iface = bool(plan.get("allow_iface_change", False))
+
+    verdict_doc = cg.evaluate(
+        base=base_row,
+        cand=cand_row,
+        reshuffle=reshuffle_row,
+        allow_iface=allow_iface,
+        allow_mock=allow_mock,
+        integrity=integrity,
+        require_e0_bitwise=require_e0,
+        allow_e1=allow_e1,
+    )
+
+    is_mock = bool(cand_row.get("mock") or base_row.get("mock"))
+    accepted = verdict_doc["verdict"] == "CANDIDATE" and (not is_mock or allow_mock)
+    if not accepted and not allow_unverified:
+        raise RuntimeError(
+            f"Refusing to export {ws} (tier={tier}): verdict={verdict_doc['verdict']}, "
+            f"mock={is_mock}, gates={json.dumps(verdict_doc['gates'])}. "
+            f"Pass --allow-unverified (or --allow-mock for offline tests) only for non-production drafts."
+        )
+
+    verdict_doc["acceptance_status"] = "ACCEPTED" if accepted else "UNVERIFIED_DRAFT"
+    verdict_doc["is_mock"] = is_mock
+    return verdict_doc, cand_row, base_row
+
+
+def _load_solution_snapshot(
+    ws: str,
+    git_ref: Optional[str],
+    backend: str,
+) -> Tuple[Dict[str, str], Optional[str], str]:
+    """Read `solution/*` files either from a specific read-only `git_ref` or working tree."""
+    rel_files = (
+        [
+            "solution/qat_bc_equiv_spec.json",
+            "solution/qat_bc_recipe.json",
+            "solution/compile_opts.json",
+            "solution/solution_meta.json",
+            "solution/bc_patch.py",
+        ]
+        if backend == "qat_bc"
+        else [
+            "solution/compile_opts.json",
+            "solution/solution_meta.json",
+            "solution/model_patch.py",
+            "solution/build.py",
+        ]
+    )
+
+    contents: Dict[str, str] = {}
+    resolved_sha: Optional[str] = None
+    eff_ref = "working_tree"
+    if git_ref and _git_ref_exists(ws, git_ref):
+        resolved_sha = _git_output(ws, ["rev-parse", git_ref])
+        eff_ref = git_ref
+        for rel in rel_files:
+            txt = _git_show_text(ws, git_ref, rel)
+            if txt is not None:
+                contents[rel] = txt
+    else:
+        resolved_sha = _git_output(ws, ["rev-parse", "HEAD"])
+        for rel in rel_files:
+            p = os.path.join(ws, rel)
+            if os.path.isfile(p):
+                with open(p, encoding="utf-8") as fh:
+                    contents[rel] = fh.read()
+    return contents, resolved_sha, eff_ref
+
+
+def _find_build_json(ws: str, cand_row: Optional[Dict[str, Any]]) -> Tuple[Dict[str, Any], Optional[str]]:
+    if cand_row and cand_row.get("path"):
+        bdir = _parse_build_path_from_result(cand_row["path"])
+        if bdir:
+            if not os.path.isabs(bdir):
+                bdir = os.path.join(ws, bdir)
+            bj = os.path.join(bdir, "build.json")
+            if os.path.isfile(bj):
+                return _read_json(bj), bdir
+    # Fallback: latest build/*/build.json
+    cands = sorted(glob.glob(os.path.join(ws, "build", "*", "build.json")))
+    if cands:
+        bj = cands[-1]
+        return _read_json(bj), os.path.dirname(bj)
+    return {}, None
+
+
+def _render_standalone_sh(
+    model_id: str,
+    tier: str,
+    backend: str,
+    recipe_rel_json: str,
+    default_python: str,
+    default_pythonpath: str,
+    acceptance_status: str,
+) -> str:
+    """Render self-contained POSIX/Bash wrapper `<model>__<tier>.sh` with Gate G1 host scrubbing."""
+    draft_warn = ""
+    if acceptance_status != "ACCEPTED":
+        draft_warn = (
+            'echo "[WARN] This recipe is marked UNVERIFIED_DRAFT (not board-accepted)!" >&2\n'
+        )
+    return f"""#!/usr/bin/env bash
+# Zero-Agent Deterministic HBM Reproduction Script (generated by bpu-ako-ab export-recipes)
+# Model:   {model_id}
+# Tier:    {tier}
+# Backend: {backend}
+# Status:  {acceptance_status}
+#
+# Usage:
+#   ./{model_id}__{tier}.sh <out.hbm>
+#   ./{model_id}__{tier}.sh --dry-run
+#
+# Optional Environment Overrides:
+#   HBDK_PYTHON=<path>           Override Python executable hosting hbdk4
+#   HBDK_PYTHONPATH=<path>       Override PYTHONPATH entry for non-wheel hbdk4 installs
+#   ALLOW_TOOLCHAIN_DRIFT=1      Allow reproducing with a different hbdk4 version/digest
+#   ALLOW_TOPOLOGY_DRIFT=1       Override Gate G3.5 fail-fast if MODEL_BC topology/quant schema drifted
+#   MODEL_BC=<path>              Override pre-convert QAT .bc (forces full rule chain + Gate G3.5 check)
+#   REF_HBM=<path|none>          Override reference deploy .hbm ('none' disables IO alignment)
+#   REPRO_MODE=full|snapshot     Default 'full'; 'snapshot' uses bundled converted_snapshot.bc
+#   CACHE_DIR=<dir>              Optional HBDK compile cache directory
+#   WORK_DIR=<dir>               Optional scratch directory (kept after exit when explicitly set)
+#   JOBS=<int>                   Override compile thread count
+#   STRICT_CLEAN_ENV=1           Fail-closed (exit 3) if host leaks undeclared HBDK_*/DEV_*/LD_PRELOAD
+set -euo pipefail
+
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+{draft_warn}
+# 1. Capture whitelisted caller overrides BEFORE scrubbing host environment (Gate G1)
+USER_HBDK_PYTHON="${{HBDK_PYTHON:-}}"
+USER_HBDK_PYTHONPATH="${{HBDK_PYTHONPATH:-}}"
+USER_ALLOW_DRIFT="${{ALLOW_TOOLCHAIN_DRIFT:-0}}"
+USER_ALLOW_TOPOLOGY_DRIFT="${{ALLOW_TOPOLOGY_DRIFT:-0}}"
+USER_MODEL_BC="${{MODEL_BC:-}}"
+USER_REF_HBM="${{REF_HBM:-}}"
+USER_REPRO_MODE="${{REPRO_MODE:-full}}"
+USER_CACHE_DIR="${{CACHE_DIR:-}}"
+USER_WORK_DIR="${{WORK_DIR:-}}"
+USER_JOBS="${{JOBS:-}}"
+USER_STRICT_CLEAN="${{STRICT_CLEAN_ENV:-0}}"
+USER_MODEL_REPO_DIR="${{MODEL_REPO_DIR:-}}"
+USER_CKPT_PATH="${{CKPT_PATH:-}}"
+
+# 2. Gate G1: Detect & scrub host compiler/runtime pollution variables (Bash 3.2+ set -u safe)
+POLLUTED_VARS=""
+for _fixed in LD_PRELOAD PYTHONSTARTUP PYTHONPATH MAX_LAYER_GROUP_SIZE COMPRESS_ENABLE; do
+  if [ -n "${{!_fixed:-}}" ]; then
+    POLLUTED_VARS="${{POLLUTED_VARS:+$POLLUTED_VARS }}$_fixed"
+    unset "$_fixed" || true
+  fi
+done
+while IFS='=' read -r _k _; do
+  case "$_k" in
+    HBDK_PYTHON|HBDK_PYTHONPATH)
+      ;;
+    HBDK_*|DEV_*|XQENGINE_*|B30_*)
+      POLLUTED_VARS="${{POLLUTED_VARS:+$POLLUTED_VARS }}$_k"
+      unset "$_k" || true
+      ;;
+  esac
+done < <(env)
+
+if [ -n "$POLLUTED_VARS" ]; then
+  if [ "$USER_STRICT_CLEAN" = "1" ]; then
+    echo "[G1 FAIL] Undeclared host environment pollution detected under STRICT_CLEAN_ENV=1: $POLLUTED_VARS" >&2
+    exit 3
+  else
+    echo "[G1 SCRUB] Cleared host environment variables: $POLLUTED_VARS" >&2
+  fi
+fi
+
+# 3. Parse CLI arguments
+DRY_RUN=0
+OUT_HBM=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run) DRY_RUN=1; shift ;;
+    -h|--help)
+      sed -n '2,22p' "$0"
+      exit 0
+      ;;
+    -*)
+      echo "ERROR: unknown flag $1" >&2
+      exit 2
+      ;;
+    *)
+      OUT_HBM="$1"
+      shift
+      ;;
+  esac
+done
+
+if [ "$DRY_RUN" = "0" ] && [ -z "$OUT_HBM" ]; then
+  echo "Usage: $0 <out.hbm> | --dry-run" >&2
+  exit 2
+fi
+
+# Normalize relative output path before invoking runner
+if [ -n "$OUT_HBM" ]; then
+  case "$OUT_HBM" in
+    /*) ;;
+    *) OUT_HBM="$(pwd)/$OUT_HBM" ;;
+  esac
+fi
+
+# 4. Resolve Python interpreter & optional non-wheel HBDK_PYTHONPATH
+PY_BIN="{default_python}"
+if [ -n "$USER_HBDK_PYTHON" ]; then
+  PY_BIN="$USER_HBDK_PYTHON"
+elif [ ! -x "$PY_BIN" ]; then
+  PY_BIN=$(command -v python3)
+fi
+
+EFF_PYTHONPATH="{default_pythonpath}"
+if [ -n "$USER_HBDK_PYTHONPATH" ]; then
+  EFF_PYTHONPATH="$USER_HBDK_PYTHONPATH"
+fi
+if [ -n "$EFF_PYTHONPATH" ]; then
+  export PYTHONPATH="$EFF_PYTHONPATH"
+fi
+if [ -n "$USER_MODEL_REPO_DIR" ]; then
+  export MODEL_REPO_DIR="$USER_MODEL_REPO_DIR"
+fi
+if [ -n "$USER_CKPT_PATH" ]; then
+  export CKPT_PATH="$USER_CKPT_PATH"
+fi
+
+RUNNER_PY="$SCRIPT_DIR/assets/_shared_runtime/repro_runner.py"
+RECIPE_JSON="$SCRIPT_DIR/{recipe_rel_json}"
+
+CMD=( "$PY_BIN" "$RUNNER_PY" "--recipe-json" "$RECIPE_JSON" "--recipes-root" "$SCRIPT_DIR" "--repro-mode" "$USER_REPRO_MODE" )
+if [ "$DRY_RUN" = "1" ]; then
+  CMD+=( "--dry-run" )
+fi
+if [ -n "$OUT_HBM" ]; then
+  CMD+=( "--out-hbm" "$OUT_HBM" )
+fi
+if [ -n "$USER_MODEL_BC" ]; then
+  CMD+=( "--model-bc" "$USER_MODEL_BC" )
+fi
+if [ -n "$USER_REF_HBM" ]; then
+  CMD+=( "--ref-hbm" "$USER_REF_HBM" )
+fi
+if [ -n "$USER_CACHE_DIR" ]; then
+  CMD+=( "--cache-dir" "$USER_CACHE_DIR" )
+fi
+if [ -n "$USER_WORK_DIR" ]; then
+  CMD+=( "--work-dir" "$USER_WORK_DIR" )
+fi
+if [ -n "$USER_JOBS" ]; then
+  CMD+=( "--jobs" "$USER_JOBS" )
+fi
+if [ "$USER_ALLOW_DRIFT" = "1" ]; then
+  CMD+=( "--allow-toolchain-drift" )
+fi
+if [ "$USER_ALLOW_TOPOLOGY_DRIFT" = "1" ]; then
+  CMD+=( "--allow-topology-drift" )
+fi
+
+exec "${{CMD[@]}}"
+"""
+
+
+def export_one_tier(
+    ws: str,
+    tier: str,
+    out_dir: str,
+    git_ref: Optional[str] = None,
+    allow_mock: bool = False,
+    allow_unverified: bool = False,
+    bundle_source_bc: bool = False,
+    bundle_ref_hbm: bool = False,
+    bundle_converted_bc: bool = False,
+    oe_source_uri: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Export one `(workspace, tier)` into `<out_dir>/<model>__<tier>.{yaml,sh}` + `assets/`."""
+    ws_abs = os.path.abspath(ws)
+    out_abs = os.path.abspath(out_dir)
+    os.makedirs(out_abs, exist_ok=True)
+
+    plan = _read_json(os.path.join(ws_abs, "plan.json"))
+    if not plan:
+        raise FileNotFoundError(f"Missing plan.json in workspace: {ws_abs}")
+
+    backend = str(plan.get("backend") or "qat_bc")
+    model_id = _safe_slug(plan.get("model_name") or plan.get("exp") or os.path.basename(ws_abs))
+    tier_l = tier.lower()
+
+    verdict_doc, cand_row, base_row = _select_winner_and_gate(
+        ws=ws_abs,
+        tier=tier_l,
+        allow_mock=allow_mock,
+        allow_unverified=allow_unverified,
+    )
+
+    sol_files, commit_sha, eff_ref = _load_solution_snapshot(ws_abs, git_ref=git_ref, backend=backend)
+    build_json, build_dir = _find_build_json(ws_abs, cand_row)
+
+    # Freeze minimal shared runtime (deduplicated across models in out_dir)
+    runtime_digest = _stage_shared_runtime(
+        out_dir=out_abs,
+        equiv_skill_dir=plan.get("qat_bc_equiv_skill_dir"),
+        hpc_skill_dir=plan.get("qat_bc_skill_dir"),
+        backend=backend,
+    )
+
+    stem = f"{model_id}__{tier_l}"
+    asset_rel_dir = f"assets/{stem}"
+    asset_abs_dir = os.path.join(out_abs, "assets", stem)
+    os.makedirs(asset_abs_dir, exist_ok=True)
+
+    # Write solution configs into asset_abs_dir
+    compile_opts = json.loads(sol_files.get("solution/compile_opts.json") or "{}")
+    with open(os.path.join(asset_abs_dir, "compile_opts.json"), "w", encoding="utf-8") as fh:
+        json.dump(compile_opts, fh, indent=2, ensure_ascii=False)
+
+    equiv_spec: Dict[str, Any] = {}
+    hpc_recipe: Dict[str, Any] = {}
+    patch_rel: Optional[str] = None
+    snapshot_rel: Optional[str] = None
+    pipeline_section: Dict[str, Any] = {}
+
+    if backend == "qat_bc":
+        equiv_spec = json.loads(sol_files.get("solution/qat_bc_equiv_spec.json") or "{}")
+        hpc_recipe = json.loads(sol_files.get("solution/qat_bc_recipe.json") or "{}")
+        with open(os.path.join(asset_abs_dir, "equiv_spec.json"), "w", encoding="utf-8") as fh:
+            json.dump(equiv_spec, fh, indent=2, ensure_ascii=False)
+        with open(os.path.join(asset_abs_dir, "hpc_recipe.json"), "w", encoding="utf-8") as fh:
+            json.dump(hpc_recipe, fh, indent=2, ensure_ascii=False)
+
+        if equiv_spec.get("enable_bc_patch") and "solution/bc_patch.py" in sol_files:
+            with open(os.path.join(asset_abs_dir, "bc_patch.py"), "w", encoding="utf-8") as fh:
+                fh.write(sol_files["solution/bc_patch.py"])
+            patch_rel = f"{asset_rel_dir}/bc_patch.py"
+
+        if bundle_converted_bc:
+            conv_src = build_json.get("bc") or (os.path.join(build_dir, "model_convert.bc") if build_dir else None)
+            if conv_src and os.path.isfile(conv_src):
+                shutil.copy2(conv_src, os.path.join(asset_abs_dir, "converted_snapshot.bc"))
+                snapshot_rel = f"{asset_rel_dir}/converted_snapshot.bc"
+
+        stage1_enabled = any(
+            bool(equiv_spec.get(k))
+            for k in (
+                "enable_bc_patch",
+                "enable_redundancy_elim",
+                "enable_cse",
+                "enable_sibling_fusion",
+                "allow_e1_commute",
+                "allow_e1_rmsnorm_fusion",
+                "allow_e1_mixed_out_fq",
+            )
+        )
+        pipeline_section = {
+            "stage1_equiv": {
+                "enabled": stage1_enabled,
+                "spec_file": f"{asset_rel_dir}/equiv_spec.json",
+                "patch_py": patch_rel,
+            },
+            "stage2_hpc_and_compile": {
+                "recipe_file": f"{asset_rel_dir}/hpc_recipe.json",
+                "compile_opts_file": f"{asset_rel_dir}/compile_opts.json",
+                "enable_hpc": compile_opts.get("enable_hpc", True) is not False,
+                "max_layer_group_size": compile_opts.get("max_layer_group_size"),
+                "opt": int(compile_opts.get("opt", 2)),
+                "balance": int(compile_opts.get("balance", 100)),
+                "jobs_default": int(
+                    build_json.get("effective_compile_jobs")
+                    or (build_json.get("compile_kwargs") or {}).get("jobs")
+                    or compile_opts.get("jobs")
+                    or plan.get("compile_jobs")
+                    or 16
+                ),
+                "explicit_env": dict(compile_opts.get("explicit_env") or {}),
+            },
+            "converted_snapshot_bc": snapshot_rel,
+        }
+    else:
+        for rel_src, dst_name in (
+            ("solution/build.py", "build.py"),
+            ("solution/model_patch.py", "model_patch.py"),
+        ):
+            if rel_src in sol_files:
+                with open(os.path.join(asset_abs_dir, dst_name), "w", encoding="utf-8") as fh:
+                    fh.write(sol_files[rel_src])
+        shutil.copy2(os.path.join(ws_abs, "plan.json"), os.path.join(asset_abs_dir, "plan.json"))
+        iface_src = os.path.join(ws_abs, "shared", "workloads", "iface_spec.json")
+        if os.path.isfile(iface_src):
+            shutil.copy2(iface_src, os.path.join(asset_abs_dir, "iface_spec.json"))
+        pipeline_section = {
+            "pytorch": {
+                "build_py": f"{asset_rel_dir}/build.py",
+                "model_patch_py": f"{asset_rel_dir}/model_patch.py",
+                "compile_opts_file": f"{asset_rel_dir}/compile_opts.json",
+                "plan_json": f"{asset_rel_dir}/plan.json",
+                "iface_spec_json": f"{asset_rel_dir}/iface_spec.json" if os.path.isfile(iface_src) else None,
+            }
+        }
+
+    # Resolve source QAT .bc & reference .hbm (prefer durable original path over ephemeral workspace copy!)
+    ws_staged_bc = os.path.join(ws_abs, "shared", "qat_source", "model_qat.bc")
+    origin_bc = plan.get("source_qat_bc_origin")
+    src_bc = build_json.get("input_bc") or ws_staged_bc
+    if origin_bc and os.path.isfile(origin_bc):
+        # Prefer durable origin path when its SHA matches staged workspace copy (survives workspace cleanup!)
+        staged_sha = build_json.get("input_bc_sha256") or (sha256_file(ws_staged_bc) if os.path.isfile(ws_staged_bc) else None)
+        if not staged_sha or sha256_file(origin_bc) == staged_sha:
+            src_bc = origin_bc
+    src_bc_exists = bool(src_bc and os.path.isfile(src_bc))
+    src_bc_sha = build_json.get("input_bc_sha256") or (sha256_file(src_bc) if src_bc_exists else None)
+    bundled_bc_rel: Optional[str] = None
+    if bundle_source_bc and src_bc_exists:
+        shutil.copy2(src_bc, os.path.join(asset_abs_dir, "model_qat.bc"))
+        bundled_bc_rel = f"{asset_rel_dir}/model_qat.bc"
+
+    ws_staged_ref = os.path.join(ws_abs, "shared", "qat_source", "ref_deploy.hbm")
+    origin_ref = plan.get("source_ref_hbm_origin")
+    ref_hbm = build_json.get("ref_hbm") or ws_staged_ref
+    if origin_ref and os.path.isfile(origin_ref):
+        staged_ref_sha = build_json.get("ref_hbm_sha256") or (sha256_file(ws_staged_ref) if os.path.isfile(ws_staged_ref) else None)
+        if not staged_ref_sha or sha256_file(origin_ref) == staged_ref_sha:
+            ref_hbm = origin_ref
+    ref_hbm_exists = bool(ref_hbm and os.path.isfile(ref_hbm))
+    ref_hbm_sha = build_json.get("ref_hbm_sha256") or (sha256_file(ref_hbm) if ref_hbm_exists else None)
+    bundled_ref_rel: Optional[str] = None
+    if bundle_ref_hbm and ref_hbm_exists:
+        shutil.copy2(ref_hbm, os.path.join(asset_abs_dir, "ref_deploy.hbm"))
+        bundled_ref_rel = f"{asset_rel_dir}/ref_deploy.hbm"
+
+    # Resolve toolchain fingerprint (prefer build.json recorded at compile time, else live probe)
+    tc_info = build_json.get("toolchain")
+    if not isinstance(tc_info, dict) or not tc_info.get("toolchain_digest"):
+        tc_info = tp.probe_toolchain(include_pytorch=(backend == "pytorch"))
+    tc_info = dict(tc_info)
+    tc_info["runtime_digest"] = runtime_digest
+
+    # Resolve baseline L2M lock bytes
+    l2m_bytes: Optional[int] = None
+    if compile_opts.get("max_l2m_size") is not None:
+        l2m_bytes = int(compile_opts["max_l2m_size"])
+    elif compile_opts.get("max_l2m_mb") is not None:
+        l2m_bytes = int(float(compile_opts["max_l2m_mb"]) * 1024 * 1024)
+
+    # Extract acceptance metrics
+    base_us = base_row.get("median_us") if base_row else None
+    cand_us = cand_row.get("median_us") if cand_row else None
+    gain_pct = round(100.0 * (cand_us - base_us) / base_us, 2) if (base_us and cand_us) else None
+    corr_map = (cand_row or {}).get("corr") or {}
+    min_cos = min((v["cos"] for v in corr_map.values() if v.get("cos") is not None), default=None)
+    diff_bytes_vals = [v["diff_bytes"] for v in corr_map.values() if v.get("diff_bytes") is not None]
+    total_diff_bytes = sum(diff_bytes_vals) if diff_bytes_vals else None
+
+    exp_hbm_path = build_json.get("hbm") or (os.path.join(build_dir, "model.hbm") if build_dir else None)
+    exp_hbm_sha = build_json.get("hbm_sha256") or (
+        sha256_file(exp_hbm_path) if (exp_hbm_path and os.path.isfile(exp_hbm_path)) else None
+    )
+    exp_hbm_bytes = os.path.getsize(exp_hbm_path) if (exp_hbm_path and os.path.isfile(exp_hbm_path)) else None
+
+    # Extract 6-layer MLIR topology fingerprint + compact KB signature for pre-convert QAT .bc
+    topology_fp: Optional[Dict[str, Any]] = None
+    compact_sig: Optional[Dict[str, Any]] = None
+    if backend == "qat_bc" and src_bc_exists and src_bc:
+        try:
+            topology_fp, compact_sig = tfp.extract_bc_topology_and_signature(src_bc)
+        except Exception as exc:
+            print(
+                f"[WARN] Skipped topology_fingerprint extraction for {src_bc}: {exc}",
+                file=sys.stderr,
+            )
+
+    # Extract compact recipe applicability hints for multi-recipe KB matching (`index.json`)
+    hpc_region_prefixes: List[str] = []
+    for reg in (hpc_recipe.get("regions") or []):
+        if isinstance(reg.get("mod_prefixes"), list):
+            for p in reg["mod_prefixes"]:
+                ps = str(p).strip()
+                if ps and ps not in hpc_region_prefixes:
+                    hpc_region_prefixes.append(ps)
+        for pk in ("prefix", "mod_prefix"):
+            pv = reg.get(pk)
+            if isinstance(pv, str) and pv.strip() and pv.strip() not in hpc_region_prefixes:
+                hpc_region_prefixes.append(pv.strip())
+
+    shared_nhwc_rules: List[str] = []
+    for rule in (hpc_recipe.get("shared_nhwc_producers") or []):
+        if isinstance(rule, str) and rule.strip():
+            if rule.strip() not in shared_nhwc_rules:
+                shared_nhwc_rules.append(rule.strip())
+        elif isinstance(rule, dict):
+            for rk in ("mod_prefix", "prefix", "producer_mod", "mod", "name"):
+                rv = rule.get(rk)
+                if isinstance(rv, str) and rv.strip():
+                    if rv.strip() not in shared_nhwc_rules:
+                        shared_nhwc_rules.append(rv.strip())
+                    break
+
+    equiv_active_passes = {
+        k: bool(equiv_spec.get(k))
+        for k in (
+            "enable_bc_patch",
+            "enable_redundancy_elim",
+            "enable_cse",
+            "enable_sibling_fusion",
+            "allow_e1_commute",
+            "allow_e1_rmsnorm_fusion",
+            "allow_e1_mixed_out_fq",
+        )
+        if bool(equiv_spec.get(k))
+    }
+
+    now_utc = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    recipe_doc: Dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "model_id": model_id,
+        "tier": tier_l,
+        "backend": backend,
+        "exported_at_utc": now_utc,
+        "source_provenance": {
+            "workspace_dir": ws_abs,
+            "workspace_commit": commit_sha,
+            "git_ref": eff_ref,
+            "forbid_post_convert_bc_edit": bool(plan.get("forbid_post_convert_bc_edit", True)),
+        },
+        "contract": {
+            "chip": plan.get("chip"),
+            "march": plan.get("march_perf") or "nash-p",
+            "cores": list(plan.get("cores") or [0]),
+            "input_bc_default": os.path.abspath(src_bc) if src_bc_exists else None,
+            "input_bc_bundled": bundled_bc_rel,
+            "input_bc_sha256": src_bc_sha,
+            "input_bc_oe_uri": oe_source_uri,
+            "topology_fingerprint": topology_fp,
+            "ref_hbm_default": os.path.abspath(ref_hbm) if ref_hbm_exists else None,
+            "ref_hbm_bundled": bundled_ref_rel,
+            "ref_hbm_sha256": ref_hbm_sha,
+            "baseline_l2m_bytes": l2m_bytes,
+            "debug_info": compile_opts.get("debug"),
+            "input_no_padding": bool(compile_opts.get("input_no_padding", False)),
+            "output_no_padding": bool(compile_opts.get("output_no_padding", False)),
+        },
+        "toolchain": tc_info,
+        "pipeline": pipeline_section,
+        "acceptance": {
+            "acceptance_status": verdict_doc.get("acceptance_status", "UNVERIFIED_DRAFT"),
+            "verdict": verdict_doc.get("verdict"),
+            "mock": bool(verdict_doc.get("is_mock", False)),
+            "board": plan.get("board"),
+            "eval_seeds": list(plan.get("eval_seeds") or [101, 202, 303]),
+            "baseline_median_us": base_us,
+            "final_median_us": cand_us,
+            "net_gain_pct": gain_pct,
+            "e0_diff_bytes": total_diff_bytes,
+            "min_cos": min_cos,
+            "expected_hbm_sha256": exp_hbm_sha,
+            "expected_hbm_bytes": exp_hbm_bytes,
+        },
+    }
+
+    # Save acceptance receipt and resolved JSON (for zero-PyYAML runtime consumption)
+    with open(os.path.join(asset_abs_dir, "acceptance_receipt.json"), "w", encoding="utf-8") as fh:
+        json.dump(verdict_doc, fh, indent=2, ensure_ascii=False)
+    resolved_json_rel = f"{asset_rel_dir}/recipe_resolved.json"
+    with open(os.path.join(asset_abs_dir, "recipe_resolved.json"), "w", encoding="utf-8") as fh:
+        json.dump(recipe_doc, fh, indent=2, ensure_ascii=False)
+
+    # Seal asset integrity manifest (verified by repro_runner.py Gate G2)
+    _write_sha_manifest(asset_abs_dir, "ASSET_MANIFEST.sha256")
+
+    # Emit declarative YAML + standalone executable .sh
+    yaml_path = os.path.join(out_abs, f"{stem}.yaml")
+    with open(yaml_path, "w", encoding="utf-8") as fh:
+        fh.write(_to_yaml(recipe_doc) + "\n")
+
+    sh_path = os.path.join(out_abs, f"{stem}.sh")
+    sh_body = _render_standalone_sh(
+        model_id=model_id,
+        tier=tier_l,
+        backend=backend,
+        recipe_rel_json=resolved_json_rel,
+        default_python=str(tc_info.get("python_executable") or "python3"),
+        default_pythonpath=str(tc_info.get("hbdk4_pythonpath_entry") or ""),
+        acceptance_status=str(recipe_doc["acceptance"]["acceptance_status"]),
+    )
+    with open(sh_path, "w", encoding="utf-8") as fh:
+        fh.write(sh_body)
+    os.chmod(sh_path, os.stat(sh_path).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+    return {
+        "model_id": model_id,
+        "tier": tier_l,
+        "backend": backend,
+        "march": recipe_doc["contract"]["march"],
+        "chip": recipe_doc["contract"]["chip"],
+        "exported_at_utc": now_utc,
+        "yaml_path": os.path.basename(yaml_path),
+        "script_path": os.path.basename(sh_path),
+        "asset_dir": asset_rel_dir,
+        "toolchain_digest": tc_info.get("toolchain_digest"),
+        "hbdk4_version": tc_info.get("hbdk4_version"),
+        "runtime_digest": runtime_digest,
+        "input_bc_sha256": src_bc_sha,
+        "topology_sha256": (topology_fp or {}).get("topology_sha256"),
+        "expected_hbm_sha256": exp_hbm_sha,
+        "baseline_median_us": base_us,
+        "final_median_us": cand_us,
+        "gain_pct": gain_pct,
+        "mock": bool(recipe_doc["acceptance"]["mock"]),
+        "acceptance_status": recipe_doc["acceptance"]["acceptance_status"],
+        "hpc_region_prefixes": hpc_region_prefixes,
+        "shared_nhwc_rules": shared_nhwc_rules,
+        "equiv_active_passes": equiv_active_passes,
+        "signature": compact_sig,
+    }
+
+
+def export_recipes(
+    workspaces: Sequence[str],
+    out_dir: str,
+    e1_workspace: Optional[str] = None,
+    e0_ref: Optional[str] = None,
+    tier_filter: str = "accepted",
+    allow_mock: bool = False,
+    bundle_source_bc: bool = False,
+    bundle_ref_hbm: bool = False,
+    bundle_converted_bc: bool = False,
+    oe_source_uri: Optional[str] = None,
+    merge: bool = False,
+) -> Dict[str, Any]:
+    """Export one or more AKO workspaces (E0 trunk + optional E1 branch/worktree) and write `index.json`.
+
+    When `merge=True`, incrementally upserts newly exported `(model_id, tier)` entries into an
+    existing `<out_dir>/index.json` multi-recipe knowledge base without clobbering prior models.
+    """
+    allow_unverified = tier_filter == "all"
+    entries: List[Dict[str, Any]] = []
+
+    for ws in workspaces:
+        ws_abs = os.path.abspath(ws)
+        if not os.path.isdir(ws_abs):
+            raise FileNotFoundError(f"Workspace directory not found: {ws_abs}")
+
+        # Determine E0 git ref: explicit --e0-ref -> tag ako-e0-sealed -> working tree
+        eff_e0_ref = e0_ref
+        if not eff_e0_ref and _git_ref_exists(ws_abs, "ako-e0-sealed"):
+            eff_e0_ref = "ako-e0-sealed"
+
+        want_e0 = tier_filter in ("accepted", "all", "e0")
+        want_e1 = tier_filter in ("accepted", "all", "e1")
+
+        if want_e0:
+            entries.append(
+                export_one_tier(
+                    ws=ws_abs,
+                    tier="e0",
+                    out_dir=out_dir,
+                    git_ref=eff_e0_ref,
+                    allow_mock=allow_mock,
+                    allow_unverified=allow_unverified,
+                    bundle_source_bc=bundle_source_bc,
+                    bundle_ref_hbm=bundle_ref_hbm,
+                    bundle_converted_bc=bundle_converted_bc,
+                    oe_source_uri=oe_source_uri,
+                )
+            )
+
+        if want_e1:
+            e1_ws_target: Optional[str] = None
+            e1_ref: Optional[str] = None
+            if e1_workspace:
+                e1_cand = os.path.abspath(e1_workspace)
+                if len(workspaces) == 1:
+                    e1_ws_target = e1_cand
+                else:
+                    # In batch mode, match e1_workspace to the workspace sharing the same model experiment name
+                    ws_p = _read_json(os.path.join(ws_abs, "plan.json"))
+                    e1_p = _read_json(os.path.join(e1_cand, "plan.json")) if os.path.isfile(os.path.join(e1_cand, "plan.json")) else {}
+                    ws_key = ws_p.get("model_name") or ws_p.get("exp") or ws_p.get("name")
+                    e1_key = e1_p.get("model_name") or e1_p.get("exp") or e1_p.get("name")
+                    if ws_key and ws_key == e1_key:
+                        e1_ws_target = e1_cand
+            elif _git_ref_exists(ws_abs, "ako/e1-opt"):
+                # Only export in-place ako/e1-opt if it has its own E1 trajectory or explicit tier_filter=='e1'
+                cur_br = _git_output(ws_abs, ["rev-parse", "--abbrev-ref", "HEAD"])
+                if cur_br == "ako/e1-opt" or tier_filter == "e1":
+                    e1_ws_target = ws_abs
+                    e1_ref = "ako/e1-opt"
+
+            if e1_ws_target:
+                try:
+                    entries.append(
+                        export_one_tier(
+                            ws=e1_ws_target,
+                            tier="e1",
+                            out_dir=out_dir,
+                            git_ref=e1_ref,
+                            allow_mock=allow_mock,
+                            allow_unverified=allow_unverified,
+                            bundle_source_bc=bundle_source_bc,
+                            bundle_ref_hbm=bundle_ref_hbm,
+                            bundle_converted_bc=bundle_converted_bc,
+                            oe_source_uri=oe_source_uri,
+                        )
+                    )
+                except RuntimeError:
+                    if tier_filter == "e1":
+                        raise
+
+    index_path = os.path.join(os.path.abspath(out_dir), "index.json")
+    final_entries: List[Dict[str, Any]] = list(entries)
+    if merge and os.path.isfile(index_path):
+        prev_doc = _read_json(index_path)
+        merged_map: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        order_keys: List[Tuple[str, str]] = []
+        for old_e in (prev_doc.get("recipes") or []):
+            key = (str(old_e.get("model_id") or ""), str(old_e.get("tier") or ""))
+            if key not in merged_map:
+                order_keys.append(key)
+            merged_map[key] = old_e
+        for new_e in entries:
+            key = (str(new_e.get("model_id") or ""), str(new_e.get("tier") or ""))
+            if key not in merged_map:
+                order_keys.append(key)
+            merged_map[key] = new_e
+        final_entries = [merged_map[k] for k in order_keys]
+
+    tiers_summary: Dict[str, int] = {"e0": 0, "e1": 0}
+    for e in final_entries:
+        t = e["tier"]
+        tiers_summary[t] = tiers_summary.get(t, 0) + 1
+
+    index_doc = {
+        "schema_version": INDEX_SCHEMA_VERSION,
+        "exported_at_utc": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "out_dir": os.path.abspath(out_dir),
+        "total_recipes": len(final_entries),
+        "tiers_summary": tiers_summary,
+        "recipes": final_entries,
+    }
+    with open(index_path, "w", encoding="utf-8") as fh:
+        json.dump(index_doc, fh, indent=2, ensure_ascii=False)
+    return index_doc
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        description="Export zero-agent deterministic HBM reproduction recipes (<model>__<tier>.{yaml,sh} + index.json)."
+    )
+    ap.add_argument("--workspace", default=None, help="Single AKO workspace directory")
+    ap.add_argument("--workspaces", default=None, help="Comma-separated list of AKO workspaces for batch export")
+    ap.add_argument("--e1-workspace", default=None, help="Optional separate E1 worktree directory (ako/e1-opt)")
+    ap.add_argument("--e0-ref", default=None, help="Optional explicit Git ref for E0 solution snapshot (default: ako-e0-sealed if present)")
+    ap.add_argument("--out-dir", required=True, help="Output directory for self-contained recipes package")
+    ap.add_argument(
+        "--tier",
+        choices=("accepted", "e0", "e1", "all"),
+        default="accepted",
+        help="Which tier(s) to export (default: accepted — enforces hard gate PASS & non-mock)",
+    )
+    ap.add_argument("--allow-mock", action="store_true", default=False, help="Offline test only: accept MOCK=True trajectories")
+    ap.add_argument("--bundle-source-bc", action="store_true", default=False, help="Copy model_qat.bc into assets/ for full offline archiving")
+    ap.add_argument("--bundle-ref-hbm", action="store_true", default=False, help="Copy ref_deploy.hbm into assets/ for full offline archiving")
+    ap.add_argument("--bundle-converted-bc", action="store_true", default=False, help="Copy model_convert.bc as converted_snapshot.bc to unlock REPRO_MODE=snapshot")
+    ap.add_argument("--oe-source-uri", default=None, help="Optional OE-bucket dmpv2:// URI recorded in contract.input_bc_oe_uri")
+    ap.add_argument(
+        "--merge",
+        action="store_true",
+        default=False,
+        help="Incrementally merge exported recipes into existing <out-dir>/index.json knowledge base (upsert by model_id+tier)",
+    )
+    return ap
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    ws_list: List[str] = []
+    if args.workspace:
+        ws_list.append(args.workspace)
+    if args.workspaces:
+        ws_list.extend(x.strip() for x in args.workspaces.split(",") if x.strip())
+    if not ws_list:
+        raise SystemExit("Provide --workspace <dir> or --workspaces <dir1,dir2,...>")
+
+    idx = export_recipes(
+        workspaces=ws_list,
+        out_dir=args.out_dir,
+        e1_workspace=args.e1_workspace,
+        e0_ref=args.e0_ref,
+        tier_filter=args.tier,
+        allow_mock=args.allow_mock,
+        bundle_source_bc=args.bundle_source_bc,
+        bundle_ref_hbm=args.bundle_ref_hbm,
+        bundle_converted_bc=args.bundle_converted_bc,
+        oe_source_uri=args.oe_source_uri,
+        merge=args.merge,
+    )
+    print(
+        f"Exported {idx['total_recipes']} recipe(s) {idx['tiers_summary']} -> "
+        f"{os.path.join(os.path.abspath(args.out_dir), 'index.json')}"
+    )
+    for rec in idx["recipes"]:
+        print(
+            f"  - {rec['script_path']}  tier={rec['tier']}  status={rec['acceptance_status']}  "
+            f"hbdk4={rec.get('hbdk4_version')}  sha={str(rec.get('expected_hbm_sha256') or 'na')[:12]}"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

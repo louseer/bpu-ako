@@ -89,6 +89,10 @@ ssh -o BatchMode=yes root@10.103.122.120 true
 
 ## 5. 用 aidi-inf-cli 批量任务代替本机编译
 
+> 当前 AIDI CPU 编译队列的标准流程（JobSpec、run.sh、并行提交脚本 `aidi_parallel_submit.py`、
+> 配额与并发规则）以 `~/.claude/skills/aidi-inf-cli/references/queue-compile.md` 为准；
+> 下面旧示例里的 `--tag` / `job list` 参数在 v1.26 CLI 上已不可用，仅作概念参考。
+
 交互开发机直接跑 `solution/build.py` 是最简单的方式。如果模型很大、本机内存不够，或者团队要求
 编译进入队列，可以把编译放到 AIDI 集群的 pod 里，上板仍然在能访问开发板的交互机上执行。
 `bench.sh` 的接口不变，只把调用 `build.py` 的那一行换成下面这个包装脚本。

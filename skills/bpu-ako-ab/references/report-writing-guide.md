@@ -94,6 +94,7 @@
 - **持久化产物索引表（OE-bucket DMP URI + `hviz` HTTP 链接）**：
   - 最终交付 `.hbm`（E0 封板版 + 可选 E1 版）、对应 pre-convert `.bc`；
   - 配置文件快照（`solution/qat_bc_equiv_spec.json`、`solution/bc_patch.py`、`solution/qat_bc_recipe.json`、`solution/compile_opts.json`）；
+  - **零 Agent 确定性复现包**（`deliverables/recipes/`：`index.json`、`<model>__<tier>.yaml`、`<model>__<tier>.sh`、`assets/_shared_runtime/`；由 `ako_unified_driver.py export-recipes` 生成，可脱离 Claude/Skills 接入 CI）；
   - 交付物 A（四账合一交互 HTML）与交付物 B（本优化分析报告 HTML）；
 - **Git 锚点与一键复现命令**：记录 `ako-e0-sealed` tag / commit SHA、`ako/e1-opt` 分支 SHA，以及复现编译与上板验收的完整 CLI 命令；
 - **交付前 3 项硬验收凭证**：

@@ -85,11 +85,13 @@ LL2M 记为 0。
 | NOISE | `net_gain_us = 基线中位数 - 候选中位数 - 上游代价`，必须大于 `2 x 基线噪声` | 噪声取本批基线 5 次运行的极差 |
 | HACK | `IFACE_CHECK=PASS`；`DDR_RATIO >= 0.9`，实测读取不低于 `0.9 x 外部输入下限`；加速比不超过 10 倍；`reshuffle` 通过 CORR | 防止跳过工作或把输入烧成常量 |
 
-### Gate 1：同种子数值门
+### Gate 1：同种子数值门（对齐 E0/E1 契约）
 
 - 基线和候选使用同一个种子。`baseline`、每次 `iter-N` 和 `final` 都用 `plan.json` 的
-  `eval_seed`（默认 1234），只有 `reshuffle` 取新种子；`check_gates.py` 检查两份结果的 `seed` 相等，
+  `eval_seed`（默认 `101`，3-Seed 终验用 `101,202,303`），只有 `reshuffle` 取新种子；`check_gates.py` 检查两份结果的 `seed` 相等，
   不等会按 CORR 失败处理；
+- **Phase-1 E0 主干（`--require-e0-bitwise`）**：全输出 `uint8` 逐字节 `diff_bytes == 0` 且 `maxabs == 0.0`（N/N PASS）；
+- **Phase-2 独立 `ako/e1-opt` 分支（`--tier E1`）**：单独建行，任务规范优先，无规范时要求 `min_cos >= 0.999` 且不低于基线 `cos`（完整两级门禁与 L0–L3 切片阶梯见 `references/equivalence-gate.md`）；
 - 基线 maxabs 很小的时候，1.1 倍仍然是很紧的门槛，所以噪声内的波动要靠 `2 x 噪声` 过滤，不要把
   maxabs 的固定数值当门槛；
 - 一个 workload 在候选里缺失，按 CORR 失败处理。role 集合必须一致；
@@ -167,4 +169,11 @@ python3 -I scripts/check_gates.py --self-test
 | `SUSPECT` | 加速比超过 10 倍，需要人工复核 |
 
 退出码 0 表示不是 `REJECT`，退出码 3 表示 `REJECT`。`--self-test` 覆盖 `CANDIDATE`、`NO_GAIN`、
-CORR 失败、篡改 MANIFEST 和 10 倍加速五个场景。
+CORR 失败、篡改 MANIFEST、E0 严格拦截 / E1 分支放行与 10 倍加速等场景。
+
+## 8. 外层轮次、机会登记与飞书进度汇报约定
+
+- **外层机会登记**：每轮外层开始前运行 `ako_unified_driver.py triage --workspace . --round <R> --append-iterations`，产出 `state/opportunities_r<R>.json` 并写入 `ITERATIONS.md` 的 Opportunity Register（`O-R<R>-01...`）；详细字段规范见 `references/candidate-register.md`。
+- **轮末汇报与人工确认**：当前轮所有机会的 `a/b/c/d` 尝试完成后，汇总「机会 × 手段」结果矩阵与总收益并向用户汇报，**仅在用户确认后才开启第 `R+1` 轮外层识别**。
+- **飞书进度文档增量追加**：开工创建进度文档并将 URL 写入 `plan.json`（`progress_doc_url`）；在基线完成、每轮机会识别完成、内层取得正向 `CANDIDATE`、整图回填验证与最终验收时，逐章追加不覆盖历史；所有数据显式标注 `[measured]` / `[estimated]` / `[unproven]`。
+

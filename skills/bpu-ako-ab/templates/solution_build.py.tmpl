@@ -31,6 +31,24 @@ def sha256_file(path):
     return h.hexdigest()
 
 
+def _probe_toolchain_safe(ako_skill_dir):
+    probe_dir = os.path.join(os.path.expanduser(ako_skill_dir or "~/.claude/skills/bpu-ako-ab"), "scripts")
+    probe_py = os.path.join(probe_dir, "toolchain_probe.py")
+    if not os.path.isfile(probe_py):
+        return None
+    try:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("_ako_toolchain_probe", probe_py)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod.probe_toolchain(include_pytorch=True)
+    except Exception as exc:
+        return {"error": str(exc)}
+
+
 def export_model(model, inputs, out_dir, opts):
     """Export the PyTorch model to HBIR.
 
@@ -105,9 +123,10 @@ def main():
     with open(os.path.join(args.out, "manifest.json"), "w", encoding="utf-8") as fh:
         json.dump(manifest, fh, indent=2)
     record = {
-        "label": args.label, "seed": args.seed, "chip": plan.get("chip"),
+        "label": args.label, "seed": args.seed, "backend": "pytorch", "chip": plan.get("chip"),
         "march": plan.get("march_compile"), "compile_jobs": plan.get("compile_jobs"),
         "options": opts,
+        "toolchain": _probe_toolchain_safe(os.environ.get("AKO_SKILL_DIR") or plan.get("ako_skill_dir")),
         "hbm": hbm, "hbm_sha256": sha256_file(hbm),
         "bc": bc, "bc_sha256": sha256_file(bc) if bc and os.path.isfile(bc) else None,
     }

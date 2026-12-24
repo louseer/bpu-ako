@@ -1,32 +1,53 @@
 # ITERATIONS: @@EXP@@
 
 - board: @@BOARD@@ (chip @@CHIP@@)
-- batch cap: @@BATCH_CAP@@ iterations
-- common rule: only an improvement larger than 2 x the batch noise counts as progress
+- batch cap: @@BATCH_CAP@@ iterations | time budget: 24 h | stop rule: 3 consecutive non-improved or 2 consecutive gate failures on the same mechanism
+- equivalence contract: Phase-1 Trunk = E0 (0-byte Bit-Exact, 3-Seed `101,202,303`); Phase-2 Isolated Branch (`ako/e1-opt`) = E1 (`min_cos >= 0.999` & not below baseline)
+- measurement rule: 1 warmup + 5 hwperf median (+10 timing runs on final); only `net_gain_us > 2 x batch noise` counts as progress; tag every metric `[measured]` / `[estimated]` / `[unproven]`
+- progress doc (Feishu): <fill URL upon task start; append one section per milestone>
 
-## Summary
+## Opportunity Register (Outer Loop)
 
-| Iter | Lvl | Title | Lat_us median | min-max | vs best % | Correct | Status | Top | Target |
-|------|-----|-------|---------------|---------|-----------|---------|--------|-----|--------|
+| OPP-ID | Round | Type | Location | Metric Before | Evidence | Candidate Layers (a/b/c/d) | Est. Gain / Cost | Status |
+|--------|-------|------|----------|---------------|----------|----------------------------|------------------|--------|
+
+## Opportunity × Method Matrix (Per Outer Round)
+
+| OPP-ID | Type & Location | a (PyTorch) | b (Compile) | c (HpcContext) | d (BC Equiv) | e (Full-Graph) | Net Gain |
+|--------|-----------------|-------------|-------------|----------------|--------------|----------------|----------|
+
+## Candidate Register (Inner Loop Summary)
+
+| Iter | OPP-ID | Layer | Path | Tier | Slice | Title | Lat_us median | min-max | vs best % | Correct | Verdict | Top | Target |
+|------|--------|-------|------|------|-------|-------|---------------|---------|-----------|---------|---------|-----|--------|
+
+## Negative Results & Blocked Attempts (Never Delete)
+
+| Iter / OPP-ID | Layer / Tier | Mechanism & Params | Measured Result | Root Cause / Guard |
+|---------------|--------------|--------------------|-----------------|--------------------|
 
 ## Batch b00
 
 ### Iter 0 - baseline
 
-- Profile: the first bench of the untouched solution
+- Source / Provenance: `fresh | prebuilt`, compile cmd, wall/codegen time, HBM SHA-256, wrapper exit
+- Profile: the first bench of the untouched solution (`prof.txt` + `occ.json` + raw timeline)
 - Hypothesis: none, this is the reference point
 - Target metric: na
 - Changes: none
-- Bench: label baseline, seed, median [min-max], CORR, DDR_RATIO, PROF line
-- Analysis: baseline numbers and the current bottleneck unit
-- Next: the first Level A or Level B direction
+- Bench: label baseline, seed 101, median [min-max] `[measured]`, CORR, DDR_RATIO, PROF line
+- Analysis: baseline numbers and top bottleneck opportunities (written to Opportunity Register R1)
+- Next: Outer-loop R1 prioritized opportunity (`O-R1-01`)
 
 ### Iter N - title
 
-- Profile: bottleneck of the current best, read from its prof.txt
+- OPP-ID / Layer / Tier / Slice Scope: `O-R1-01` | `a/b/c/d/e` | `E0/E1` | `L0/L1/L2/L3`
+- Source / Provenance: `fresh | prebuilt`, compile cmd, HBM SHA-256
+- Profile: bottleneck of the current best, read from its `prof.txt`
 - Hypothesis: why the change should move it, with the profile numbers
-- Target metric: metric before -> after (moved | flat | wrong way)
+- Target metric: metric before -> after (`moved | flat | wrong way`)
 - Changes: files, options, commit
-- Bench: label, seed, median [min-max], CORR per workload, DDR_RATIO, PROF line
+- Bench: label, seed, median [min-max] `[measured]`, CORR per workload, DDR_RATIO, PROF line
 - Analysis: why it worked or not; for a flat target, why the change missed the bottleneck
-- Next: the next thing to try
+- Next: the next layer or opportunity to try
+

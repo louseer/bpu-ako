@@ -30,6 +30,32 @@ def sha256_file(path):
     return h.hexdigest()
 
 
+def _load_json(path):
+    if not path or not os.path.isfile(path):
+        return {}
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    return data if isinstance(data, dict) else {}
+
+
+def _probe_toolchain_safe(ako_skill_dir):
+    probe_dir = os.path.join(os.path.expanduser(ako_skill_dir or "~/.claude/skills/bpu-ako-ab"), "scripts")
+    probe_py = os.path.join(probe_dir, "toolchain_probe.py")
+    if not os.path.isfile(probe_py):
+        return None
+    try:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("_ako_toolchain_probe", probe_py)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod.probe_toolchain(include_pytorch=False)
+    except Exception as exc:
+        return {"error": str(exc)}
+
+
 def interface_manifest(iface):
     tensors_in = []
     tensors_out = []
@@ -62,6 +88,9 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--label", required=True)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--src-bc", default=None, help="Optional override path for input pre-convert QAT .bc")
+    ap.add_argument("--ref-hbm", default=None, help="Optional override path for reference deployment .hbm (pass 'none' to disable)")
+    ap.add_argument("--out-hbm", default=None, help="Optional explicit destination path for final .hbm")
     args = ap.parse_args()
 
     with open(args.plan, encoding="utf-8") as fh:
@@ -80,10 +109,11 @@ def main():
         iface = json.load(fh)
 
     os.makedirs(args.out, exist_ok=True)
-    out_hbm = os.path.join(args.out, "model.hbm")
+    out_hbm = os.path.abspath(args.out_hbm) if args.out_hbm else os.path.join(args.out, "model.hbm")
     out_conv = os.path.join(args.out, "model_convert.bc")
     march_cli = plan.get("march_perf") or "nash-p"
     jobs = int(opts.get("jobs") or plan.get("compile_jobs") or 16)
+    toolchain_info = _probe_toolchain_safe(os.environ.get("AKO_SKILL_DIR") or plan.get("ako_skill_dir"))
 
     # Optional prebuilt HBM shortcut for standard reference baseline benchmarking
     prebuilt_hbm = opts.get("prebuilt_hbm") or os.environ.get("AKO_PREBUILT_HBM")
@@ -110,6 +140,7 @@ def main():
             "equiv_spec": equiv_spec,
             "recipe": recipe,
             "post_convert_bc_edited": False,
+            "toolchain": toolchain_info,
             "hbm": out_hbm,
             "hbm_sha256": sha256_file(out_hbm),
             "bc": None,
@@ -127,9 +158,14 @@ def main():
     if not os.path.isfile(apply_script):
         raise SystemExit(f"bpu-qat-bc-hpc-opt script not found: {apply_script}")
 
-    src_bc = os.path.join(HERE, "shared", "qat_source", "model_qat.bc")
+    src_bc = (
+        os.path.abspath(os.path.expanduser(args.src_bc))
+        if args.src_bc
+        else os.path.join(HERE, "shared", "qat_source", "model_qat.bc")
+    )
     if not os.path.isfile(src_bc):
         raise SystemExit(f"Staged QAT .bc missing at {src_bc}; stage your pre-convert QAT .bc before locking shared/")
+    src_bc_sha = sha256_file(src_bc)
 
     stage1_bc = src_bc
     equiv_rep = os.path.join(args.out, "qat_equiv_report.json")
@@ -159,7 +195,11 @@ def main():
         subprocess.run(cmd_eq, check=True)
 
     # Stage 2: Decoupled HpcContext + IO Contract Alignment + Compile (`bpu-qat-bc-hpc-opt`)
-    ref_hbm = os.path.join(HERE, "shared", "qat_source", "ref_deploy.hbm")
+    if args.ref_hbm is not None:
+        ref_hbm = "" if args.ref_hbm.lower() == "none" else os.path.abspath(os.path.expanduser(args.ref_hbm))
+    else:
+        ref_hbm = os.path.join(HERE, "shared", "qat_source", "ref_deploy.hbm")
+    ref_hbm_sha = sha256_file(ref_hbm) if (ref_hbm and os.path.isfile(ref_hbm)) else None
     out_qat = os.path.join(args.out, "model_opt_qat.bc")
     out_rep = os.path.join(args.out, "qat_apply_report.json")
     cache_dir = os.path.join(HERE, "state", "hbdk_compile_cache")
@@ -230,6 +270,8 @@ def main():
         raise SystemExit("apply_full_recipe.py did not produce model.hbm")
 
     apply_report = _load_json(out_rep) if os.path.isfile(out_rep) else {}
+    effective_compile_kwargs = apply_report.get("compile_kwargs") or {}
+    effective_jobs = effective_compile_kwargs.get("jobs") or jobs
     manifest = interface_manifest(iface)
     with open(os.path.join(args.out, "manifest.json"), "w", encoding="utf-8") as fh:
         json.dump(manifest, fh, indent=2)
@@ -240,10 +282,17 @@ def main():
         "chip": plan.get("chip"),
         "march": march_cli,
         "compile_jobs": jobs,
+        "effective_compile_jobs": effective_jobs,
+        "compile_kwargs": effective_compile_kwargs,
         "options": opts,
         "equiv_spec": equiv_spec,
         "recipe": recipe,
         "post_convert_bc_edited": False,
+        "toolchain": toolchain_info,
+        "input_bc": src_bc,
+        "input_bc_sha256": src_bc_sha,
+        "ref_hbm": ref_hbm if (ref_hbm and os.path.isfile(ref_hbm)) else None,
+        "ref_hbm_sha256": ref_hbm_sha,
         "compiler_remarks": apply_report.get("compiler_remarks"),
         "hbm": out_hbm,
         "hbm_sha256": sha256_file(out_hbm),

@@ -69,6 +69,9 @@ class TestAkoUnifiedBackends(unittest.TestCase):
             plan = _read_json(os.path.join(ws, "plan.json"))
             self.assertEqual(plan["backend"], "qat_bc")
             self.assertEqual(plan["board"], "10.68.6.101")
+            self.assertEqual(plan["eval_seed"], 101)
+            self.assertEqual(plan["eval_seeds"], [101, 202, 303])
+            self.assertEqual(plan["budget_hours"], 24)
             self.assertAlmostEqual(plan["int8_peak_tops_per_core"], 54.1, places=1)
             self.assertTrue(os.path.isfile(os.path.join(ws, "shared", "qat_source", "model_qat.bc")))
             self.assertTrue(os.path.isfile(os.path.join(ws, "solution", "qat_bc_equiv_spec.json")))
@@ -151,9 +154,31 @@ class TestAkoUnifiedBackends(unittest.TestCase):
             for tok in ("--enable-merge-layer", "--max-time-per-fc", "--no-debug", "compiler_remarks"):
                 self.assertIn(tok, build_py_txt)
 
-            # Run baseline and iter-1 via bench.sh --mock-board and verify check_gates.py -> E0 CANDIDATE
+            # Run baseline and iter-1 via bench.sh --mock-board and verify outer-loop triage + check_gates.py
             env_base = dict(os.environ, AKO_MOCK_LAT_US="200.0", AKO_MOCK_SPREAD_US="1.0")
             subprocess.run(["bash", "scripts/bench.sh", "baseline", "--mock-board"], cwd=ws, env=env_base, check=True)
+
+            # Outer-loop Round 1 opportunity identification (`ako_unified_driver.py triage`)
+            subprocess.run(
+                [
+                    sys.executable,
+                    os.path.join(SCRIPTS_DIR, "ako_unified_driver.py"),
+                    "triage",
+                    "--workspace", ws,
+                    "--round", "1",
+                    "--append-iterations",
+                ],
+                check=True,
+            )
+            opps_doc = _read_json(os.path.join(ws, "state", "opportunities_r1.json"))
+            self.assertEqual(opps_doc["round"], 1)
+            self.assertGreaterEqual(len(opps_doc["opportunities"]), 1)
+            self.assertTrue(opps_doc["opportunities"][0]["opp_id"].startswith("O-R1-"))
+            with open(os.path.join(ws, "ITERATIONS.md"), encoding="utf-8") as it_fh:
+                it_txt = it_fh.read()
+            self.assertIn("Opportunity Register (Round R1)", it_txt)
+            self.assertIn("Negative Results & Blocked Attempts", it_txt)
+
             env_cand = dict(os.environ, AKO_MOCK_LAT_US="150.0", AKO_MOCK_SPREAD_US="1.0")
             subprocess.run(["bash", "scripts/bench.sh", "iter-1", "--mock-board"], cwd=ws, env=env_cand, check=True)
 
@@ -316,6 +341,59 @@ class TestAkoUnifiedBackends(unittest.TestCase):
         }
         self.assertEqual(cg.gate_corr(base_r, cand_exact, require_e0_bitwise=True)["status"], "PASS")
         self.assertEqual(cg.gate_corr(base_r, cand_drift, require_e0_bitwise=True)["status"], "FAIL")
+
+        # E1 gate enforces min_cos >= 0.999 AND not below non-exact baseline cos
+        base_non_exact = {
+            "seed": "101", "compiled": True, "correct": True,
+            "corr": {"main": {"cos": 0.99980, "maxabs": 1e-3, "diff_bytes": 100}},
+        }
+        cand_drop_below_base = {
+            "seed": "101", "compiled": True, "correct": True,
+            "corr": {"main": {"cos": 0.99930, "maxabs": 2e-3, "diff_bytes": 120}},
+        }
+        cand_preserve_base = {
+            "seed": "101", "compiled": True, "correct": True,
+            "corr": {"main": {"cos": 0.99978, "maxabs": 1e-3, "diff_bytes": 110}},
+        }
+        self.assertEqual(cg.gate_corr(base_non_exact, cand_drop_below_base, allow_e1=True)["status"], "FAIL")
+        self.assertEqual(cg.gate_corr(base_non_exact, cand_preserve_base, allow_e1=True)["status"], "PASS")
+
+    def test_outer_loop_opportunity_triage_and_tae_gap_clusters(self):
+        import summarize_opportunities as so
+
+        prof_summary = {
+            "span_us": 1000.0,
+            "ddr_ratio": 1.85,
+            "ddr": {"whole_chip_total_bytes": 12_500_000},
+            "core0": {
+                "span_us": 1000.0,
+                "idle_us": 180.0,
+                "unit_busy_us": {"TAE": 350.0, "LDDR": 520.0, "STORE": 210.0, "TRANS": 180.0, "VAE": 90.0, "VPU": 70.0},
+                "unit_pct": {"TAE": 35.0, "LDDR": 52.0, "STORE": 21.0, "TRANS": 18.0, "VAE": 9.0, "VPU": 7.0},
+            },
+            "top_stages": [{"stage": "net.backbone.stage2", "busy_us": 420.0}],
+        }
+        occ_doc = {
+            "summary": {"l1m_avg_mb": 2.9, "l1m_peak_mb": 4.4},
+            "segments": [{"seg": "net.backbone.stage2", "ddr_st_act_mb": 3.6}],
+        }
+        decoded_doc = {
+            "details": [[
+                {"inst_type": "TAE", "start_time (us)": 0.0, "working_time (us)": 100.0},
+                {"inst_type": "LDDR", "start_time (us)": 110.0, "working_time (us)": 190.0},
+                {"inst_type": "TAE", "start_time (us)": 320.0, "working_time (us)": 150.0},
+            ]]
+        }
+        opps = so.identify_opportunities(
+            prof_summary=prof_summary, occ_doc=occ_doc, decoded_doc=decoded_doc, round_num=1, backend="qat_bc"
+        )
+        types = {o["type"] for o in opps}
+        self.assertIn("TAE-idle", types)
+        self.assertIn("memory-occupancy", types)
+        self.assertIn("pipeline", types)
+        tae_opp = next(o for o in opps if o["type"] == "TAE-idle")
+        self.assertGreaterEqual(len(tae_opp["gap_clusters"]), 1)
+        self.assertAlmostEqual(tae_opp["gap_clusters"][0]["tae_idle_us"], 220.0, places=1)
 
 
 if __name__ == "__main__":

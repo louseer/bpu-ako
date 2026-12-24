@@ -7,7 +7,18 @@
 > 2. **严禁触碰 `convert()` 后的 `.bc`**：一切图改写与 `HpcContext` 标注 **100% 在 `convert()` 之前的 pre-convert QAT HBIR 层完成**；`convert()` 之后仅做官方标准端口剥离对齐与 `statistics()` 零 CPU 检查。
 > 3. **职责解耦**：在 `qat_bc` 模式下，代数等价变换写 `solution/qat_bc_equiv_spec.json` / `solution/bc_patch.py`（由 `bpu-qat-bc-equiv-opt` 执行），片上存储驻留 `HpcContext` 写 `solution/qat_bc_recipe.json`（由 `bpu-qat-bc-hpc-opt` 执行），编译旋钮写 `solution/compile_opts.json`。
 
-## 0. 从 PROF 的 top 出发（双后端对称路由）
+## 0. 外层四类瓶颈机会 → 内层 `a/b/c/d` 双后端路由矩阵
+
+> 先运行 `python3 ~/.claude/skills/bpu-ako-ab/scripts/ako_unified_driver.py triage --workspace . --round 1`（或 `summarize_opportunities.py`）生成 Opportunity Register（`O-R1-01...`），再按所属机会类型路由对应内层手段（`--backend pytorch` 顺序 `a → b → c → d`；`--backend qat_bc` 无源码跳过 `a`，顺序 **`d → c → b`**；每次尝试均遵守 **`e` 切片先验 → 整图回填**）：
+
+| 外层机会类型 | 关键判据（`prof.txt` / `occ.json` / timeline） | `a` PyTorch 源码等价 | `b` 编译选项（Baseline L2M 锁死 + 单点 `lg=60`） | `c` `HpcContext`（`bpu-qat-bc-hpc-opt` v3.6） | `d` Pre-Convert BC 等价（`bpu-qat-bc-equiv-opt`） |
+|---|---|---|---|---|---|
+| **`TAE-idle`**（TAE 闲置过高） | `TAE_idle >= 35%`；扫 TAE gap `>=30 us`、`<200 us` 聚类，按 `idle × 并发单元忙碌` 排序挑 Top 3–5 段 | 融合串行前端小算子、合并分支消除跨引擎同步 | 开启 `enable_hpc=True` + 单点 `max_layer_group_size=60`（顶层 kwarg，禁放 `extra_params`） | 细粒度 L1M-First 块级 `HpcContext`（`in_layout=LsAny` + `out_layout=Ls16WxC` + `tiling=[[1,1]]`；避开 Law 7 `BARRIER_RISK_OVERLAP`） | `E-REDUND`（消冗余 `f16 clip`、`tile` 前移降维）+ `E-CSE`（跨步复用循环不变投影）+ `replace_index_type` 消 `0 CPU hbtl` |
+| **`TAE-efficiency`**（TAE 忙但有效 TOPS 低） | `TAE_busy >= 50%` 但 `ops / TAE_time` 偏低；小 pointwise / 退化小矩阵 / 未合批兄弟投影 | 合并兄弟 `Linear`/`Conv1x1`、提升循环不变量 | 验证 `enable_hpc=True` + `lg=60`（检查 OS-fd `compiler_remarks` 确认 Flash-Attn/SDPA 未降级） | 块级 Pure-NHWC `HpcContext`（严禁包裹纯 Linear/SwiGLU MLP 与 3D Token Generic 禁区） | **`E-FUSE`** 穿透 4D `reshape` 横向合批同源 `1×1 Conv` / `Linear`；后置独立 `ako/e1-opt` 分支验证 `E1-COMMUTE` |
+| **`memory-occupancy`**（访存多但 L1M/L2M 占用低） | `DDR_RATIO >= 1.35` / `LDDR >= 35%` / `STORE >= 15%` 且 `L1M_peak < 5.5 MiB` 或高 Temp Spill | 融合逐元素链减少中间张量落盘、消重复读取 | 默认锁死 Baseline L2M（仅用户显式 `--allow-l2m-search` 才调）；配合 `analyze-l1m`/`analyze-l2m` 处方闭环 | `<=8` Conv 块绑定 `MemorySpace.L1M` + `in_layout=LsAny` + `tiling=[[1,1]]`；直连 `--l1m-prescription` 处方 | **`E-CSE`** 消除跨步重复 K/V 与 `1.09 MB` Mask；**`E-REDUND`** 将算子前移至 `hbir.tile` 之前 |
+| **`pipeline` / other**（流水失衡 / 气泡 / 接口） | `TRANS >= 12%`、`VAE >= 20%`、`VPU >= 15%`、`idle >= 15%`、CPU fallback | 合并相邻 `permute/reshape`、`horizon_plugin_pytorch` 融合算子 | `--ref-hbm` 逐端口 IO 契约剥离对齐（省 `+410~850 us` VPU Cast） | 子图 Pure-NHWC + `hoist_shared_nhwc_view` 消往返转置 | `E-REDUND` 消互逆 `transpose` / 重复 `FQ` / 恒等 `reshape`；后置 `ako/e1-opt` 验证 `E1-RMSNORM` |
+
+### 从 PROF 硬件单元 `top` 快速对照
 
 | PROF top | 先看 | `--backend pytorch` 手段 | `--backend qat_bc` 解耦手段 |
 |---|---|---|---|

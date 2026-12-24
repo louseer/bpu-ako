@@ -1,0 +1,156 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 640" width="1120" height="640">
+  <defs>
+    <linearGradient id="bg2" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F8FAFC"/>
+      <stop offset="100%" stop-color="#F0FDF4"/>
+    </linearGradient>
+    <linearGradient id="hdr2" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="50%" stop-color="#1E40AF"/>
+      <stop offset="100%" stop-color="#0F766E"/>
+    </linearGradient>
+    <filter id="sh2" x="-8%" y="-8%" width="116%" height="122%">
+      <feDropShadow dx="0" dy="4" stdDeviation="5" flood-color="#0F172A" flood-opacity="0.08"/>
+    </filter>
+    <marker id="arrDark" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#334155"/>
+    </marker>
+    <marker id="arrGreen2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#059669"/>
+    </marker>
+    <marker id="arrRed2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#DC2626"/>
+    </marker>
+    <marker id="arrBlue2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563EB"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="1120" height="640" rx="18" fill="url(#bg2)"/>
+
+  <rect x="24" y="20" width="1072" height="68" rx="14" fill="url(#hdr2)" filter="url(#sh2)"/>
+  <text x="48" y="49" font-family="Noto Sans SC, sans-serif" font-size="20" font-weight="700" fill="#FFFFFF">多配方知识库 4 层自动路由与 Gate G1–G5 零 Agent 防呆流水线</text>
+  <text x="48" y="72" font-family="Noto Sans SC, sans-serif" font-size="13" fill="#CBD5E1">新 QAT .bc 进入 → 硬过滤 → 4 层漏斗秒级判别（单编复用 vs 配方热启动 vs 冷启动）→ 6 层 MLIR 拓扑守卫</text>
+
+  <g filter="url(#sh2)">
+    <rect x="24" y="108" width="248" height="96" rx="12" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.6"/>
+    <text x="42" y="134" font-family="Noto Sans SC, sans-serif" font-size="14" font-weight="700" fill="#0F172A">输入新模型 QAT .bc</text>
+    <text x="42" y="156" font-family="Noto Sans SC, sans-serif" font-size="11.5" fill="#475569">提取 6 层 MLIR 拓扑指纹</text>
+    <text x="42" y="174" font-family="Noto Sans SC, sans-serif" font-size="11.5" fill="#475569">+ 紧凑结构签名 signature</text>
+    <text x="42" y="192" font-family="Noto Sans SC, sans-serif" font-size="11" font-weight="600" fill="#2563EB">match-recipe --bc --kb</text>
+  </g>
+
+  <polyline points="272,156 308,156" fill="none" stroke="#334155" stroke-width="2.2" marker-end="url(#arrDark)"/>
+
+  <g filter="url(#sh2)">
+    <rect x="312" y="108" width="784" height="96" rx="12" fill="#FFFFFF" stroke="#3B82F6" stroke-width="1.6"/>
+    <rect x="312" y="108" width="10" height="96" rx="5" fill="#2563EB"/>
+    <text x="334" y="133" font-family="Noto Sans SC, sans-serif" font-size="13.5" font-weight="700" fill="#1E3A8A">第一步：多配方知识库（index.json）硬过滤与 4 维相似度评分</text>
+    <text x="334" y="155" font-family="Noto Sans SC, sans-serif" font-size="11" fill="#334155"><tspan font-weight="700" fill="#DC2626">硬过滤：</tspan>backend=qat_bc · march 精确匹配 (nash-p / nash-starry-p) · ACCEPTED · non-mock · 默认仅 E0</text>
+    <text x="334" y="175" font-family="Noto Sans SC, sans-serif" font-size="11" fill="#334155"><tspan font-weight="700" fill="#1D4ED8">综合分：</tspan>0.35×Mod前缀Jaccard(layers.*) + 0.30×Op 3-gram余弦 + 0.25×配方静态命中 + 0.10×IO/Quant直方图</text>
+    <text x="334" y="194" font-family="Noto Sans SC, sans-serif" font-size="10.8" fill="#64748B">Tie-Breaker：Tier (0&gt;1&gt;2) → toolchain_digest 匹配 → 分差≤0.03 按历史实测加速 speedup_pct 优先 → 时间戳</text>
+  </g>
+
+  <polyline points="420,204 420,224 148,224 148,244" fill="none" stroke="#059669" stroke-width="2" marker-end="url(#arrGreen2)"/>
+  <polyline points="560,204 560,224 420,224 420,244" fill="none" stroke="#059669" stroke-width="2" marker-end="url(#arrGreen2)"/>
+  <polyline points="700,204 700,224 696,224 696,244" fill="none" stroke="#2563EB" stroke-width="2" marker-end="url(#arrBlue2)"/>
+  <polyline points="840,204 840,224 964,224 964,244" fill="none" stroke="#334155" stroke-width="2" marker-end="url(#arrDark)"/>
+
+  <g filter="url(#sh2)">
+    <rect x="24" y="248" width="250" height="170" rx="12" fill="#ECFDF5" stroke="#10B981" stroke-width="1.8"/>
+    <rect x="38" y="260" width="222" height="24" rx="12" fill="#059669"/>
+    <text x="52" y="276" font-family="Noto Sans SC, sans-serif" font-size="11.5" font-weight="700" fill="#FFFFFF">Tier 0 · STRICT_REPRO</text>
+    <text x="38" y="304" font-family="Noto Sans SC, sans-serif" font-size="11.5" font-weight="700" fill="#065F46">触发：input_bc_sha256 全等</text>
+    <text x="38" y="326" font-family="Noto Sans SC, sans-serif" font-size="11.2" fill="#1F2937">• 零 Agent / 1 次编译</text>
+    <text x="38" y="346" font-family="Noto Sans SC, sans-serif" font-size="11.2" fill="#1F2937">• ./&lt;model&gt;__e0.sh out.hbm</text>
+    <text x="38" y="366" font-family="Noto Sans SC, sans-serif" font-size="11.2" fill="#1F2937">• Gate G4 强制输出 SHA 全等</text>
+    <rect x="38" y="382" width="222" height="24" rx="6" fill="#065F46"/>
+    <text x="48" y="398" font-family="Noto Sans SC, sans-serif" font-size="10.8" font-weight="700" fill="#ECFDF5">实证: road_head1 1207 字节全等</text>
+  </g>
+
+  <g filter="url(#sh2)">
+    <rect x="296" y="248" width="250" height="170" rx="12" fill="#F0FDF4" stroke="#22C55E" stroke-width="1.8"/>
+    <rect x="310" y="260" width="222" height="24" rx="12" fill="#16A34A"/>
+    <text x="322" y="276" font-family="Noto Sans SC, sans-serif" font-size="11.5" font-weight="700" fill="#FFFFFF">Tier 1 · RETRAIN_REPLAY</text>
+    <text x="310" y="304" font-family="Noto Sans SC, sans-serif" font-size="11.5" font-weight="700" fill="#166534">触发：6 层 topology_sha256 全等</text>
+    <text x="310" y="326" font-family="Noto Sans SC, sans-serif" font-size="11.2" fill="#1F2937">• 零 Agent / 仅 1 次编译</text>
+    <text x="310" y="346" font-family="Noto Sans SC, sans-serif" font-size="11.2" fill="#1F2937">• MODEL_BC=new.bc ./&lt;m&gt;__e0.sh</text>
+    <text x="310" y="366" font-family="Noto Sans SC, sans-serif" font-size="11.2" fill="#1F2937">• Gate G3.5 PASS + G5 重验回执</text>
+    <rect x="310" y="382" width="222" height="24" rx="6" fill="#15803D"/>
+    <text x="320" y="398" font-family="Noto Sans SC, sans-serif" font-size="10.8" font-weight="700" fill="#F0FDF4">实证: 1221 -7.13% / 0-Byte 0 漂移</text>
+  </g>
+
+  <g filter="url(#sh2)">
+    <rect x="568" y="248" width="256" height="170" rx="12" fill="#EFF6FF" stroke="#3B82F6" stroke-width="1.8"/>
+    <rect x="582" y="260" width="228" height="24" rx="12" fill="#2563EB"/>
+    <text x="594" y="276" font-family="Noto Sans SC, sans-serif" font-size="11.5" font-weight="700" fill="#FFFFFF">Tier 2 · WARM_START_AKO</text>
+    <text x="582" y="304" font-family="Noto Sans SC, sans-serif" font-size="11.5" font-weight="700" fill="#1E40AF">触发：相似度 score ≥ 0.60</text>
+    <text x="582" y="326" font-family="Noto Sans SC, sans-serif" font-size="11.2" fill="#1F2937">• 静态剪枝未命中 Region / NHWC</text>
+    <text x="582" y="346" font-family="Noto Sans SC, sans-serif" font-size="11.2" fill="#1F2937">• 强制剥离旧 L2M → 重锁新基线</text>
+    <text x="582" y="366" font-family="Noto Sans SC, sans-serif" font-size="11.2" fill="#1F2937">• Step 1 seed_replay + 拆解 + 增量</text>
+    <rect x="582" y="382" width="228" height="24" rx="6" fill="#1D4ED8"/>
+    <text x="592" y="398" font-family="Noto Sans SC, sans-serif" font-size="10.8" font-weight="700" fill="#EFF6FF">实证: road_head3 (0.6002 · 6 步)</text>
+  </g>
+
+  <g filter="url(#sh2)">
+    <rect x="846" y="248" width="250" height="170" rx="12" fill="#F8FAFC" stroke="#94A3B8" stroke-width="1.8"/>
+    <rect x="860" y="260" width="222" height="24" rx="12" fill="#475569"/>
+    <text x="872" y="276" font-family="Noto Sans SC, sans-serif" font-size="11.5" font-weight="700" fill="#FFFFFF">Tier 3 · COLD_START_AKO</text>
+    <text x="860" y="304" font-family="Noto Sans SC, sans-serif" font-size="11.5" font-weight="700" fill="#334155">触发：所有候选 score &lt; 0.60</text>
+    <text x="860" y="326" font-family="Noto Sans SC, sans-serif" font-size="11.2" fill="#1F2937">• 不误套异构模型历史配方</text>
+    <text x="860" y="346" font-family="Noto Sans SC, sans-serif" font-size="11.2" fill="#1F2937">• 标准冷启动 AKO 两层循环</text>
+    <text x="860" y="366" font-family="Noto Sans SC, sans-serif" font-size="11.2" fill="#1F2937">• 封板后 --merge 反哺知识库</text>
+    <rect x="860" y="382" width="222" height="24" rx="6" fill="#475569"/>
+    <text x="870" y="398" font-family="Noto Sans SC, sans-serif" font-size="10.8" font-weight="700" fill="#F8FAFC">实证: common 0.40 / mask 0.42</text>
+  </g>
+
+  <g filter="url(#sh2)">
+    <rect x="24" y="448" width="1072" height="168" rx="14" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.6"/>
+    <text x="44" y="476" font-family="Noto Sans SC, sans-serif" font-size="14.5" font-weight="700" fill="#0F172A">零 Agent 复现脚本（&lt;model&gt;__&lt;tier&gt;.sh）内置 6 道 Fail-Closed 安全护栏</text>
+
+    <rect x="44" y="492" width="154" height="104" rx="10" fill="#FEF2F2" stroke="#FCA5A5" stroke-width="1.3"/>
+    <text x="56" y="514" font-family="Noto Sans SC, sans-serif" font-size="12" font-weight="700" fill="#B91C1C">G1 · 宿主净化</text>
+    <text x="56" y="534" font-family="Noto Sans SC, sans-serif" font-size="11" fill="#7F1D1D">清除 HBDK_*/DEV_*</text>
+    <text x="56" y="550" font-family="Noto Sans SC, sans-serif" font-size="11" fill="#7F1D1D">/ LD_PRELOAD</text>
+    <text x="56" y="582" font-family="Noto Sans SC, sans-serif" font-size="11" font-weight="700" fill="#DC2626">STRICT → exit 3</text>
+
+    <rect x="218" y="492" width="154" height="104" rx="10" fill="#FEF2F2" stroke="#FCA5A5" stroke-width="1.3"/>
+    <text x="230" y="514" font-family="Noto Sans SC, sans-serif" font-size="12" font-weight="700" fill="#B91C1C">G2 · 资产防篡改</text>
+    <text x="230" y="534" font-family="Noto Sans SC, sans-serif" font-size="11" fill="#7F1D1D">校验 RUNTIME 与</text>
+    <text x="230" y="550" font-family="Noto Sans SC, sans-serif" font-size="11" fill="#7F1D1D">ASSET SHA 清单</text>
+    <text x="230" y="582" font-family="Noto Sans SC, sans-serif" font-size="11" font-weight="700" fill="#DC2626">篡改 → exit 4</text>
+
+    <rect x="392" y="492" width="154" height="104" rx="10" fill="#FFF7ED" stroke="#FDBA74" stroke-width="1.3"/>
+    <text x="404" y="514" font-family="Noto Sans SC, sans-serif" font-size="12" font-weight="700" fill="#C2410C">G3 · 工具链指纹</text>
+    <text x="404" y="534" font-family="Noto Sans SC, sans-serif" font-size="11" fill="#7C2D12">比对 hbdk4 版本 +</text>
+    <text x="404" y="550" font-family="Noto Sans SC, sans-serif" font-size="11" fill="#7C2D12">native 二进制摘要</text>
+    <text x="404" y="582" font-family="Noto Sans SC, sans-serif" font-size="11" font-weight="700" fill="#EA580C">漂移 → exit 5</text>
+
+    <rect x="566" y="492" width="166" height="104" rx="10" fill="#EFF6FF" stroke="#60A5FA" stroke-width="1.8"/>
+    <text x="576" y="514" font-family="Noto Sans SC, sans-serif" font-size="12" font-weight="700" fill="#1D4ED8">G3.5 · 6 层拓扑守卫</text>
+    <text x="576" y="534" font-family="Noto Sans SC, sans-serif" font-size="11" fill="#1E3A8A">放行纯权重/min-max</text>
+    <text x="576" y="550" font-family="Noto Sans SC, sans-serif" font-size="11" fill="#1E3A8A">拦截结构/量化漂移</text>
+    <text x="576" y="582" font-family="Noto Sans SC, sans-serif" font-size="11" font-weight="700" fill="#2563EB">漂移 → exit 7</text>
+
+    <rect x="752" y="492" width="154" height="104" rx="10" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1.3"/>
+    <text x="764" y="514" font-family="Noto Sans SC, sans-serif" font-size="12" font-weight="700" fill="#047857">G4 · 输出 SHA</text>
+    <text x="764" y="534" font-family="Noto Sans SC, sans-serif" font-size="11" fill="#065F46">Strict Repro 强验</text>
+    <text x="764" y="550" font-family="Noto Sans SC, sans-serif" font-size="11" fill="#065F46">HBM 字节级全等</text>
+    <text x="764" y="582" font-family="Noto Sans SC, sans-serif" font-size="11" font-weight="700" fill="#059669">不等 → exit 6</text>
+
+    <rect x="926" y="492" width="150" height="104" rx="10" fill="#F5F3FF" stroke="#C4B5FD" stroke-width="1.3"/>
+    <text x="938" y="514" font-family="Noto Sans SC, sans-serif" font-size="12" font-weight="700" fill="#6D28D9">G5 · 审计回执</text>
+    <text x="938" y="534" font-family="Noto Sans SC, sans-serif" font-size="11" fill="#4C1D95">.repro_receipt.json</text>
+    <text x="938" y="550" font-family="Noto Sans SC, sans-serif" font-size="11" fill="#4C1D95">标记上板重验要求</text>
+    <text x="938" y="582" font-family="Noto Sans SC, sans-serif" font-size="11" font-weight="700" fill="#7C3AED">完整溯源留痕</text>
+
+    <polyline points="198,544 214,544" fill="none" stroke="#334155" stroke-width="1.8" marker-end="url(#arrDark)"/>
+    <polyline points="372,544 388,544" fill="none" stroke="#334155" stroke-width="1.8" marker-end="url(#arrDark)"/>
+    <polyline points="546,544 562,544" fill="none" stroke="#2563EB" stroke-width="1.8" marker-end="url(#arrBlue2)"/>
+    <polyline points="732,544 748,544" fill="none" stroke="#059669" stroke-width="1.8" marker-end="url(#arrGreen2)"/>
+    <polyline points="906,544 922,544" fill="none" stroke="#334155" stroke-width="1.8" marker-end="url(#arrDark)"/>
+
+    <polyline points="649,492 649,422" fill="none" stroke="#DC2626" stroke-width="1.8" stroke-dasharray="5,4" marker-end="url(#arrRed2)"/>
+    <text x="657" y="439" font-family="Noto Sans SC, sans-serif" font-size="10.5" font-weight="700" fill="#DC2626">G3.5 拦截 → 引导 --seed-recipe 热启动</text>
+  </g>
+</svg>

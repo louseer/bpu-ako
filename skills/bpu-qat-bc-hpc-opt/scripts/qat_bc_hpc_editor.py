@@ -51,6 +51,7 @@ from hbdk4.compiler.hpc import (
 )
 from hbdk4.compiler._mlir_libs._mlir.ir import (
     ArrayAttr,
+    Attribute,
     Block,
     BoolAttr,
     InsertionPoint,
@@ -623,6 +624,7 @@ class QatBcHpcEditor:
         self.ctx = module.module.context
         self.shared_nhwc: Dict[Value, Value] = {}
         self._created_boundary_ops: Set[Operation] = set()
+        self._last_canonicalized_ops: Set[Operation] = set()
         self._retired_nchw_ops: List[Operation] = []
 
     @classmethod
@@ -1570,6 +1572,23 @@ class QatBcHpcEditor:
                     u.owner.operands[u.operand_number] = tb.results[0]
                 stats["exit_transpose"] += 1
 
+            # Collect newly created internal NHWC ops BEFORE `op.erase()` runs, so C++ MLIR
+            # slab-allocator pointer reuse can never alias an erased op address with a new op!
+            # Only include `nhwc_map` entries whose `old_val` was produced inside `region_op_set`
+            # (excluding live-in entry/shared_nhwc transposes produced outside the region).
+            created_internal_ops: Set[Operation] = set()
+            for old_v, new_v in nhwc_map.items():
+                old_ow = old_v.owner
+                if not (isinstance(old_ow, Operation) and old_ow in region_op_set):
+                    continue
+                ow = new_v.owner
+                if isinstance(ow, Operation) and ow not in self._created_boundary_ops:
+                    created_internal_ops.add(ow)
+            for op in ordered_region:
+                if op not in erased_set and op not in self._created_boundary_ops:
+                    created_internal_ops.add(op)
+            self._last_canonicalized_ops = created_internal_ops
+
         for op in reversed(to_erase):
             for r in op.results:
                 rem = list(r.uses)
@@ -1984,6 +2003,55 @@ class QatBcHpcEditor:
                 bind_hpc_value_info(live_outs, out_infos)
             end_indicator = list(self.block.operations)[-1]
             end_indicator.move_before(after_last)
+
+        # Canonicalize `hbir.info` child order AND restore exact per-output `tiling_infos`
+        # inside START/END indicators deterministically.
+        # Upstream C++ `HpcContextFacade` (hbdk4 <=4.16) stores value->HpcInfo in an unordered
+        # pointer map (ASLR-nondeterministic iteration order) AND only preserves `tiling_infos`
+        # from the first iterated entry — silently dropping `tiling_infos` on multi-output
+        # regions whenever live_outs[0] does not hash first!
+        expected_out_tiling: Dict[Value, List[Tuple[int, int]]] = {}
+        for out_val, out_inf in zip(live_outs, out_infos):
+            if out_inf.tiling_infos:
+                expected_out_tiling[out_val] = [(int(ax), int(num)) for ax, num in out_inf.tiling_infos]
+
+        val_order: Dict[Value, Tuple[int, int]] = {}
+        for arg_i, arg in enumerate(self.block.arguments):
+            val_order[arg] = (-1, arg_i)
+        for op_i, cur_op in enumerate(self.ops):
+            for res_i, res_v in enumerate(cur_op.results):
+                val_order[res_v] = (op_i, res_i)
+
+        with self.ctx:
+            for ind_op in (start_indicator, end_indicator):
+                if not ind_op.regions:
+                    continue
+                ind_blk = ind_op.regions[0].blocks[0]
+                kids = list(ind_blk.operations)
+                if len(kids) <= 1:
+                    continue
+                ret_k = kids[-1]
+                info_kids = [k for k in kids[:-1] if k.name == "hbir.info" and len(k.operands) == 1]
+                if len(info_kids) > 1:
+                    for k in sorted(info_kids, key=lambda x: val_order.get(x.operands[0], (1 << 30, 0))):
+                        k.move_before(ret_k)
+                if ind_op == end_indicator and expected_out_tiling:
+                    for k in info_kids:
+                        v = k.operands[0]
+                        cur_s = str(k.attributes["hpc_info"])
+                        want_t = expected_out_tiling.get(v)
+                        want_str = (
+                            "[" + ", ".join(f"[{ax}, {num}]" for ax, num in want_t) + "]"
+                            if want_t
+                            else "[]"
+                        )
+                        patched_s = re.sub(
+                            r"tiling_infos=\[.*?\](?=,\s*memorySpace=)",
+                            f"tiling_infos={want_str}",
+                            cur_s,
+                        )
+                        if patched_s != cur_s:
+                            k.attributes["hpc_info"] = Attribute.parse(patched_s)
 
         self.module.module.operation.verify()
         return RegionBoundary(

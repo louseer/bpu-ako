@@ -1,0 +1,152 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 620" width="1120" height="620">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F8FAFC"/>
+      <stop offset="100%" stop-color="#EEF2FF"/>
+    </linearGradient>
+    <linearGradient id="heroGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#1E3A8A"/>
+      <stop offset="55%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+    <linearGradient id="e0Grad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ECFDF5"/>
+      <stop offset="100%" stop-color="#D1FAE5"/>
+    </linearGradient>
+    <linearGradient id="e1Grad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F5F3FF"/>
+      <stop offset="100%" stop-color="#EDE9FE"/>
+    </linearGradient>
+    <linearGradient id="baseGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#1E293B"/>
+    </linearGradient>
+    <filter id="cardShadow" x="-10%" y="-10%" width="120%" height="125%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#0F172A" flood-opacity="0.08"/>
+    </filter>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563EB"/>
+    </marker>
+    <marker id="arrowEmerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#059669"/>
+    </marker>
+    <marker id="arrowPurple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#7C3AED"/>
+    </marker>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#D97706"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="1120" height="620" rx="18" fill="url(#bgGrad)"/>
+
+  <rect x="24" y="20" width="1072" height="72" rx="14" fill="url(#heroGrad)" filter="url(#cardShadow)"/>
+  <circle cx="62" cy="56" r="20" fill="#FFFFFF" fill-opacity="0.16"/>
+  <path d="M 54 56 L 60 62 L 72 49" fill="none" stroke="#FFFFFF" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="96" y="48" font-family="Noto Sans SC, sans-serif" font-size="21" font-weight="700" fill="#FFFFFF">bpu-ako-ab v3.1 四组件解耦 × 两层循环全景架构</text>
+  <text x="96" y="73" font-family="Noto Sans SC, sans-serif" font-size="13" fill="#DBEAFE">J6P (nash-p) / S6P (nash-starry-p) · Phase-1 纯 E0 主干封板 → Phase-2 独立 E1 分支 → 零 Agent 配方知识库闭环</text>
+
+  <g filter="url(#cardShadow)">
+    <rect x="24" y="112" width="320" height="92" rx="12" fill="#FFFFFF" stroke="#BFDBFE" stroke-width="1.5"/>
+    <rect x="24" y="112" width="8" height="92" rx="4" fill="#2563EB"/>
+    <text x="46" y="138" font-family="Noto Sans SC, sans-serif" font-size="14" font-weight="700" fill="#1E3A8A">阶段 0–1 · 准备与同源基线</text>
+    <text x="46" y="160" font-family="Noto Sans SC, sans-serif" font-size="11.5" fill="#334155">• init_workspace.py (+ --recipe-kb 热启动)</text>
+    <text x="46" y="178" font-family="Noto Sans SC, sans-serif" font-size="11.5" fill="#334155">• --lock-shared 冻结 MANIFEST.sha256</text>
+    <text x="46" y="196" font-family="Noto Sans SC, sans-serif" font-size="11.5" fill="#334155">• 动态主频 floor.json + 5-run hwperf 基线</text>
+  </g>
+
+  <g filter="url(#cardShadow)">
+    <rect x="376" y="112" width="368" height="92" rx="12" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1.5"/>
+    <rect x="376" y="112" width="8" height="92" rx="4" fill="#0284C7"/>
+    <text x="398" y="138" font-family="Noto Sans SC, sans-serif" font-size="14" font-weight="700" fill="#0369A1">外层循环（第 R 轮）· 4 类瓶颈机会识别</text>
+    <rect x="398" y="148" width="160" height="22" rx="6" fill="#E0F2FE"/>
+    <text x="406" y="163" font-family="Noto Sans SC, sans-serif" font-size="11" font-weight="600" fill="#0369A1">1. TAE-idle (gap≥30us)</text>
+    <rect x="566" y="148" width="166" height="22" rx="6" fill="#E0F2FE"/>
+    <text x="574" y="163" font-family="Noto Sans SC, sans-serif" font-size="11" font-weight="600" fill="#0369A1">2. TAE-efficiency (TOPS)</text>
+    <rect x="398" y="176" width="160" height="22" rx="6" fill="#DBEAFE"/>
+    <text x="406" y="191" font-family="Noto Sans SC, sans-serif" font-size="11" font-weight="600" fill="#1D4ED8">3. memory-occupancy</text>
+    <rect x="566" y="176" width="166" height="22" rx="6" fill="#DBEAFE"/>
+    <text x="574" y="191" font-family="Noto Sans SC, sans-serif" font-size="11" font-weight="600" fill="#1D4ED8">4. pipeline / CPU hbtl</text>
+  </g>
+
+  <g filter="url(#cardShadow)">
+    <rect x="776" y="112" width="320" height="92" rx="12" fill="#FFFBEB" stroke="#FCD34D" stroke-width="1.5"/>
+    <rect x="776" y="112" width="8" height="92" rx="4" fill="#D97706"/>
+    <text x="798" y="138" font-family="Noto Sans SC, sans-serif" font-size="14" font-weight="700" fill="#92400E">阶段 4 · 交付与多配方知识库</text>
+    <text x="798" y="160" font-family="Noto Sans SC, sans-serif" font-size="11.5" fill="#78350F">• export-recipes --merge 零 Agent 包</text>
+    <text x="798" y="178" font-family="Noto Sans SC, sans-serif" font-size="11.5" fill="#78350F">• 6 层拓扑指纹 + 紧凑 signature 入库</text>
+    <text x="798" y="196" font-family="Noto Sans SC, sans-serif" font-size="11.5" fill="#78350F">• 双 HTML 互链报告 (OE-bucket/hviz)</text>
+  </g>
+
+  <polyline points="344,158 372,158" fill="none" stroke="#2563EB" stroke-width="2.2" marker-end="url(#arrowBlue)"/>
+  <polyline points="744,158 772,158" fill="none" stroke="#D97706" stroke-width="2.2" marker-end="url(#arrowAmber)"/>
+
+  <g filter="url(#cardShadow)">
+    <rect x="24" y="232" width="720" height="248" rx="14" fill="url(#e0Grad)" stroke="#34D399" stroke-width="1.8"/>
+    <rect x="42" y="246" width="290" height="26" rx="13" fill="#059669"/>
+    <text x="56" y="263" font-family="Noto Sans SC, sans-serif" font-size="12" font-weight="700" fill="#FFFFFF">Phase-1 高优主干 · 纯 E0 (0-Byte Bit-Exact)</text>
+    <text x="344" y="263" font-family="Noto Sans SC, sans-serif" font-size="11.5" font-weight="600" fill="#065F46">3-Seed (101/202/303) 0 字节差异 · 严禁碰 post-convert .bc</text>
+
+    <rect x="42" y="286" width="214" height="128" rx="10" fill="#FFFFFF" stroke="#6EE7B7" stroke-width="1.4"/>
+    <text x="56" y="308" font-family="Noto Sans SC, sans-serif" font-size="12.5" font-weight="700" fill="#047857">d 层 · BC_EQUIV (代数等价)</text>
+    <text x="56" y="326" font-family="Noto Sans SC, sans-serif" font-size="11" font-weight="600" fill="#059669">bpu-qat-bc-equiv-opt</text>
+    <text x="56" y="346" font-family="Noto Sans SC, sans-serif" font-size="11.5" fill="#334155">• E-REDUND 冗余消除</text>
+    <text x="56" y="364" font-family="Noto Sans SC, sans-serif" font-size="11.5" fill="#334155">• E-CSE 跨层公共子图</text>
+    <text x="56" y="382" font-family="Noto Sans SC, sans-serif" font-size="11.5" fill="#334155">• E-FUSE 同源 Conv/Linear</text>
+    <text x="56" y="400" font-family="Noto Sans SC, sans-serif" font-size="11.5" fill="#334155">• bc_patch.py 定制钩子</text>
+
+    <rect x="276" y="286" width="218" height="128" rx="10" fill="#FFFFFF" stroke="#6EE7B7" stroke-width="1.4"/>
+    <text x="290" y="308" font-family="Noto Sans SC, sans-serif" font-size="12.5" font-weight="700" fill="#047857">c 层 · BC_HPC (片上驻留)</text>
+    <text x="290" y="326" font-family="Noto Sans SC, sans-serif" font-size="11" font-weight="600" fill="#059669">bpu-qat-bc-hpc-opt v3.6</text>
+    <text x="290" y="346" font-family="Noto Sans SC, sans-serif" font-size="11.5" fill="#334155">• 8 MiB L1M-First 分块</text>
+    <text x="290" y="364" font-family="Noto Sans SC, sans-serif" font-size="11.5" fill="#334155">• LsAny→Ls16WxC + [[1,1]]</text>
+    <text x="290" y="382" font-family="Noto Sans SC, sans-serif" font-size="11.5" fill="#334155">• shared_nhwc_producers</text>
+    <text x="290" y="400" font-family="Noto Sans SC, sans-serif" font-size="11.5" fill="#334155">• Warm-Cache + LOO 归因</text>
+
+    <rect x="514" y="286" width="212" height="128" rx="10" fill="#FFFFFF" stroke="#6EE7B7" stroke-width="1.4"/>
+    <text x="528" y="308" font-family="Noto Sans SC, sans-serif" font-size="12.5" font-weight="700" fill="#047857">a / b / e 层 · 源码与调度</text>
+    <text x="528" y="326" font-family="Noto Sans SC, sans-serif" font-size="11" font-weight="600" fill="#059669">bpu-ako-ab 总控</text>
+    <text x="528" y="346" font-family="Noto Sans SC, sans-serif" font-size="11.5" fill="#334155">• a: PyTorch 等价 (有源码)</text>
+    <text x="528" y="364" font-family="Noto Sans SC, sans-serif" font-size="11.5" fill="#334155">• b: 单点 lg=60 · 锁 L2M</text>
+    <text x="528" y="382" font-family="Noto Sans SC, sans-serif" font-size="11.5" fill="#334155">• e: L0/L1 切片 → L3 整图</text>
+    <text x="528" y="400" font-family="Noto Sans SC, sans-serif" font-size="11.5" fill="#334155">• 门禁 CORR/NOISE/HACK</text>
+
+    <polyline points="256,350 272,350" fill="none" stroke="#059669" stroke-width="2" marker-end="url(#arrowEmerald)"/>
+    <polyline points="494,350 510,350" fill="none" stroke="#059669" stroke-width="2" marker-end="url(#arrowEmerald)"/>
+
+    <rect x="42" y="428" width="684" height="36" rx="8" fill="#065F46"/>
+    <text x="60" y="451" font-family="Noto Sans SC, sans-serif" font-size="12.5" font-weight="700" fill="#ECFDF5">封板门禁：reshuffle 新 Seed + final 10 次计时 → check_gates.py PASS → Git Tag: ako-e0-sealed</text>
+  </g>
+
+  <g filter="url(#cardShadow)">
+    <rect x="776" y="232" width="320" height="248" rx="14" fill="url(#e1Grad)" stroke="#A78BFA" stroke-width="1.8"/>
+    <rect x="794" y="246" width="236" height="26" rx="13" fill="#7C3AED"/>
+    <text x="810" y="263" font-family="Noto Sans SC, sans-serif" font-size="12" font-weight="700" fill="#FFFFFF">Phase-2 可选 · 独立 E1 分支</text>
+
+    <rect x="794" y="286" width="284" height="128" rx="10" fill="#FFFFFF" stroke="#C4B5FD" stroke-width="1.4"/>
+    <text x="808" y="307" font-family="Noto Sans SC, sans-serif" font-size="12.5" font-weight="700" fill="#5B21B6">Git Branch / Worktree: ako/e1-opt</text>
+    <text x="808" y="328" font-family="Noto Sans SC, sans-serif" font-size="11.2" fill="#334155">• E1-COMMUTE: Resize2d ↔ 1×1 Conv</text>
+    <text x="808" y="347" font-family="Noto Sans SC, sans-serif" font-size="11.2" fill="#334155">• E1-RMSNORM: 展开折叠 → rms_norm</text>
+    <text x="808" y="366" font-family="Noto Sans SC, sans-serif" font-size="11.2" fill="#334155">• E1-MIXED-FUSE: 跨 out_fq 同源合批</text>
+    <text x="808" y="387" font-family="Noto Sans SC, sans-serif" font-size="10.8" font-weight="700" fill="#6D28D9">硬门禁: min_cos ≥ 0.999 且不低于基线</text>
+    <text x="808" y="404" font-family="Noto Sans SC, sans-serif" font-size="10.8" font-weight="600" fill="#6D28D9">相对 E0 封板最优净收益 &gt; 2×noise</text>
+
+    <rect x="794" y="428" width="284" height="36" rx="8" fill="#5B21B6"/>
+    <text x="810" y="451" font-family="Noto Sans SC, sans-serif" font-size="12" font-weight="700" fill="#F5F3FF">主干 E0 零污染 · 独立导出 &lt;model&gt;__e1.sh</text>
+  </g>
+
+  <polyline points="560,204 560,228" fill="none" stroke="#2563EB" stroke-width="2.2" marker-end="url(#arrowBlue)"/>
+  <polyline points="744,356 772,356" fill="none" stroke="#7C3AED" stroke-width="2.2" marker-end="url(#arrowPurple)"/>
+  <polyline points="936,232 936,208" fill="none" stroke="#D97706" stroke-width="2.2" marker-end="url(#arrowAmber)"/>
+
+  <g filter="url(#cardShadow)">
+    <rect x="24" y="502" width="1072" height="94" rx="14" fill="url(#baseGrad)"/>
+    <rect x="44" y="520" width="198" height="58" rx="10" fill="#0EA5E9" fill-opacity="0.18" stroke="#38BDF8" stroke-width="1.2"/>
+    <text x="60" y="544" font-family="Noto Sans SC, sans-serif" font-size="13.5" font-weight="700" fill="#38BDF8">分析与实测底座</text>
+    <text x="60" y="566" font-family="Noto Sans SC, sans-serif" font-size="12" font-weight="600" fill="#E0F2FE">bpu-hwperf-analyzer</text>
+
+    <text x="266" y="538" font-family="Noto Sans SC, sans-serif" font-size="13" font-weight="700" fill="#F8FAFC">全真板实测（禁用 RemoteBPU） · 4 台 J6P / S6P 开发板统一安全调度</text>
+    <text x="266" y="560" font-family="Noto Sans SC, sans-serif" font-size="12" fill="#CBD5E1">• 10.64.61.147 / 10.68.6.101 / 10.64.61.25 (J6P 共享板 120s 空闲守卫) / 10.103.122.120 (S6P)</text>
+    <text x="266" y="580" font-family="Noto Sans SC, sans-serif" font-size="12" fill="#CBD5E1">• 实时 devfreq 主频采集 · 有效带宽 &amp; 双分母 TOPS · 1μs L1M/L2M 活区水位 + 5 类 DDR Spill · 四账合一 HTML</text>
+  </g>
+</svg>
