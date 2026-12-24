@@ -47,6 +47,7 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
+import kb_config as _kb_config  # noqa: E402
 import topology_fingerprint as tfp  # noqa: E402
 
 WEIGHT_MOD_PREFIX_JACCARD = 0.35
@@ -112,11 +113,14 @@ def _jaccard_set(a: Set[str], b: Set[str]) -> float:
 
 
 def mod_prefix_matches(prefix: str, raw_mods: Sequence[str], norm_mods: Optional[Set[str]] = None) -> Tuple[bool, str]:
-    """Check whether an HPC `prefix` hits any module path in the target `.bc`.
+    """Check whether an HPC `prefix` or `mod_contains` token hits any module path in the target `.bc`.
 
-    Checks exact raw prefix match first (`mod == prefix or mod.startswith(prefix + ".")`),
-    then falls back to normalized prefix match (`layers.0` <-> `layers.*`).
-    Returns `(hit, match_kind)` where `match_kind` is `"exact" | "normalized" | "none"`.
+    Checks:
+      1. Exact raw prefix match (`mod == prefix or mod.startswith(prefix + ".")`) -> `"exact"`
+      2. Normalized prefix match (`layers.0` <-> `layers.*`) -> `"normalized"`
+      3. Dotted segment containment (`"." + prefix in mod` or normalized equivalent, used by
+         `shared_nhwc_producers` `mod_contains` rules like `head.feat_quant.1.activation_post_process`) -> `"contains"`
+    Returns `(hit, match_kind)` where `match_kind` is `"exact" | "normalized" | "contains" | "none"`.
     """
     p = str(prefix or "").strip()
     if not p:
@@ -131,6 +135,15 @@ def mod_prefix_matches(prefix: str, raw_mods: Sequence[str], norm_mods: Optional
     for nm in norm_pool:
         if nm == norm_p or nm.startswith(norm_p_dot):
             return True, "normalized"
+    # Dotted segment containment for `mod_contains` rules (requires '.' boundary on the left)
+    dot_p = "." + p
+    for m in raw_mods:
+        if dot_p in m:
+            return True, "contains"
+    dot_norm_p = "." + norm_p
+    for nm in norm_pool:
+        if dot_norm_p in nm:
+            return True, "contains"
     return False, "none"
 
 
@@ -397,15 +410,18 @@ def _rank_candidates(scored: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 def match_bc_against_kb(
     bc_path: str,
-    kb_path: str,
+    kb_path: Optional[str] = None,
     march: str = "nash-p",
     allow_e1: bool = False,
     allow_mock: bool = False,
     current_toolchain_digest: Optional[str] = None,
     top_k: int = 5,
 ) -> Dict[str, Any]:
-    """Match a target QAT `.bc` against a multi-recipe KB (`index.json` or its directory)."""
-    kb_abs = os.path.abspath(os.path.expanduser(kb_path))
+    """Match a target QAT `.bc` against a multi-recipe KB (`index.json` or its directory).
+
+    When `kb_path` is None or `"auto"`, resolves the active global KB via `kb_config.resolve_kb_path()`.
+    """
+    kb_abs, kb_source = _kb_config.resolve_kb_path(kb_path, require_exists=True)
     index_path = os.path.join(kb_abs, "index.json") if os.path.isdir(kb_abs) else kb_abs
     if not os.path.isfile(index_path):
         raise FileNotFoundError(f"Recipe KB index.json not found: {index_path}")
@@ -459,6 +475,7 @@ def match_bc_against_kb(
         "bc_sha256": bc_sha,
         "kb_index_path": index_path,
         "kb_dir": kb_dir,
+        "kb_source": kb_source,
         "march": march,
         "allow_e1": allow_e1,
         "warm_start_threshold": WARM_START_THRESHOLD,
@@ -544,7 +561,7 @@ def _extract_nhwc_rule_mod(rule: Any) -> str:
     if isinstance(rule, str):
         return rule.strip()
     if isinstance(rule, dict):
-        for k in ("mod_prefix", "prefix", "producer_mod", "mod", "name"):
+        for k in ("mod_prefix", "prefix", "producer_mod", "mod_contains", "mod", "name"):
             v = rule.get(k)
             if isinstance(v, str) and v.strip():
                 return v.strip()
@@ -733,7 +750,7 @@ def load_and_prune_seed_recipe(
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Match a QAT .bc against a multi-recipe AKO knowledge base.")
     ap.add_argument("--bc", required=True, help="Target pre-convert QAT .bc path")
-    ap.add_argument("--kb", required=True, help="Path to recipes KB directory or index.json")
+    ap.add_argument("--kb", default=None, help="Path to recipes KB directory or index.json (default: auto-resolved global KB)")
     ap.add_argument("--march", default="nash-p", help="Target BPU march (default: nash-p)")
     ap.add_argument("--allow-e1", action="store_true", default=False, help="Include E1 recipes in matching")
     ap.add_argument("--allow-mock", action="store_true", default=False, help="Include mock recipes (offline tests only)")

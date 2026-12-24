@@ -588,6 +588,115 @@ class TestGateG35AndKbRoutingAndWarmStart(unittest.TestCase):
         self.assertIn("head.fpn.layers.0", added_prefixes)
         self.assertIn("backbone.stage2.layers.0", added_prefixes)
 
+    def test_global_kb_resolution_and_local_mirror_sync(self) -> None:
+        import kb_config as kbc
+
+        kb_canon = os.path.join(self.tmp, "oe_canon_kb")
+        ws_a, bc_a = self._make_accepted_ws(
+            "global_alpha",
+            _make_mock_bc_ir(),
+            cand_us=1750.0,
+        )
+        er.export_recipes([ws_a], out_dir=kb_canon, tier_filter="accepted", merge=True)
+
+        # Put a heavy sidecar .bc in canonical KB to verify sync skips it by default
+        heavy_bc = os.path.join(kb_canon, "assets", "global_alpha__e0", "converted_snapshot.bc")
+        with open(heavy_bc, "wb") as fh:
+            fh.write(b"FAKE_HEAVY_BC")
+
+        cfg_path = os.path.join(self.tmp, "ako_config.json")
+        kbc.save_ako_config({"recipe_kb": kb_canon}, config_path=cfg_path)
+
+        # 1. Config-based auto resolution
+        old_env = os.environ.pop("AKO_RECIPE_KB", None)
+        old_cfg_env = os.environ.get("AKO_CONFIG_PATH")
+        os.environ["AKO_CONFIG_PATH"] = cfg_path
+        try:
+            p, src = kbc.resolve_kb_path(None, require_exists=True)
+            self.assertEqual(p, os.path.abspath(kb_canon))
+            self.assertEqual(src, "config:~/.ako/config.json")
+
+            # match_bc_against_kb with kb_path=None automatically uses global KB
+            res = rm.match_bc_against_kb(bc_a, kb_path=None, march="nash-p")
+            self.assertEqual(res["decision"], "STRICT_REPRO")
+            self.assertEqual(res["kb_source"], "config:~/.ako/config.json")
+
+            # 2. AKO_RECIPE_KB env var overrides config.json
+            kb_mirror = os.path.join(self.tmp, "container_mirror_kb")
+            sync_rep = kbc.sync_local_mirror(kb_canon, kb_mirror, include_heavy_sidecars=False, delete_stale=True)
+            self.assertGreater(sync_rep["copied"], 0)
+            self.assertEqual(sync_rep["skipped_heavy"], 1)
+            self.assertFalse(os.path.exists(os.path.join(kb_mirror, "assets", "global_alpha__e0", "converted_snapshot.bc")))
+            self.assertEqual(
+                kbc.sha256_file(os.path.join(kb_canon, "index.json")),
+                kbc.sha256_file(os.path.join(kb_mirror, "index.json")),
+            )
+
+            os.environ["AKO_RECIPE_KB"] = kb_mirror
+            p2, src2 = kbc.resolve_kb_path("auto", require_exists=True)
+            self.assertEqual(p2, os.path.abspath(kb_mirror))
+            self.assertEqual(src2, "env:AKO_RECIPE_KB")
+        finally:
+            if old_env is not None:
+                os.environ["AKO_RECIPE_KB"] = old_env
+            else:
+                os.environ.pop("AKO_RECIPE_KB", None)
+            if old_cfg_env is not None:
+                os.environ["AKO_CONFIG_PATH"] = old_cfg_env
+            else:
+                os.environ.pop("AKO_CONFIG_PATH", None)
+
+    def test_auto_sync_to_global_kb_and_latest_round_tag_resolution(self) -> None:
+        import repro_runner as rr
+
+        ws_r2, _ = self._make_accepted_ws("multi_round_model", _make_mock_bc_ir(), cand_us=1600.0)
+        # Create an updated R2 commit + tag `ako-e0-sealed-r2` with lg=60
+        opts_p = os.path.join(ws_r2, "solution", "compile_opts.json")
+        opts = _read_json(opts_p)
+        opts["max_layer_group_size"] = 60
+        opts["note"] = "R2 winner"
+        with open(opts_p, "w", encoding="utf-8") as fh:
+            json.dump(opts, fh, indent=2)
+        subprocess.run(["git", "add", "solution/compile_opts.json"], cwd=ws_r2, check=True)
+        subprocess.run(["git", "commit", "-m", "feat: seal R2"], cwd=ws_r2, check=True)
+        subprocess.run(["git", "tag", "ako-e0-sealed-r2"], cwd=ws_r2, check=True)
+
+        # Latest sealed tag resolver must pick ako-e0-sealed-r2 over ako-e0-sealed
+        self.assertEqual(er._resolve_latest_e0_sealed_tag(ws_r2), "ako-e0-sealed-r2")
+
+        # Export to a project-local out-dir WITH bundled source .bc AND auto-sync into a separate global KB
+        proj_out = os.path.join(self.tmp, "project_recipes_r2")
+        global_kb = os.path.join(self.tmp, "shared_global_kb")
+        os.makedirs(global_kb, exist_ok=True)
+        with open(os.path.join(global_kb, "index.json"), "w", encoding="utf-8") as fh:
+            json.dump({"schema_version": er.INDEX_SCHEMA_VERSION, "total_recipes": 0, "recipes": []}, fh)
+
+        idx = er.export_recipes(
+            [ws_r2],
+            out_dir=proj_out,
+            tier_filter="accepted",
+            bundle_source_bc=True,
+            sync_global_kb=True,
+            global_kb_dir=global_kb,
+        )
+        self.assertIn("global_kb_sync", idx)
+        self.assertEqual(idx["global_kb_sync"]["synced_models"], ["multi_round_model__e0"])
+
+        # Project dir kept bundled .bc, whereas global KB stripped heavy .bc and re-sealed ASSET_MANIFEST cleanly!
+        proj_bc = os.path.join(proj_out, "assets", "multi_round_model__e0", "model_qat.bc")
+        glob_ad = os.path.join(global_kb, "assets", "multi_round_model__e0")
+        self.assertTrue(os.path.isfile(proj_bc))
+        self.assertFalse(os.path.exists(os.path.join(glob_ad, "model_qat.bc")))
+
+        ok_g2, errs_g2 = rr._verify_manifest(os.path.join(glob_ad, "ASSET_MANIFEST.sha256"), glob_ad)
+        self.assertTrue(ok_g2, f"Global KB Gate G2 manifest failed after heavy sidecar strip: {errs_g2}")
+
+        glob_rj = _read_json(os.path.join(glob_ad, "recipe_resolved.json"))
+        self.assertEqual(glob_rj["source_provenance"]["git_ref"], "ako-e0-sealed-r2")
+        self.assertIsNone(glob_rj["contract"]["input_bc_bundled"])
+        glob_opts = _read_json(os.path.join(glob_ad, "compile_opts.json"))
+        self.assertEqual(glob_opts.get("note"), "R2 winner")
+
 
 if __name__ == "__main__":
     unittest.main()

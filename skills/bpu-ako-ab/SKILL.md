@@ -172,27 +172,32 @@ python3 -I ~/.claude/skills/bpu-ako-ab/scripts/check_gates.py --workspace . --ti
 ```bash
 D=~/.claude/skills/bpu-ako-ab/scripts/ako_unified_driver.py
 
-# 导出已过门禁（accepted）的 E0（及可选 E1）自包含复现包，并可 --merge 增量合入多模型知识库 index.json：
+# 导出已过门禁（accepted）的 E0（及可选 E1）自包含复现包：
+# - 省略 --out-dir 时默认增量合并进全局共享 KB（AKO_RECIPE_KB -> ~/.ako/config.json -> OE-bucket）
+# - 即使显式指定项目目录 --out-dir ./deliverables/recipes，也会自动将通过门禁的非 mock 配方轻量合并反哺至全局 KB（除非传 --no-global-kb），并自动选择最新轮次封板 tag（ako-e0-sealed / ako-e0-r2-sealed / ako-e0-sealed-r2）
 python3 "$D" export-recipes \
   --workspace . \
   --e1-workspace ../<exp>_e1 \
-  --out-dir ./deliverables/recipes_kb \
   --tier accepted --merge
 
-# 面对任意新 .bc，自动匹配多模型配方知识库（硬过滤 march/tier/ACCEPTED/non-mock -> 4 层漏斗）：
+# 面对任意新 .bc，自动匹配全局共享多模型配方知识库（省略 --kb 自动解析全局 KB）：
 #   Tier 0 STRICT_REPRO (input_bc_sha256 命中)   -> 零 Agent 单编字节级复现
 #   Tier 1 RETRAIN_REPLAY (6 层拓扑指纹全等)      -> 零 Agent 单编同结构重训复现（Gate G3.5 PASS）
-#   Tier 2 WARM_START_AKO (4 维相似度 >= 0.60)    -> init_workspace.py --recipe-kb/--seed-recipe 热启动（Step 1 seed_replay + 拆解回退）
+#   Tier 2 WARM_START_AKO (4 维相似度 >= 0.60)    -> init_workspace.py --recipe-kb auto / --seed-recipe 热启动
 #   Tier 3 COLD_START_AKO (< 0.60)               -> 标准冷启动 AKO
-python3 "$D" match-recipe --bc /path/to/new_model_qat.bc --kb ./deliverables/recipes_kb --march nash-p
+python3 "$D" match-recipe --bc /path/to/new_model_qat.bc --march nash-p
+
+# 多端共享状态检查与轻量同步（容器 /workspace/ako_recipes_kb 镜像或本机 Mac ~/.ako/recipes_kb，默认跳过大体积 .bc/.hbm）：
+python3 "$D" sync-kb --status
+python3 "$D" sync-kb --direction pull
 
 # 脱离 Agent/Skills 目录一键复现（G1 宿主净化 + G2 清单自检 + G3 工具链指纹 + G3.5 拓扑防呆 + G4 输出 SHA 强校验）：
-./deliverables/recipes_kb/<model>__e0.sh ./out/model.hbm
+"$AKO_RECIPE_KB"/<model>__e0.sh ./out/model.hbm
 
 # 同结构重训（仅权重/min-max 变化）：单次编译直接复现（Gate G3.5 秒级核验拓扑与量化 Schema 放行；
 # 若结构或量化 Schema 漂移则 Fail-Fast exit 7 并提示走 --seed-recipe 热启动，可用 ALLOW_TOPOLOGY_DRIFT=1 显式覆写）：
 MODEL_BC=/path/to/model_retrain_qat.bc REF_HBM=/path/to/ref_retrain.hbm \
-  ./deliverables/recipes_kb/<model>__e0.sh ./out/model_retrain.hbm
+  "$AKO_RECIPE_KB"/<model>__e0.sh ./out/model_retrain.hbm
 ```
 
 3. **收敛终验与双 HTML 互链交付**（详见 [`references/report-writing-guide.md`](references/report-writing-guide.md)）：
@@ -235,7 +240,8 @@ python3 ~/.claude/skills/bpu-ako-ab/scripts/ako_unified_driver.py report \
 | `references/report-writing-guide.md` | 撰写最终交付物 B（8 章节总报告）、跨版本双口径拆账、负向复盘与 Playwright/HTTP 200 验收时 |
 | `references/aidi-setup.md` | 配置 AIDI 开发机 venv、4 板公钥与 `aidi-inf-cli` 远程批量编译时 |
 | `scripts/summarize_opportunities.py` | 外层循环自动识别 4 类瓶颈机会（含 TAE gap ≥30 us 聚类）并生成 `state/opportunities_r<N>.json` 与 Markdown 表 |
-| `scripts/ako_unified_driver.py` | 统一驱动：`triage`（外层机会识别）、`plan-qat-bc`（生成 E0/E1 队列，支持 `--seed-recipe` 热启动）、`apply-step`、`init-e1-branch`、`match-recipe`（多模型 KB 4 层路由）、`export-recipes`（零 Agent 导出与 `--merge`）、`report`（双 HTML 报告） |
+| `scripts/ako_unified_driver.py` | 统一驱动：`triage`（外层机会识别）、`plan-qat-bc`（生成 E0/E1 队列，支持 `--seed-recipe` 热启动）、`apply-step`、`init-e1-branch`、`match-recipe`（多模型 KB 4 层路由）、`export-recipes`（零 Agent 导出与 `--merge`）、`sync-kb`（多端共享状态与同步）、`report`（双 HTML 报告） |
+| `scripts/kb_config.py` | 全局共享知识库解析器与多端同步引擎：按 `CLI > AKO_RECIPE_KB > ~/.ako/config.json > OE-bucket > /workspace/ako_recipes_kb > ~/.ako/recipes_kb` 自动定位，支持本地镜像与 `ssh tar` 拉推同步 |
 | `scripts/export_recipes.py` | 零 Agent 确定性配方导出器：门禁准入校验（`accepted`）、写入 6 层 `topology_fingerprint` 与紧凑 KB `signature`、支持 `--merge` 增量建库、冻结 `_shared_runtime/` |
 | `scripts/repro_runner.py` | 零外部依赖复现执行器（打包至 `assets/_shared_runtime/`）：实现 G2 清单自检、G3 工具链指纹（exit 5）、G3.5 6 层拓扑与量化 Schema 防呆（exit 7）、G4 输出 SHA 强校验（exit 6）与 G5 覆盖重验回执 |
 | `scripts/topology_fingerprint.py` | 零外部依赖 6 层 MLIR 拓扑与量化 Schema 指纹 + 紧凑 KB 结构签名提取器（区分权重/校准值变化 vs 结构/量化 Schema 漂移；冻结进 `_shared_runtime/`） |

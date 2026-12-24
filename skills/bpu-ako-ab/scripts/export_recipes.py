@@ -37,6 +37,7 @@ if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
 import check_gates as cg  # noqa: E402
+import kb_config as _kb_config  # noqa: E402
 import toolchain_probe as tp  # noqa: E402
 import topology_fingerprint as tfp  # noqa: E402
 
@@ -104,6 +105,38 @@ def _git_show_text(ws: str, git_ref: str, rel_path: str) -> Optional[str]:
 
 def _git_ref_exists(ws: str, ref: str) -> bool:
     return _git_output(ws, ["rev-parse", "--verify", "--quiet", ref]) is not None
+
+
+def _resolve_latest_e0_sealed_tag(ws: str) -> Optional[str]:
+    """Resolve the newest E0 sealed tag in `ws` (handles multi-round tags like
+    `ako-e0-sealed`, `ako-e0-r2-sealed`, `ako-e0-sealed-r2`, `ako-e0-r3-sealed`).
+
+    Prefers highest round number `rN` (with `ako-e0-sealed` treated as round 1),
+    breaking ties by committer timestamp descending.
+    """
+    out = _git_output(
+        ws,
+        ["for-each-ref", "--format=%(refname:short)\t%(creatordate:unix)", "refs/tags/ako-e0-*"],
+    )
+    if not out:
+        return "ako-e0-sealed" if _git_ref_exists(ws, "ako-e0-sealed") else None
+
+    cands: List[Tuple[int, int, str]] = []
+    for line in out.splitlines():
+        parts = line.strip().split("\t")
+        if not parts or not parts[0]:
+            continue
+        tag = parts[0]
+        if "sealed" not in tag:
+            continue
+        ts = int(parts[1]) if (len(parts) > 1 and parts[1].isdigit()) else 0
+        m = re.search(r"(?:^|[-_])r(\d+)(?:[-_]|$)", tag, flags=re.IGNORECASE)
+        rnd = int(m.group(1)) if m else 1
+        cands.append((rnd, ts, tag))
+    if not cands:
+        return "ako-e0-sealed" if _git_ref_exists(ws, "ako-e0-sealed") else None
+    cands.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+    return cands[0][2]
 
 
 def _parse_build_path_from_result(result_txt: str) -> Optional[str]:
@@ -348,6 +381,16 @@ def _find_build_json(ws: str, cand_row: Optional[Dict[str, Any]]) -> Tuple[Dict[
         if bdir:
             if not os.path.isabs(bdir):
                 bdir = os.path.join(ws, bdir)
+            if os.path.isfile(bdir) and bdir.endswith(".hbm"):
+                # AIDI queue layout: build=<dir>/<stem>.hbm alongside <stem>_meta.json
+                stem_base = bdir[:-4]
+                meta_j = f"{stem_base}_meta.json"
+                rec: Dict[str, Any] = {"hbm": bdir}
+                if os.path.isfile(meta_j):
+                    meta = _read_json(meta_j)
+                    rec.update(meta)
+                    rec["hbm"] = bdir
+                return rec, os.path.dirname(bdir)
             bj = os.path.join(bdir, "build.json")
             if os.path.isfile(bj):
                 return _read_json(bj), bdir
@@ -584,8 +627,10 @@ def export_one_tier(
     asset_abs_dir = os.path.join(out_abs, "assets", stem)
     os.makedirs(asset_abs_dir, exist_ok=True)
 
-    # Write solution configs into asset_abs_dir
+    # Write solution configs into asset_abs_dir (strip workspace-only prebuilt_hbm shortcut)
     compile_opts = json.loads(sol_files.get("solution/compile_opts.json") or "{}")
+    if "prebuilt_hbm" in compile_opts:
+        compile_opts = {k: v for k, v in compile_opts.items() if k != "prebuilt_hbm"}
     with open(os.path.join(asset_abs_dir, "compile_opts.json"), "w", encoding="utf-8") as fh:
         json.dump(compile_opts, fh, indent=2, ensure_ascii=False)
 
@@ -674,7 +719,7 @@ def export_one_tier(
 
     # Resolve source QAT .bc & reference .hbm (prefer durable original path over ephemeral workspace copy!)
     ws_staged_bc = os.path.join(ws_abs, "shared", "qat_source", "model_qat.bc")
-    origin_bc = plan.get("source_qat_bc_origin")
+    origin_bc = plan.get("source_qat_bc_origin") or plan.get("qat_bc_origin")
     src_bc = build_json.get("input_bc") or ws_staged_bc
     if origin_bc and os.path.isfile(origin_bc):
         # Prefer durable origin path when its SHA matches staged workspace copy (survives workspace cleanup!)
@@ -689,7 +734,7 @@ def export_one_tier(
         bundled_bc_rel = f"{asset_rel_dir}/model_qat.bc"
 
     ws_staged_ref = os.path.join(ws_abs, "shared", "qat_source", "ref_deploy.hbm")
-    origin_ref = plan.get("source_ref_hbm_origin")
+    origin_ref = plan.get("source_ref_hbm_origin") or plan.get("ref_contract_hbm_origin")
     ref_hbm = build_json.get("ref_hbm") or ws_staged_ref
     if origin_ref and os.path.isfile(origin_ref):
         staged_ref_sha = build_json.get("ref_hbm_sha256") or (sha256_file(ws_staged_ref) if os.path.isfile(ws_staged_ref) else None)
@@ -762,7 +807,7 @@ def export_one_tier(
             if rule.strip() not in shared_nhwc_rules:
                 shared_nhwc_rules.append(rule.strip())
         elif isinstance(rule, dict):
-            for rk in ("mod_prefix", "prefix", "producer_mod", "mod", "name"):
+            for rk in ("mod_prefix", "prefix", "producer_mod", "mod_contains", "mod", "name"):
                 rv = rule.get(rk)
                 if isinstance(rv, str) and rv.strip():
                     if rv.strip() not in shared_nhwc_rules:
@@ -888,6 +933,188 @@ def export_one_tier(
     }
 
 
+def _write_json_safe(path: str, payload: Dict[str, Any]) -> None:
+    """Write JSON cleanly, avoiding `rename`/`unlink` on JuiceFS/object-bucket mounts
+    (where `/horizon-bucket/` may block delete/rename with EACCES while permitting direct overwrite)."""
+    serialized = json.dumps(payload, indent=2, ensure_ascii=False)
+    abs_p = os.path.abspath(path)
+    if abs_p.startswith("/horizon-bucket/"):
+        with open(abs_p, "w", encoding="utf-8") as fh:
+            fh.write(serialized)
+        return
+    tmp_path = f"{abs_p}.tmp.{os.getpid()}"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            fh.write(serialized)
+        os.replace(tmp_path, abs_p)
+    except OSError:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        with open(abs_p, "w", encoding="utf-8") as fh:
+            fh.write(serialized)
+
+
+def _merge_index_entries(
+    existing_recipes: Sequence[Dict[str, Any]],
+    new_recipes: Sequence[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    merged_map: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    order_keys: List[Tuple[str, str]] = []
+    for old_e in existing_recipes:
+        key = (str(old_e.get("model_id") or ""), str(old_e.get("tier") or ""))
+        if key not in merged_map:
+            order_keys.append(key)
+        merged_map[key] = old_e
+    for new_e in new_recipes:
+        key = (str(new_e.get("model_id") or ""), str(new_e.get("tier") or ""))
+        if key not in merged_map:
+            order_keys.append(key)
+        merged_map[key] = new_e
+    return [merged_map[k] for k in order_keys]
+
+
+def _sync_accepted_entries_to_global_kb(
+    src_out_dir: str,
+    exported_entries: Sequence[Dict[str, Any]],
+    *,
+    global_kb_dir: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Mirror newly exported ACCEPTED, non-mock recipes from a project-local `src_out_dir`
+    into the canonical shared global KB (`index.json` + `<stem>.{yaml,sh}` + lightweight `assets/`).
+
+    Safety gates:
+      - Never pollutes the global KB with `UNVERIFIED_DRAFT`, `mock=True`, or recipes without a real
+        `topology_sha256` (so offline unit tests with dummy `.bc` bytes cannot pollute production KB).
+      - Skips heavy `.bc`/`.hbm` sidecars when syncing to the shared global KB.
+      - Updates `<global_kb_dir>/index.json` atomically via `os.replace()`.
+    """
+    # Safety guard:
+    #   1. Only ACCEPTED, non-mock recipes are eligible.
+    #   2. Unless an explicit `global_kb_dir` was given (e.g. unit test targeting a temp KB),
+    #      require a real `hbdk4_version` (blocks offline tests running without hbdk4, incl. PyTorch mocks),
+    #      require `topology_sha256` for `qat_bc`, and reject synthetic mock-BC JSON (`__ako_mock_bc_ir__`).
+    eligible = []
+    for e in exported_entries:
+        if str(e.get("acceptance_status") or "") != "ACCEPTED" or bool(e.get("mock", False)):
+            continue
+        if str(e.get("backend") or "qat_bc") == "qat_bc" and not e.get("topology_sha256"):
+            continue
+        if not global_kb_dir:
+            if not e.get("hbdk4_version"):
+                continue
+            rj_p = os.path.join(os.path.abspath(src_out_dir), str(e.get("asset_dir") or ""), "recipe_resolved.json")
+            rj = _read_json(rj_p)
+            src_bc = (rj.get("contract") or {}).get("input_bc_default")
+            if src_bc and os.path.isfile(src_bc):
+                try:
+                    with open(src_bc, "rb") as fh:
+                        head = fh.read(64)
+                    if b"__ako_mock_bc_ir__" in head:
+                        continue
+                except OSError:
+                    pass
+        eligible.append(e)
+    if not eligible:
+        return None
+
+    kb_dir, kb_src = _kb_config.resolve_kb_path(global_kb_dir, require_exists=False)
+    src_abs = os.path.abspath(src_out_dir)
+    kb_abs = os.path.abspath(kb_dir)
+    if src_abs == kb_abs:
+        return None
+
+    # Only auto-sync into an existing writable global KB (or when explicit global_kb_dir was given)
+    if not global_kb_dir and not os.path.isfile(os.path.join(kb_abs, "index.json")):
+        return None
+
+    os.makedirs(os.path.join(kb_abs, "assets"), exist_ok=True)
+
+    # Sync _shared_runtime/ first
+    src_rt = os.path.join(src_abs, "assets", "_shared_runtime")
+    dst_rt = os.path.join(kb_abs, "assets", "_shared_runtime")
+    if os.path.isdir(src_rt):
+        _kb_config.sync_local_mirror(src_rt, dst_rt, include_heavy_sidecars=False, delete_stale=False)
+
+    # Copy each eligible recipe's yaml, sh, and lightweight asset dir (skipping heavy .bc/.hbm)
+    for e in eligible:
+        for fn_key in ("yaml_path", "script_path"):
+            fn = e.get(fn_key)
+            if fn:
+                s_f = os.path.join(src_abs, fn)
+                if os.path.isfile(s_f):
+                    shutil.copy2(s_f, os.path.join(kb_abs, fn))
+        asset_rel = e.get("asset_dir")
+        if asset_rel:
+            s_ad = os.path.join(src_abs, asset_rel)
+            d_ad = os.path.join(kb_abs, asset_rel)
+            if os.path.isdir(s_ad):
+                rep_m = _kb_config.sync_local_mirror(s_ad, d_ad, include_heavy_sidecars=False, delete_stale=True)
+                if rep_m.get("skipped_heavy", 0) > 0:
+                    # Heavy sidecars (.bc/.hbm) were intentionally omitted from the shared KB mirror;
+                    # strip bundled sidecar refs in recipe_resolved.json and re-seal ASSET_MANIFEST.sha256
+                    # so Gate G2 remains 100% PASS in the shared KB.
+                    rj_path = os.path.join(d_ad, "recipe_resolved.json")
+                    if os.path.isfile(rj_path):
+                        rj = _read_json(rj_path)
+                        ctr = rj.get("contract")
+                        if isinstance(ctr, dict):
+                            ctr["input_bc_bundled"] = None
+                            ctr["ref_hbm_bundled"] = None
+                        pip = rj.get("pipeline")
+                        if isinstance(pip, dict):
+                            pip["converted_snapshot_bc"] = None
+                        with open(rj_path, "w", encoding="utf-8") as fh:
+                            json.dump(rj, fh, indent=2, ensure_ascii=False)
+                        yaml_fn = e.get("yaml_path")
+                        if yaml_fn:
+                            with open(os.path.join(kb_abs, yaml_fn), "w", encoding="utf-8") as fh:
+                                fh.write(_to_yaml(rj) + "\n")
+                    _write_sha_manifest(d_ad, "ASSET_MANIFEST.sha256")
+
+    # Merge into global index.json atomically
+    idx_path = os.path.join(kb_abs, "index.json")
+    prev_doc = _read_json(idx_path) if os.path.isfile(idx_path) else {}
+    final_entries = _merge_index_entries(prev_doc.get("recipes") or [], eligible)
+    tiers_summary: Dict[str, int] = {"e0": 0, "e1": 0}
+    for e in final_entries:
+        t = str(e.get("tier") or "e0")
+        tiers_summary[t] = tiers_summary.get(t, 0) + 1
+
+    idx_doc = {
+        "schema_version": INDEX_SCHEMA_VERSION,
+        "exported_at_utc": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "out_dir": kb_abs,
+        "total_recipes": len(final_entries),
+        "tiers_summary": tiers_summary,
+        "recipes": final_entries,
+    }
+    _write_json_safe(idx_path, idx_doc)
+
+    # If host also configures a container mirror (e.g. rtx5090 -> /workspace/ako_recipes_kb), keep it fresh
+    cfg = _kb_config.load_ako_config()
+    mirror_dir = str(cfg.get("container_mirror_kb") or "").strip()
+    mirror_synced = False
+    if mirror_dir and os.path.isdir(os.path.dirname(os.path.abspath(os.path.expanduser(mirror_dir)))):
+        if os.path.abspath(os.path.expanduser(mirror_dir)) != kb_abs:
+            try:
+                _kb_config.sync_local_mirror(kb_abs, mirror_dir, include_heavy_sidecars=False, delete_stale=True)
+                mirror_synced = True
+            except OSError:
+                pass
+
+    return {
+        "global_kb_dir": kb_abs,
+        "kb_source": kb_src,
+        "synced_count": len(eligible),
+        "synced_models": [f"{e['model_id']}__{e['tier']}" for e in eligible],
+        "total_global_recipes": len(final_entries),
+        "container_mirror_synced": mirror_synced,
+    }
+
+
 def export_recipes(
     workspaces: Sequence[str],
     out_dir: str,
@@ -900,6 +1127,8 @@ def export_recipes(
     bundle_converted_bc: bool = False,
     oe_source_uri: Optional[str] = None,
     merge: bool = False,
+    sync_global_kb: bool = True,
+    global_kb_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Export one or more AKO workspaces (E0 trunk + optional E1 branch/worktree) and write `index.json`.
 
@@ -914,10 +1143,8 @@ def export_recipes(
         if not os.path.isdir(ws_abs):
             raise FileNotFoundError(f"Workspace directory not found: {ws_abs}")
 
-        # Determine E0 git ref: explicit --e0-ref -> tag ako-e0-sealed -> working tree
-        eff_e0_ref = e0_ref
-        if not eff_e0_ref and _git_ref_exists(ws_abs, "ako-e0-sealed"):
-            eff_e0_ref = "ako-e0-sealed"
+        # Determine E0 git ref: explicit --e0-ref -> newest ako-e0-*sealed* tag -> working tree
+        eff_e0_ref = e0_ref or _resolve_latest_e0_sealed_tag(ws_abs)
 
         want_e0 = tier_filter in ("accepted", "all", "e0")
         want_e1 = tier_filter in ("accepted", "all", "e1")
@@ -984,19 +1211,7 @@ def export_recipes(
     final_entries: List[Dict[str, Any]] = list(entries)
     if merge and os.path.isfile(index_path):
         prev_doc = _read_json(index_path)
-        merged_map: Dict[Tuple[str, str], Dict[str, Any]] = {}
-        order_keys: List[Tuple[str, str]] = []
-        for old_e in (prev_doc.get("recipes") or []):
-            key = (str(old_e.get("model_id") or ""), str(old_e.get("tier") or ""))
-            if key not in merged_map:
-                order_keys.append(key)
-            merged_map[key] = old_e
-        for new_e in entries:
-            key = (str(new_e.get("model_id") or ""), str(new_e.get("tier") or ""))
-            if key not in merged_map:
-                order_keys.append(key)
-            merged_map[key] = new_e
-        final_entries = [merged_map[k] for k in order_keys]
+        final_entries = _merge_index_entries(prev_doc.get("recipes") or [], entries)
 
     tiers_summary: Dict[str, int] = {"e0": 0, "e1": 0}
     for e in final_entries:
@@ -1011,8 +1226,33 @@ def export_recipes(
         "tiers_summary": tiers_summary,
         "recipes": final_entries,
     }
-    with open(index_path, "w", encoding="utf-8") as fh:
-        json.dump(index_doc, fh, indent=2, ensure_ascii=False)
+    _write_json_safe(index_path, index_doc)
+
+    if sync_global_kb and not allow_mock:
+        try:
+            g_rep = _sync_accepted_entries_to_global_kb(
+                src_out_dir=out_dir,
+                exported_entries=entries,
+                global_kb_dir=global_kb_dir,
+            )
+            if g_rep:
+                index_doc["global_kb_sync"] = g_rep
+            else:
+                # If exporting directly into the canonical global KB on a host with a container mirror, refresh mirror too
+                cfg = _kb_config.load_ako_config()
+                mirror_dir = str(cfg.get("container_mirror_kb") or "").strip()
+                canon_dir = str(cfg.get("canonical_oe_kb") or cfg.get("recipe_kb") or "").strip()
+                if (
+                    mirror_dir
+                    and canon_dir
+                    and os.path.abspath(out_dir) == os.path.abspath(os.path.expanduser(canon_dir))
+                    and os.path.abspath(os.path.expanduser(mirror_dir)) != os.path.abspath(out_dir)
+                ):
+                    _kb_config.sync_local_mirror(out_dir, mirror_dir, include_heavy_sidecars=False, delete_stale=True)
+                    index_doc["container_mirror_synced"] = os.path.abspath(os.path.expanduser(mirror_dir))
+        except Exception as exc:
+            print(f"[WARN] Auto-sync to global KB skipped ({exc})", file=sys.stderr)
+
     return index_doc
 
 
@@ -1024,7 +1264,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--workspaces", default=None, help="Comma-separated list of AKO workspaces for batch export")
     ap.add_argument("--e1-workspace", default=None, help="Optional separate E1 worktree directory (ako/e1-opt)")
     ap.add_argument("--e0-ref", default=None, help="Optional explicit Git ref for E0 solution snapshot (default: ako-e0-sealed if present)")
-    ap.add_argument("--out-dir", required=True, help="Output directory for self-contained recipes package")
+    ap.add_argument(
+        "--out-dir",
+        default=None,
+        help="Output directory for self-contained recipes package (default: auto-resolved global KB when omitted or 'auto')",
+    )
     ap.add_argument(
         "--tier",
         choices=("accepted", "e0", "e1", "all"),
@@ -1042,6 +1286,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Incrementally merge exported recipes into existing <out-dir>/index.json knowledge base (upsert by model_id+tier)",
     )
+    ap.add_argument(
+        "--no-global-kb",
+        action="store_true",
+        default=False,
+        help="Do not automatically merge newly exported ACCEPTED non-mock recipes into the shared global KB",
+    )
     return ap
 
 
@@ -1055,9 +1305,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not ws_list:
         raise SystemExit("Provide --workspace <dir> or --workspaces <dir1,dir2,...>")
 
+    eff_out_dir, kb_src = _kb_config.resolve_kb_path(args.out_dir, require_exists=False)
+    eff_merge = bool(args.merge)
+    if not args.out_dir or str(args.out_dir).strip().lower() == "auto":
+        print(f"[KB] Resolved global KB output dir ({kb_src}): {eff_out_dir}", file=sys.stderr)
+        eff_merge = True
+
     idx = export_recipes(
         workspaces=ws_list,
-        out_dir=args.out_dir,
+        out_dir=eff_out_dir,
         e1_workspace=args.e1_workspace,
         e0_ref=args.e0_ref,
         tier_filter=args.tier,
@@ -1066,17 +1322,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         bundle_ref_hbm=args.bundle_ref_hbm,
         bundle_converted_bc=args.bundle_converted_bc,
         oe_source_uri=args.oe_source_uri,
-        merge=args.merge,
+        merge=eff_merge,
+        sync_global_kb=not bool(args.no_global_kb),
     )
     print(
         f"Exported {idx['total_recipes']} recipe(s) {idx['tiers_summary']} -> "
-        f"{os.path.join(os.path.abspath(args.out_dir), 'index.json')}"
+        f"{os.path.join(os.path.abspath(eff_out_dir), 'index.json')}"
     )
     for rec in idx["recipes"]:
         print(
             f"  - {rec['script_path']}  tier={rec['tier']}  status={rec['acceptance_status']}  "
             f"hbdk4={rec.get('hbdk4_version')}  sha={str(rec.get('expected_hbm_sha256') or 'na')[:12]}"
         )
+    if idx.get("global_kb_sync"):
+        gs = idx["global_kb_sync"]
+        print(
+            f"[KB AUTO-SYNC] Merged {gs['synced_count']} accepted recipe(s) {gs['synced_models']} -> "
+            f"{gs['global_kb_dir']} (total={gs['total_global_recipes']}, container_mirror={gs['container_mirror_synced']})"
+        )
+    elif idx.get("container_mirror_synced"):
+        print(f"[KB AUTO-SYNC] Refreshed container mirror -> {idx['container_mirror_synced']}")
     return 0
 
 

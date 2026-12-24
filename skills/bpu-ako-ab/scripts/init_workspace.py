@@ -537,7 +537,7 @@ def main():
     ap.add_argument("--seed-recipe", default=None,
                     help="optional exported recipe (recipe_resolved.json / <model>__<tier>.yaml / asset dir) to warm-start qat_bc AKO")
     ap.add_argument("--recipe-kb", default=None,
-                    help="optional multi-recipe KB directory or index.json; auto-matches best seed recipe for --qat-bc")
+                    help="optional multi-recipe KB directory, index.json, or 'auto' (resolves AKO_RECIPE_KB / ~/.ako/config.json / global OE-bucket KB)")
     ap.add_argument("--allow-e1-seed", action="store_true", default=False,
                     help="allow selecting/loading an E1 recipe as warm-start seed (default: E0 only)")
     ap.add_argument("--allow-mock-seed", action="store_true", default=False,

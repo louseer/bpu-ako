@@ -36,6 +36,7 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
+import kb_config as _kb_config  # noqa: E402
 import recipe_matcher as _recipe_matcher  # noqa: E402
 import toolchain_probe as _toolchain_probe  # noqa: E402
 
@@ -1024,10 +1025,14 @@ def cmd_triage(args: argparse.Namespace) -> None:
 def cmd_export_recipes(args: argparse.Namespace) -> None:
     """Export zero-agent deterministic HBM reproduction recipes (`export_recipes.py`)."""
     export_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "export_recipes.py")
+    is_auto_global = not args.out_dir or str(args.out_dir).strip().lower() == "auto"
+    eff_out_dir, kb_src = _kb_config.resolve_kb_path(args.out_dir, require_exists=False)
+    if is_auto_global:
+        print(f"[KB] Using global KB ({kb_src}): {eff_out_dir}", file=sys.stderr)
     cmd = [
         sys.executable,
         export_py,
-        "--out-dir", os.path.abspath(args.out_dir),
+        "--out-dir", eff_out_dir,
         "--tier", args.tier,
     ]
     if args.workspace and not args.workspaces:
@@ -1048,8 +1053,10 @@ def cmd_export_recipes(args: argparse.Namespace) -> None:
         cmd.append("--bundle-converted-bc")
     if args.oe_source_uri:
         cmd.extend(["--oe-source-uri", args.oe_source_uri])
-    if getattr(args, "merge", False):
+    if getattr(args, "merge", False) or is_auto_global:
         cmd.append("--merge")
+    if getattr(args, "no_global_kb", False):
+        cmd.append("--no-global-kb")
     subprocess.run(cmd, check=True)
 
 
@@ -1076,6 +1083,41 @@ def cmd_match_recipe(args: argparse.Namespace) -> None:
         with open(args.out_json, "w", encoding="utf-8") as fh:
             fh.write(txt + "\n")
     print(txt)
+
+
+def cmd_sync_kb(args: argparse.Namespace) -> None:
+    """Synchronize the global AKO Recipe KB across OE-bucket, Docker container mirror, and local Mac."""
+    if args.show_status:
+        kb_path, kb_src = _kb_config.resolve_kb_path(args.local_dir, require_exists=False)
+        idx_p = os.path.join(kb_path, "index.json") if os.path.isdir(kb_path) else kb_path
+        idx_exists = os.path.isfile(idx_p)
+        idx_sha = _kb_config.sha256_file(idx_p) if idx_exists else None
+        total = None
+        models: List[str] = []
+        if idx_exists:
+            doc = json.load(open(idx_p, encoding="utf-8"))
+            total = doc.get("total_recipes")
+            models = [f"{r.get('model_id')}__{r.get('tier')}" for r in (doc.get("recipes") or [])]
+        print(json.dumps({
+            "resolved_kb": kb_path,
+            "source": kb_src,
+            "index_exists": idx_exists,
+            "index_sha256": idx_sha,
+            "total_recipes": total,
+            "recipes": models,
+            "oe_bucket_mounted": os.path.isdir("/horizon-bucket/OE-bucket"),
+            "config": _kb_config.load_ako_config(),
+        }, indent=2, ensure_ascii=False))
+        return
+
+    res = _kb_config.sync_kb(
+        direction=args.direction,
+        local_dir=args.local_dir,
+        canonical_dir=args.canonical_dir,
+        remote_host=args.remote_host,
+        include_heavy_sidecars=bool(args.include_heavy),
+    )
+    print(json.dumps(res, indent=2, ensure_ascii=False))
 
 
 def run_self_test() -> None:
@@ -1245,7 +1287,11 @@ def main() -> None:
     p_exp.add_argument("--workspaces", default=None, help="Comma-separated list of AKO workspaces for batch export")
     p_exp.add_argument("--e1-workspace", default=None, help="Optional `ako/e1-opt` branch worktree directory")
     p_exp.add_argument("--e0-ref", default=None, help="Optional Git ref for E0 solution snapshot (default: ako-e0-sealed)")
-    p_exp.add_argument("--out-dir", required=True, help="Output directory for self-contained recipes package")
+    p_exp.add_argument(
+        "--out-dir",
+        default=None,
+        help="Output directory for self-contained recipes package (default: auto-resolved global KB when omitted or 'auto')",
+    )
     p_exp.add_argument("--tier", choices=("accepted", "e0", "e1", "all"), default="accepted")
     p_exp.add_argument("--allow-mock", action="store_true", default=False)
     p_exp.add_argument("--bundle-source-bc", action="store_true", default=False)
@@ -1258,6 +1304,12 @@ def main() -> None:
         default=False,
         help="Incrementally merge exported recipes into existing <out-dir>/index.json knowledge base",
     )
+    p_exp.add_argument(
+        "--no-global-kb",
+        action="store_true",
+        default=False,
+        help="Skip automatic mirror-merge of ACCEPTED non-mock recipes into the shared global KB",
+    )
     p_exp.set_defaults(func=cmd_export_recipes)
 
     p_match = sub.add_parser(
@@ -1265,7 +1317,11 @@ def main() -> None:
         help="Match a pre-convert QAT .bc against a multi-recipe KB (4-tier routing: STRICT_REPRO / RETRAIN_REPLAY / WARM_START_AKO / COLD_START_AKO)",
     )
     p_match.add_argument("--bc", required=True, help="Target pre-convert QAT .bc path")
-    p_match.add_argument("--kb", required=True, help="Multi-recipe KB directory or index.json path")
+    p_match.add_argument(
+        "--kb",
+        default=None,
+        help="Multi-recipe KB directory or index.json path (default: auto-resolved global KB via AKO_RECIPE_KB / ~/.ako/config.json)",
+    )
     p_match.add_argument("--march", default="nash-p", help="Target BPU march (default: nash-p)")
     p_match.add_argument("--allow-e1", action="store_true", default=False, help="Allow matching E1 recipes")
     p_match.add_argument("--allow-mock", action="store_true", default=False, help="Offline test only: include mock recipes")
@@ -1273,6 +1329,18 @@ def main() -> None:
     p_match.add_argument("--top-k", type=int, default=5, help="Number of ranked candidates to return")
     p_match.add_argument("--out-json", default=None, help="Optional JSON report path")
     p_match.set_defaults(func=cmd_match_recipe)
+
+    p_sync = sub.add_parser(
+        "sync-kb",
+        help="Inspect or synchronize the shared global AKO Recipe KB across OE-bucket, Docker container mirror, and local Mac",
+    )
+    p_sync.add_argument("--direction", choices=("pull", "push"), default="pull", help="Sync direction: pull from OE-bucket (default) or push to OE-bucket")
+    p_sync.add_argument("--local-dir", default=None, help="Optional local mirror directory override")
+    p_sync.add_argument("--canonical-dir", default=None, help="Optional canonical OE-bucket KB directory override")
+    p_sync.add_argument("--remote-host", default=None, help="SSH host for Mac/offline sync (default: from ~/.ako/config.json or rtx5090)")
+    p_sync.add_argument("--include-heavy", action="store_true", default=False, help="Also sync large .bc/.hbm sidecars (default: skip to keep mirrors lightweight)")
+    p_sync.add_argument("--status", dest="show_status", action="store_true", default=False, help="Print resolved global KB status & recipe list without syncing")
+    p_sync.set_defaults(func=cmd_sync_kb)
 
     args = ap.parse_args()
     args.func(args)
