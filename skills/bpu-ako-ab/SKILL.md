@@ -1,11 +1,11 @@
 ---
 name: bpu-ako-ab
-description: 'BPU 性能分析与优化总入口（AKO，v3.0 两层循环 + 四组件解耦）：拿到模型（PyTorch 源码或 pre-convert QAT `.bc` / `.hbm`）要做性能分析并优化时从本 skill 启动。按「阶段 0 准备与方法先行 → 阶段 1 建立基线 → 外层循环（R 轮）四类瓶颈识别机会（TAE-idle / TAE-efficiency / memory-occupancy / pipeline）→ 内层循环按 a(PyTorch 等价)/b(编译选项)/c(HpcContext)/d(pre-convert BC 等价)/e(切片先验→整图回填) 单变量逐层尝试 → 轮末汇报总收益并询问是否开启 R+1 轮」推进；坚持 Phase-1 高优 E0 主干封板（0-byte Bit-Exact，3-Seed 101/202/303）→ Phase-2 独立 `ako/e1-opt` 分支 E1（`min_cos>=0.999` 且不低于基线）、严禁碰 post-convert `.bc`、默认锁死 Baseline L2M 与单点 `lg=60`、以及开工即建飞书进度文档的阶段汇报纪律。正交编排 `bpu-qat-bc-equiv-opt`（d 层）、`bpu-qat-bc-hpc-opt`（c/b 层）与 `bpu-hwperf-analyzer`（4 板测速/ACU 水位/All-in-One HTML）。触发词：AKO、AKO4ALL、深度优化循环、BPU 性能分析与优化、瓶颈分析、优化机会、TAE 闲置、有效 TOPS、L1M/L2M 占用、E0/E1 分级优化、QAT bc 等价变换、HpcContext、切片优化、上板延迟迭代。只做快速初筛走 `hb-analyzer-performance`；只做上板测速与剖析走 `bpu-hwperf-analyzer`。'
+description: 'BPU 性能分析与优化总入口（AKO，v3.1 两层循环 + 四组件解耦 + 全局多模型配方 KB / Gate G3.5）：拿到模型（PyTorch 源码或 pre-convert QAT `.bc` / `.hbm`）要做性能分析并优化时从本 skill 启动。按「阶段 0 准备与方法先行（支持全局共享配方 KB 4 层路由 `match-recipe` 与 `--recipe-kb auto` 热启动）→ 阶段 1 建立基线 → 外层循环（R 轮）四类瓶颈识别机会（TAE-idle / TAE-efficiency / memory-occupancy / pipeline）→ 内层循环按 a(PyTorch 等价)/b(编译选项)/c(HpcContext)/d(pre-convert BC 等价)/e(切片先验→整图回填) 单变量逐层尝试 → 轮末汇报总收益并询问是否开启 R+1 轮 → 阶段 4 零 Agent 配方导出与全局 KB 自动合并（Gate G1–G5 + G3.5 6 层 MLIR 拓扑指纹）」推进；坚持 Phase-1 高优 E0 主干封板（0-byte Bit-Exact，3-Seed 101/202/303）→ Phase-2 独立 `ako/e1-opt` 分支 E1（`min_cos>=0.999` 且不低于基线）、严禁碰 post-convert `.bc`、默认锁死 Baseline L2M 与单点 `lg=60`、以及开工即建飞书进度文档的阶段汇报纪律。正交编排 `bpu-qat-bc-equiv-opt`（d 层）、`bpu-qat-bc-hpc-opt`（c/b 层）与 `bpu-hwperf-analyzer`（4 板测速/ACU 水位/All-in-One HTML）。触发词：AKO、AKO4ALL、深度优化循环、BPU 性能分析与优化、瓶颈分析、优化机会、TAE 闲置、有效 TOPS、L1M/L2M 占用、E0/E1 分级优化、QAT bc 等价变换、HpcContext、切片优化、上板延迟迭代、配方知识库、match-recipe、export-recipes、sync-kb。只做快速初筛走 `hb-analyzer-performance`；只做上板测速与剖析走 `bpu-hwperf-analyzer`。'
 ---
 
-# bpu-ako-ab（AKO v3.0）：BPU 性能分析与优化入口（两层循环 × 四组件解耦）
+# bpu-ako-ab（AKO v3.1）：BPU 性能分析与优化入口（两层循环 × 四组件解耦 × 全局配方 KB）
 
-本 Skill 是地平线 BPU（J6P `nash-p` / S6P `nash-starry-p`）模型**性能分析与迭代优化的总入口**：融合 AKO4ALL 门禁纪律、**「外层四类机会识别 × 内层 `a/b/c/d/e` 逐层单变量尝试」两层循环**、以及 **「Phase-1 高优 E0 主干封板 → Phase-2 独立 `ako/e1-opt` 分支 E1」** 四组件正交解耦架构。
+本 Skill 是地平线 BPU（J6P `nash-p` / S6P `nash-starry-p`）模型**性能分析与迭代优化的总入口**：融合 AKO4ALL 门禁纪律、**「外层四类机会识别 × 内层 `a/b/c/d/e` 逐层单变量尝试」两层循环**、**「Phase-1 高优 E0 主干封板 → Phase-2 独立 `ako/e1-opt` 分支 E1」** 四组件正交解耦架构，以及 **Gate G3.5 6 层 MLIR 拓扑防呆 × 全局共享多模型配方知识库（`export-recipes` / `match-recipe` / `sync-kb` / `--recipe-kb auto` 热启动）**。
 
 > - **只做快速初筛**（不进优化循环）→ 直接走 `hb-analyzer-performance`；
 > - **只做上板测速、hwperf 解码、1μs L1M/L2M 活区与四账合一报告** → 直接走 `bpu-hwperf-analyzer`；
