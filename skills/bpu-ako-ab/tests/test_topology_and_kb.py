@@ -696,6 +696,9 @@ class TestGateG35AndKbRoutingAndWarmStart(unittest.TestCase):
         self.assertIsNone(glob_rj["contract"]["input_bc_bundled"])
         glob_opts = _read_json(os.path.join(glob_ad, "compile_opts.json"))
         self.assertEqual(glob_opts.get("note"), "R2 winner")
+        # Auto-rebuilt interactive hviz portal HTML must also be present in global KB
+        self.assertTrue(os.path.isfile(os.path.join(global_kb, "kb_portal.html")))
+        self.assertEqual(idx["global_kb_sync"].get("portal_html"), os.path.join(global_kb, "kb_portal.html"))
 
 
 if __name__ == "__main__":

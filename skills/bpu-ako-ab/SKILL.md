@@ -191,6 +191,11 @@ python3 "$D" match-recipe --bc /path/to/new_model_qat.bc --march nash-p
 python3 "$D" sync-kb --status
 python3 "$D" sync-kb --direction pull
 
+# 生成/刷新全局共享知识库交互式 hviz 管理门户（kb_portal.html；export-recipes 写入全局 KB 时也会自动重建）：
+python3 "$D" kb-portal --bump-rev --verify-hviz
+# 回写页面导出的审阅标记与新建卡片草稿 JSON：
+python3 "$D" kb-portal --apply-actions ./kb_review_actions_YYYY-MM-DD.json --bump-rev --verify-hviz
+
 # 脱离 Agent/Skills 目录一键复现（G1 宿主净化 + G2 清单自检 + G3 工具链指纹 + G3.5 拓扑防呆 + G4 输出 SHA 强校验）：
 "$AKO_RECIPE_KB"/<model>__e0.sh ./out/model.hbm
 
@@ -240,8 +245,9 @@ python3 ~/.claude/skills/bpu-ako-ab/scripts/ako_unified_driver.py report \
 | `references/report-writing-guide.md` | 撰写最终交付物 B（8 章节总报告）、跨版本双口径拆账、负向复盘与 Playwright/HTTP 200 验收时 |
 | `references/aidi-setup.md` | 配置 AIDI 开发机 venv、4 板公钥与 `aidi-inf-cli` 远程批量编译时 |
 | `scripts/summarize_opportunities.py` | 外层循环自动识别 4 类瓶颈机会（含 TAE gap ≥30 us 聚类）并生成 `state/opportunities_r<N>.json` 与 Markdown 表 |
-| `scripts/ako_unified_driver.py` | 统一驱动：`triage`（外层机会识别）、`plan-qat-bc`（生成 E0/E1 队列，支持 `--seed-recipe` 热启动）、`apply-step`、`init-e1-branch`、`match-recipe`（多模型 KB 4 层路由）、`export-recipes`（零 Agent 导出与 `--merge`）、`sync-kb`（多端共享状态与同步）、`report`（双 HTML 报告） |
+| `scripts/ako_unified_driver.py` | 统一驱动：`triage`（外层机会识别）、`plan-qat-bc`（生成 E0/E1 队列，支持 `--seed-recipe` 热启动）、`apply-step`、`init-e1-branch`、`match-recipe`（多模型 KB 4 层路由）、`export-recipes`（零 Agent 导出与 `--merge`）、`sync-kb`（多端共享状态与同步）、`kb-portal`（生成/刷新 `kb_portal.html` 与 `--apply-actions` 回写）、`report`（双 HTML 报告） |
 | `scripts/kb_config.py` | 全局共享知识库解析器与多端同步引擎：按 `CLI > AKO_RECIPE_KB > ~/.ako/config.json > OE-bucket > /workspace/ako_recipes_kb > ~/.ako/recipes_kb` 自动定位，支持本地镜像与 `ssh tar` 拉推同步 |
+| `scripts/build_kb_portal.py` | 共享知识库交互式 `hviz` 管理门户生成器（配合 `scripts/kb_portal_template.py`）：整合 Layer 1 已验证配方 + Layer 2 `knowledge_cards`，内嵌 YAML/SH/JSON/bc_patch（规避 `hviz` 452）、6 大视图与零后端变更闭环；`export-recipes` 自动触发重建 |
 | `scripts/export_recipes.py` | 零 Agent 确定性配方导出器：门禁准入校验（`accepted`）、写入 6 层 `topology_fingerprint` 与紧凑 KB `signature`、支持 `--merge` 增量建库、冻结 `_shared_runtime/` |
 | `scripts/repro_runner.py` | 零外部依赖复现执行器（打包至 `assets/_shared_runtime/`）：实现 G2 清单自检、G3 工具链指纹（exit 5）、G3.5 6 层拓扑与量化 Schema 防呆（exit 7）、G4 输出 SHA 强校验（exit 6）与 G5 覆盖重验回执 |
 | `scripts/topology_fingerprint.py` | 零外部依赖 6 层 MLIR 拓扑与量化 Schema 指纹 + 紧凑 KB 结构签名提取器（区分权重/校准值变化 vs 结构/量化 Schema 漂移；冻结进 `_shared_runtime/`） |

@@ -1093,6 +1093,19 @@ def _sync_accepted_entries_to_global_kb(
     }
     _write_json_safe(idx_path, idx_doc)
 
+    # Auto-rebuild interactive hviz KB Management Portal (`kb_portal.html`) inside global KB
+    portal_built = None
+    try:
+        import build_kb_portal as _build_kb_portal  # local sibling script
+
+        p_rep = _build_kb_portal.build_kb_portal(
+            kb_dir=kb_abs,
+            sync_mirror=False,
+        )
+        portal_built = p_rep.get("out_html")
+    except Exception as exc:
+        print(f"[WARN] Auto-rebuild kb_portal.html skipped ({exc})", file=sys.stderr)
+
     # If host also configures a container mirror (e.g. rtx5090 -> /workspace/ako_recipes_kb), keep it fresh
     cfg = _kb_config.load_ako_config()
     mirror_dir = str(cfg.get("container_mirror_kb") or "").strip()
@@ -1111,6 +1124,7 @@ def _sync_accepted_entries_to_global_kb(
         "synced_count": len(eligible),
         "synced_models": [f"{e['model_id']}__{e['tier']}" for e in eligible],
         "total_global_recipes": len(final_entries),
+        "portal_html": portal_built,
         "container_mirror_synced": mirror_synced,
     }
 
@@ -1238,10 +1252,24 @@ def export_recipes(
             if g_rep:
                 index_doc["global_kb_sync"] = g_rep
             else:
-                # If exporting directly into the canonical global KB on a host with a container mirror, refresh mirror too
+                # Direct export into canonical global KB (or explicit --merge target): auto-rebuild kb_portal.html
                 cfg = _kb_config.load_ako_config()
-                mirror_dir = str(cfg.get("container_mirror_kb") or "").strip()
                 canon_dir = str(cfg.get("canonical_oe_kb") or cfg.get("recipe_kb") or "").strip()
+                is_direct_global = bool(
+                    (canon_dir and os.path.abspath(out_dir) == os.path.abspath(os.path.expanduser(canon_dir)))
+                    or (global_kb_dir and os.path.abspath(out_dir) == os.path.abspath(os.path.expanduser(global_kb_dir)))
+                )
+                if is_direct_global:
+                    try:
+                        import build_kb_portal as _build_kb_portal
+
+                        p_rep = _build_kb_portal.build_kb_portal(kb_dir=out_dir, sync_mirror=False)
+                        index_doc["portal_html"] = p_rep.get("out_html")
+                    except Exception as p_exc:
+                        print(f"[WARN] Auto-rebuild kb_portal.html skipped ({p_exc})", file=sys.stderr)
+
+                # If exporting directly into the canonical global KB on a host with a container mirror, refresh mirror too
+                mirror_dir = str(cfg.get("container_mirror_kb") or "").strip()
                 if (
                     mirror_dir
                     and canon_dir

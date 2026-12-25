@@ -1120,6 +1120,33 @@ def cmd_sync_kb(args: argparse.Namespace) -> None:
     print(json.dumps(res, indent=2, ensure_ascii=False))
 
 
+def cmd_kb_portal(args: argparse.Namespace) -> None:
+    """Generate/refresh the standalone interactive hviz HTML portal (`kb_portal.html`) for the shared KB."""
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    import build_kb_portal as _build_kb_portal
+
+    argv: List[str] = []
+    if args.kb:
+        argv += ["--kb", args.kb]
+    if args.out:
+        argv += ["--out", args.out]
+    if args.oe_uri:
+        argv += ["--oe-uri", args.oe_uri]
+    if args.bump_rev:
+        argv.append("--bump-rev")
+    if args.verify_hviz:
+        argv.append("--verify-hviz")
+    if args.apply_actions:
+        argv += ["--apply-actions", args.apply_actions]
+    if args.no_mirror:
+        argv.append("--no-mirror")
+    rc = _build_kb_portal.main(argv)
+    if rc != 0:
+        raise SystemExit(rc)
+
+
 def run_self_test() -> None:
     scan_l2m0 = {
         "regime": "REGIME_1_SPILL_OR_TRANSPOSE_4D_CONV",
@@ -1341,6 +1368,19 @@ def main() -> None:
     p_sync.add_argument("--include-heavy", action="store_true", default=False, help="Also sync large .bc/.hbm sidecars (default: skip to keep mirrors lightweight)")
     p_sync.add_argument("--status", dest="show_status", action="store_true", default=False, help="Print resolved global KB status & recipe list without syncing")
     p_sync.set_defaults(func=cmd_sync_kb)
+
+    p_portal = sub.add_parser(
+        "kb-portal",
+        help="Build/refresh the standalone interactive hviz HTML Management Portal (`kb_portal.html`) for the shared KB",
+    )
+    p_portal.add_argument("--kb", default=None, help="KB directory (default: auto-resolved global KB via kb_config.py)")
+    p_portal.add_argument("--out", default=None, help="Output HTML path (default: <kb>/kb_portal.html)")
+    p_portal.add_argument("--oe-uri", default=None, help="Explicit dmpv2://OE-bucket/... base URI for hviz links")
+    p_portal.add_argument("--bump-rev", action="store_true", default=False, help="Also write cache-busted kb_portal_r<N>.html")
+    p_portal.add_argument("--verify-hviz", action="store_true", default=False, help="Verify hviz static URL returns HTTP 200 OK")
+    p_portal.add_argument("--apply-actions", default=None, help="Apply exported kb_review_actions_*.json (reviews & draft cards) before rebuilding")
+    p_portal.add_argument("--no-mirror", action="store_true", default=False, help="Skip refreshing configured container mirror")
+    p_portal.set_defaults(func=cmd_kb_portal)
 
     args = ap.parse_args()
     args.func(args)
