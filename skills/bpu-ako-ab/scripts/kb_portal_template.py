@@ -250,11 +250,28 @@ code, pre, .mono {
   border: 1px solid var(--border);
   color: var(--text-primary);
   border-radius: var(--radius-sm);
-  padding: 7px 64px 7px 12px;
+  padding: 7px 68px 7px 12px;
   font-size: 13px;
   outline: none;
 }
 .search-input:focus { border-color: var(--accent); background: var(--surface-1); }
+.search-clear {
+  position: absolute;
+  right: 32px;
+  top: 50%;
+  transform: translateY(-50%);
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 4px;
+  display: none;
+}
+.search-clear.show { display: inline-flex; align-items: center; }
+.search-clear:hover { color: var(--text-primary); background: var(--surface-hover); }
 .search-kbd {
   position: absolute;
   right: 8px;
@@ -266,6 +283,98 @@ code, pre, .mono {
   border-radius: 4px;
   padding: 0 5px;
   background: var(--surface-1);
+}
+.search-dropdown {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  right: 0;
+  max-height: min(72vh, 540px);
+  overflow-y: auto;
+  background: var(--surface-1);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-md);
+  z-index: 40;
+  display: none;
+}
+.search-dropdown.open { display: block; }
+.sd-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+.sd-group-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 12px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-secondary);
+  background: var(--surface-2);
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+.sd-item {
+  width: 100%;
+  text-align: left;
+  border: none;
+  border-bottom: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-primary);
+  padding: 8px 12px;
+  cursor: pointer;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12.5px;
+}
+.sd-item:last-child { border-bottom: none; }
+.sd-item:hover, .sd-item.active { background: var(--surface-hover); }
+.sd-item-title { font-weight: 600; word-break: break-word; }
+.sd-item-sub { font-size: 11.5px; color: var(--text-secondary); margin-top: 2px; word-break: break-word; }
+.sd-more {
+  color: var(--accent);
+  font-weight: 600;
+  cursor: pointer;
+  border: none;
+  background: transparent;
+  font-size: 11px;
+  padding: 0;
+}
+.sd-more:hover { text-decoration: underline; }
+.search-bar-strip {
+  display: none;
+  padding: 8px 22px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.search-bar-strip.show { display: flex; }
+.search-hit-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.nav-count.hit {
+  background: var(--accent);
+  color: #ffffff;
 }
 .topbar-actions {
   display: flex;
@@ -719,15 +828,22 @@ PORTAL_BODY = r"""
 
   <div class="main-col">
     <header class="topbar">
-      <div class="search-wrap">
+      <div class="search-wrap" id="searchWrap">
         <input type="text" id="globalSearch" class="search-input" placeholder="全局搜索配方、知识卡片、模型、DEV_B30_* / HBDK_* 开关、实验..." autocomplete="off" />
+        <button type="button" class="search-clear" id="btnClearSearch" title="清空搜索 (Esc)">✕</button>
         <span class="search-kbd">/</span>
+        <div class="search-dropdown" id="searchDropdown" role="listbox" aria-label="全局搜索结果"></div>
       </div>
       <div class="topbar-actions">
         <button class="btn" id="btnLiveCheck" title="通过同源 hviz fetch 检查 OE-bucket 最新 index.json">刷新/检查最新索引</button>
         <button class="btn" id="btnThemeToggle" title="切换浅色/深色主题">切换主题</button>
       </div>
     </header>
+
+    <div class="search-bar-strip" id="searchBarStrip">
+      <div class="search-hit-tabs" id="searchHitTabs"></div>
+      <button class="btn btn-sm" id="btnClearSearchStrip">清空全局搜索</button>
+    </div>
 
     <div class="live-banner" id="liveBanner">
       <span id="liveBannerText"></span>
@@ -1306,6 +1422,15 @@ PORTAL_JS = r"""
     document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.view === view));
     document.querySelectorAll(".view-section").forEach(s => s.classList.toggle("active", s.id === "view-" + view));
     if (view === "manage") renderManageView();
+    if (state.q) {
+      const q = state.q;
+      updateSearchChrome({
+        recipes: (DATA.recipes || []).filter(r => recipeQueryHit(r, q)).length,
+        cards: (DATA.cards || []).filter(c => cardQueryHit(c, q)).length,
+        models: (DATA.models || []).filter(m => modelQueryHit(m, q)).length,
+        exps: (DATA.experiments || []).filter(e => expQueryHit(e, q)).length
+      });
+    }
   };
 
   function updateManageBadge() {
@@ -1334,12 +1459,42 @@ PORTAL_JS = r"""
       `Canonical OE-bucket: ${m.oe_uri_base || ""} · 快照生成于 ${m.built_at_utc || ""}`;
   }
 
+  function recipeQueryHit(r, q) {
+    if (!q) return true;
+    const hay = [r.id, r.model_id, r.tier, r.champion_label, r.hbdk4_version, r.chip, r.march, r.topology_sha256,
+      JSON.stringify(r.explicit_env || {}), JSON.stringify(r.equiv_active_passes || {}),
+      (r.hpc_region_prefixes || []).join(" "), (r.shared_nhwc_rules || []).join(" ")].join(" ").toLowerCase();
+    return hay.includes(q);
+  }
+
+  function cardQueryHit(c, q) {
+    if (!q) return true;
+    const hay = [c.id, c.title, c.hint_key, c.bottleneck_class, c.observed_effect, c.root_cause,
+      c.guard_recommendation, c.effective_repair, JSON.stringify(c.payload || {}),
+      (c.families || []).join(" "), (c.tags || []).join(" "), (c.model_groups || []).join(" ")].join(" ").toLowerCase();
+    return hay.includes(q);
+  }
+
+  function modelQueryHit(m, q) {
+    if (!q) return true;
+    const hay = [m.model_id, m.family, m.group, m.notes, (m.aliases || []).join(" "), m.topology_sha256].join(" ").toLowerCase();
+    return hay.includes(q);
+  }
+
+  function expQueryHit(e, q) {
+    if (!q) return true;
+    const hay = [e.id, e.family, e.group, e.path].join(" ").toLowerCase();
+    return hay.includes(q);
+  }
+
   function renderOverview() {
-    const recipes = DATA.recipes || [];
-    const cards = DATA.cards || [];
-    const models = DATA.models || [];
-    const exps = DATA.experiments || [];
-    const tiers = (DATA.meta && DATA.meta.tiers_summary) || {};
+    const q = state.q;
+    const recipes = (DATA.recipes || []).filter(r => recipeQueryHit(r, q));
+    const cards = (DATA.cards || []).filter(c => cardQueryHit(c, q));
+    const models = (DATA.models || []).filter(m => modelQueryHit(m, q));
+    const exps = (DATA.experiments || []).filter(e => expQueryHit(e, q));
+    const e0Cnt = recipes.filter(r => r.tier === "e0").length;
+    const e1Cnt = recipes.filter(r => r.tier === "e1").length;
 
     const gains = recipes.map(r => r.gain_pct).filter(x => typeof x === "number");
     const bestGain = gains.length ? Math.min(...gains) : null;
@@ -1354,7 +1509,7 @@ PORTAL_JS = r"""
       {
         label: "已验收确定性配方（Layer 1）",
         val: String(recipes.length),
-        sub: `E0 Bit-Exact: ${tiers.e0 || 0} · E1 Near-Exact: ${tiers.e1 || 0}`
+        sub: `E0 Bit-Exact: ${e0Cnt} · E1 Near-Exact: ${e1Cnt}`
       },
       {
         label: "最佳实板延迟降幅",
@@ -1612,11 +1767,7 @@ PORTAL_JS = r"""
     if (tech === "hpc" && !hasHpc) return false;
     if (tech === "patch" && !r.has_bc_patch) return false;
     if (tech === "env" && !hasEnv) return false;
-    if (state.q) {
-      const hay = [r.id, r.model_id, r.hbdk4_version, r.chip, r.march, r.topology_sha256,
-        JSON.stringify(r.explicit_env || {}), JSON.stringify(r.equiv_active_passes || {})].join(" ").toLowerCase();
-      if (!hay.includes(state.q)) return false;
-    }
+    if (state.q && !recipeQueryHit(r, state.q)) return false;
     return true;
   }
 
@@ -1797,12 +1948,7 @@ PORTAL_JS = r"""
     const rv = state.workbench.reviews[c.id];
     if (revF === "marked" && !(rv && (rv.status || rv.note))) return false;
     if (revF && revF !== "marked" && !(rv && rv.status === revF)) return false;
-    if (state.q) {
-      const hay = [c.id, c.title, c.hint_key, c.bottleneck_class, c.observed_effect, c.root_cause,
-        c.guard_recommendation, c.effective_repair, JSON.stringify(c.payload || {}),
-        (c.families || []).join(" "), (c.tags || []).join(" "), (c.model_groups || []).join(" ")].join(" ").toLowerCase();
-      if (!hay.includes(state.q)) return false;
-    }
+    if (state.q && !cardQueryHit(c, state.q)) return false;
     return true;
   }
 
@@ -1933,10 +2079,7 @@ PORTAL_JS = r"""
       const hasR = (m.recipes || []).length > 0;
       if (flt === "has_recipe" && !hasR) return false;
       if (flt === "no_recipe" && hasR) return false;
-      if (state.q) {
-        const hay = [m.model_id, m.family, m.group, m.notes, (m.aliases || []).join(" "), m.topology_sha256].join(" ").toLowerCase();
-        if (!hay.includes(state.q)) return false;
-      }
+      if (state.q && !modelQueryHit(m, state.q)) return false;
       return true;
     });
     const tbody = document.getElementById("modelsTbody");
@@ -2072,10 +2215,7 @@ python3 -I ~/.claude/skills/bpu-ako-ab/scripts/init_workspace.py \\
     const list = (DATA.experiments || []).filter(e => {
       if (fam && e.family !== fam) return false;
       if (stagingOnly && !e.has_kb_staging) return false;
-      if (state.q) {
-        const hay = [e.id, e.family, e.group, e.path].join(" ").toLowerCase();
-        if (!hay.includes(state.q)) return false;
-      }
+      if (state.q && !expQueryHit(e, state.q)) return false;
       return true;
     });
     document.getElementById("efCount").textContent = `${list.length} / ${(DATA.experiments || []).length} 条`;
@@ -2224,7 +2364,22 @@ python3 ~/.claude/skills/bpu-ako-ab/scripts/ako_unified_driver.py sync-kb --dire
   document.getElementById("btnCloseDrawer").addEventListener("click", closeDrawer);
   backdrop.addEventListener("click", e => { if (e.target === backdrop) closeDrawer(); });
   document.addEventListener("keydown", e => {
-    if (e.key === "Escape") closeDrawer();
+    if (e.key === "Escape") {
+      const dd = document.getElementById("searchDropdown");
+      if (dd && dd.classList.contains("open")) {
+        dd.classList.remove("open");
+        return;
+      }
+      if (document.activeElement && document.activeElement.id === "globalSearch") {
+        if (state.q) {
+          clearGlobalSearch();
+        } else {
+          document.activeElement.blur();
+        }
+        return;
+      }
+      closeDrawer();
+    }
     if (e.key === "/" && document.activeElement.tagName !== "INPUT" && document.activeElement.tagName !== "TEXTAREA") {
       e.preventDefault();
       document.getElementById("globalSearch").focus();
@@ -2470,11 +2625,170 @@ ${esc(warmStart)}</pre>
     }
   }
 
-  function renderAllFiltered() {
+  function closeSearchDropdown() {
+    const dd = document.getElementById("searchDropdown");
+    if (dd) dd.classList.remove("open");
+  }
+
+  function clearGlobalSearch() {
+    const searchEl = document.getElementById("globalSearch");
+    if (searchEl) searchEl.value = "";
+    state.q = "";
+    closeSearchDropdown();
+    renderAllFiltered();
+  }
+
+  function updateSearchChrome(counts) {
+    const q = state.q;
+    const clearBtn = document.getElementById("btnClearSearch");
+    if (clearBtn) clearBtn.classList.toggle("show", Boolean(q));
+
+    const navMap = [
+      ["nc-recipes", counts.recipes, (DATA.recipes || []).length],
+      ["nc-cards", counts.cards, (DATA.cards || []).length],
+      ["nc-families", counts.models, (DATA.models || []).length],
+      ["nc-history", counts.exps, (DATA.experiments || []).length]
+    ];
+    for (const [id, hit, total] of navMap) {
+      const el = document.getElementById(id);
+      if (!el) continue;
+      el.textContent = q ? `${hit}/${total}` : String(total);
+      el.classList.toggle("hit", Boolean(q && hit > 0));
+    }
+
+    const strip = document.getElementById("searchBarStrip");
+    const tabs = document.getElementById("searchHitTabs");
+    if (strip && tabs) {
+      if (!q) {
+        strip.classList.remove("show");
+      } else {
+        const totalHits = counts.recipes + counts.cards + counts.models + counts.exps;
+        const pills = [
+          { view: "recipes", label: `配方 ${counts.recipes}`, n: counts.recipes },
+          { view: "cards", label: `知识卡片 ${counts.cards}`, n: counts.cards },
+          { view: "families", label: `模型指纹 ${counts.models}`, n: counts.models },
+          { view: "history", label: `历史实验 ${counts.exps}`, n: counts.exps }
+        ];
+        tabs.innerHTML =
+          `<span>搜索 <b>“${esc(document.getElementById("globalSearch").value.trim())}”</b> 共命中 <b>${totalHits}</b> 条：</span>` +
+          pills.map(p =>
+            `<button type="button" class="pill-toggle ${state.view === p.view ? "active" : ""}" onclick="switchView('${p.view}');closeSearchDropdown()">${p.label}</button>`
+          ).join("");
+        strip.classList.add("show");
+      }
+    }
+  }
+
+  function renderSearchDropdown(openIfFocused) {
+    const dd = document.getElementById("searchDropdown");
+    const searchEl = document.getElementById("globalSearch");
+    if (!dd || !searchEl) return;
+    const q = state.q;
+    if (!q) {
+      dd.classList.remove("open");
+      dd.innerHTML = "";
+      return;
+    }
+    const recHits = (DATA.recipes || []).filter(r => recipeQueryHit(r, q));
+    const cardHits = (DATA.cards || []).filter(c => cardQueryHit(c, q));
+    const modHits = (DATA.models || []).filter(m => modelQueryHit(m, q));
+    const expHits = (DATA.experiments || []).filter(e => expQueryHit(e, q));
+    const total = recHits.length + cardHits.length + modHits.length + expHits.length;
+
+    let htmlStr = `<div class="sd-head"><span>全局匹配 <b>${total}</b> 条（点击条目直达详情，按 Enter 跳转首个命中页）</span><span>Esc 收起</span></div>`;
+    if (!total) {
+      htmlStr += `<div style="padding:18px 14px;text-align:center;color:var(--text-secondary);font-size:12.5px">未找到与 “${esc(searchEl.value.trim())}” 匹配的配方、卡片、模型或实验</div>`;
+    } else {
+      if (recHits.length) {
+        htmlStr += `<div class="sd-group-title"><span>已验证配方 (${recHits.length})</span><button type="button" class="sd-more" data-jump-view="recipes">查看全部 →</button></div>`;
+        htmlStr += recHits.slice(0, 5).map(r => `
+          <button type="button" class="sd-item" data-open-type="recipe" data-open-id="${esc(r.id)}">
+            <div>
+              <div class="sd-item-title">${esc(r.model_id)} <span class="chip">${esc(r.tier.toUpperCase())}</span></div>
+              <div class="sd-item-sub">${fmtUsShort(r.baseline_median_us)} → ${fmtUsShort(r.final_median_us)} μs (${typeof r.gain_pct === "number" ? r.gain_pct.toFixed(2) + "%" : "-"}) · ${esc(r.chip)}</div>
+            </div>
+            <span class="chip">配方</span>
+          </button>
+        `).join("");
+      }
+      if (cardHits.length) {
+        htmlStr += `<div class="sd-group-title"><span>寻优知识卡片 (${cardHits.length})</span><button type="button" class="sd-more" data-jump-view="cards">查看全部 →</button></div>`;
+        htmlStr += cardHits.slice(0, 5).map(c => {
+          const km = KIND_META[c.kind] || KIND_META.candidate_cards;
+          return `
+            <button type="button" class="sd-item" data-open-type="card" data-open-id="${esc(c.id)}">
+              <div>
+                <div class="sd-item-title">${esc(c.title)}</div>
+                <div class="sd-item-sub">${esc(c.id)} · ${km.label} · ${esc(c.origin || "")}</div>
+              </div>
+              <span class="chip">${km.icon} ${km.label}</span>
+            </button>
+          `;
+        }).join("");
+      }
+      if (modHits.length) {
+        htmlStr += `<div class="sd-group-title"><span>模型结构指纹 (${modHits.length})</span><button type="button" class="sd-more" data-jump-view="families">查看全部 →</button></div>`;
+        htmlStr += modHits.slice(0, 4).map(m => `
+          <button type="button" class="sd-item" data-open-type="model" data-open-id="${esc(m.model_id)}">
+            <div>
+              <div class="sd-item-title">${esc(m.model_id)}</div>
+              <div class="sd-item-sub">${esc(m.family || "-")} · ${esc(m.platform || "")} · ${(m.recipes || []).length} 配方</div>
+            </div>
+            <span class="chip">模型</span>
+          </button>
+        `).join("");
+      }
+      if (expHits.length) {
+        htmlStr += `<div class="sd-group-title"><span>历史实验 (${expHits.length})</span><button type="button" class="sd-more" data-jump-view="history">查看全部 →</button></div>`;
+        htmlStr += expHits.slice(0, 3).map(e => `
+          <button type="button" class="sd-item" data-jump-view="history">
+            <div>
+              <div class="sd-item-title mono">${esc(e.id)}</div>
+              <div class="sd-item-sub">${esc(e.family || "-")} · ${esc(e.mtime || "")}</div>
+            </div>
+            <span class="chip">实验</span>
+          </button>
+        `).join("");
+      }
+    }
+    dd.innerHTML = htmlStr;
+    dd.querySelectorAll("[data-open-type]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const t = btn.dataset.openType;
+        const id = btn.dataset.openId;
+        closeSearchDropdown();
+        if (t === "recipe") { switchView("recipes"); openRecipeDrawer(id); }
+        else if (t === "card") { switchView("cards"); openCardDrawer(id); }
+        else if (t === "model") { switchView("families"); openModelDrawer(id); }
+      });
+    });
+    dd.querySelectorAll("[data-jump-view]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        closeSearchDropdown();
+        switchView(btn.dataset.jumpView);
+      });
+    });
+    if (openIfFocused && document.activeElement === searchEl) {
+      dd.classList.add("open");
+    }
+  }
+  window.closeSearchDropdown = closeSearchDropdown;
+
+  function renderAllFiltered(opts) {
+    const q = state.q;
+    const counts = {
+      recipes: (DATA.recipes || []).filter(r => recipeQueryHit(r, q)).length,
+      cards: (DATA.cards || []).filter(c => cardQueryHit(c, q)).length,
+      models: (DATA.models || []).filter(m => modelQueryHit(m, q)).length,
+      exps: (DATA.experiments || []).filter(e => expQueryHit(e, q)).length
+    };
+    renderOverview();
     renderRecipesTable();
     renderCardsView();
     renderModelsTable();
     renderExperimentsTable();
+    updateSearchChrome(counts);
+    renderSearchDropdown(Boolean(opts && opts.openDropdown));
   }
 
   function boot() {
@@ -2490,12 +2804,44 @@ ${esc(warmStart)}</pre>
     renderManageView();
 
     document.querySelectorAll(".nav-btn").forEach(btn =>
-      btn.addEventListener("click", () => switchView(btn.dataset.view))
+      btn.addEventListener("click", () => {
+        switchView(btn.dataset.view);
+        if (state.q) {
+          const q = state.q;
+          updateSearchChrome({
+            recipes: (DATA.recipes || []).filter(r => recipeQueryHit(r, q)).length,
+            cards: (DATA.cards || []).filter(c => cardQueryHit(c, q)).length,
+            models: (DATA.models || []).filter(m => modelQueryHit(m, q)).length,
+            exps: (DATA.experiments || []).filter(e => expQueryHit(e, q)).length
+          });
+        }
+      })
     );
     const searchEl = document.getElementById("globalSearch");
     searchEl.addEventListener("input", () => {
       state.q = (searchEl.value || "").trim().toLowerCase();
-      renderAllFiltered();
+      renderAllFiltered({ openDropdown: true });
+    });
+    searchEl.addEventListener("focus", () => {
+      if (state.q) renderSearchDropdown(true);
+    });
+    searchEl.addEventListener("keydown", e => {
+      if (e.key === "Enter" && state.q) {
+        e.preventDefault();
+        closeSearchDropdown();
+        const q = state.q;
+        if ((DATA.recipes || []).some(r => recipeQueryHit(r, q))) switchView("recipes");
+        else if ((DATA.cards || []).some(c => cardQueryHit(c, q))) switchView("cards");
+        else if ((DATA.models || []).some(m => modelQueryHit(m, q))) switchView("families");
+        else if ((DATA.experiments || []).some(x => expQueryHit(x, q))) switchView("history");
+        renderAllFiltered({ openDropdown: false });
+      }
+    });
+    document.getElementById("btnClearSearch").addEventListener("click", clearGlobalSearch);
+    document.getElementById("btnClearSearchStrip").addEventListener("click", clearGlobalSearch);
+    document.addEventListener("click", e => {
+      const wrap = document.getElementById("searchWrap");
+      if (wrap && !wrap.contains(e.target)) closeSearchDropdown();
     });
     document.getElementById("btnLiveCheck").addEventListener("click", checkLiveFreshness);
     document.getElementById("btnDismissLive").addEventListener("click", () =>
