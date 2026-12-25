@@ -31,6 +31,9 @@ bpu-ako/
 | `v2.6.0` | 2026-12-18 | 新增 `build_ako_summary_report.py` 8 章节复盘总报告 HTML 与四账合一双 HTML 互链交付 |
 | `v3.1.0` | 2026-12-24 | 两层优化循环（4 类机会 `triage` × `a-e` 单变量层）、零 Agent 配方导出（G1–G5）、Gate G3.5 6 层 MLIR 拓扑与量化 Schema 指纹、多模型 KB 4 层智能路由与安全热启动剪枝 |
 | `v3.1.1` | 2026-12-24 | 全局共享配方知识库（OE-bucket `ako_recipes_kb`）4 端自动解析（`kb_config.py`）、`sync-kb` 轻量镜像同步、`export-recipes` 自动反哺全局 KB、最新轮次 `ako-e0-*` tag 自动选取、JuiceFS 无 `rename` 权限安全覆写及 `mod_contains` 匹配增强 |
+| `v3.2.0` | 2026-12-25 | 双层 KB 交互式管理门户 `kb_portal.html`（recipes + 119 张 L2 `knowledge_cards`）及自动重建 |
+| `v3.3.0` | 2026-12-25 | `register-recipe` 自定义/AIDI 配方零 Agent 自动入库（E0+E1 自动合并）、`kb_portal_latest.html` 防缓存跳转页与全局实时搜索 |
+| `v3.4.0` | 2026-12-25 | AKO v3.4 四大策略升级：(1) 编译器 `explicit_env` 分层 Preset（B1/B2/B3_gated）+ 宿主机 Env 清洗 + `d→b→c` 重排与 Spill 门控 `HpcContext`；(2) `lg×balance` 2D 微网格（`local`/`aidi` Wave A + 条件 Wave B `plan-balance-refine`）；(3) 外层 `triage` 6 核 `AAE` 偏斜与精确 `exposed_us`（`unit \ TAE`）+ Layer-2 119 张知识卡片检索与可执行负向守卫（`advise-kb`/`blocked_by_guards`）；(4) 5 个纯结构内置 QAT `.bc` Pass（`E-HOMOG-1D`/`E-SAT-CLIP`/`E-LN-PRE-TR`/`E-CAT-FLATTEN`/`E-ZERO-KEEPALIVE` + opt-in `E-POSTNORM-F16`）与编译前 3-Seed CPU E1 分支敏感度探针（`probe-e1`） |
 
 ## 全局共享配方知识库（`ako_recipes_kb`）
 

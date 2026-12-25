@@ -1,11 +1,11 @@
 ---
 name: bpu-ako-ab
-description: 'BPU 性能分析与优化总入口（AKO，v3.3 两层循环 + 四组件解耦 + 全局多模型配方 KB 自动入库 / Gate G3.5 / hviz Portal）：拿到模型（PyTorch 源码或 pre-convert QAT `.bc` / `.hbm`）要做性能分析并优化时从本 skill 启动。按「阶段 0 准备与方法先行（支持全局共享配方 KB 4 层路由 `match-recipe` 与 `--recipe-kb auto` 热启动）→ 阶段 1 建立基线 → 外层循环（R 轮）四类瓶颈识别机会（TAE-idle / TAE-efficiency / memory-occupancy / pipeline）→ 内层循环按 a(PyTorch 等价)/b(编译选项)/c(HpcContext)/d(pre-convert BC 等价)/e(切片先验→整图回填) 单变量逐层尝试 → 轮末汇报总收益并询问是否开启 R+1 轮 → 阶段 4 强制零 Agent 配方入库（标准工作区 `export-recipes` / AIDI 与 `hbdk-model-opt` 自定义工作区 `register-recipe`，支持 E0+E1 自动合并进全局 KB 并自动重建 `kb_portal.html`）」推进；坚持 Phase-1 高优 E0 主干封板（0-byte Bit-Exact，3-Seed 101/202/303）→ Phase-2 独立 `ako/e1-opt` 分支 E1（`min_cos>=0.999` 且不低于基线）、严禁碰 post-convert `.bc`、默认锁死 Baseline L2M 与单点 `lg=60`、以及开工即建飞书进度文档的阶段汇报纪律。正交编排 `bpu-qat-bc-equiv-opt`（d 层）、`bpu-qat-bc-hpc-opt`（c/b 层）与 `bpu-hwperf-analyzer`（4 板测速/ACU 水位/All-in-One HTML）。触发词：AKO、AKO4ALL、深度优化循环、BPU 性能分析与优化、瓶颈分析、优化机会、TAE 闲置、有效 TOPS、L1M/L2M 占用、E0/E1 分级优化、QAT bc 等价变换、HpcContext、切片优化、上板延迟迭代、配方知识库、match-recipe、export-recipes、register-recipe、kb-portal、sync-kb。只做快速初筛走 `hb-analyzer-performance`；只做上板测速与剖析走 `bpu-hwperf-analyzer`。'
+description: 'BPU 性能分析与优化总入口（AKO，v3.4 两层循环 + 四组件解耦 + 编译器 Preset B1/B2/B3 + lg×balance 微网格 + L2 知识卡片主动守卫 + E1 预筛探针 + 全局配方 KB / Gate G3.5 / hviz Portal）：拿到模型（PyTorch 源码或 pre-convert QAT `.bc` / `.hbm`）要做性能分析并优化时从本 skill 启动。按「阶段 0 准备与方法先行（支持全局共享配方 KB 4 层路由 `match-recipe`、`advise-kb` 与 `--recipe-kb auto` 热启动）→ 阶段 1 建立基线 → 外层循环（R 轮）五类瓶颈识别机会（AAE-skew / TAE-idle / TAE-efficiency / memory-occupancy / pipeline，按 `exposed_us` 排序并关联 L2 知识卡片）→ 内层循环（`qat_bc` 默认 `d(BC_EQUIV 含 5 个内置 BEV/DiT 通用 Pass) → b(编译器 Preset B1/B2/B3_gated + lg×balance 微网格 + AIDI Wave A/B) → c(Spill 门控 HpcContext)`，自动受 L2 负向守卫过滤）→ 轮末汇报总收益并询问是否开启 R+1 轮 → 阶段 4 强制零 Agent 配方入库（`export-recipes` / `register-recipe`，自动重建 `kb_portal_r<N>.html` + `kb_portal_latest.html`）」推进；坚持 Phase-1 高优 E0 主干封板（0-byte Bit-Exact，3-Seed 101/202/303）→ Phase-2 独立 `ako/e1-opt` 分支 E1（先 `probe-e1` 3-Seed CPU 预筛与分支隔离，再真板 `min_cos>=0.999` 验收）、严禁碰 post-convert `.bc`、默认锁死 Baseline L2M、以及开工即建飞书进度文档的阶段汇报纪律。正交编排 `bpu-qat-bc-equiv-opt`（d 层）、`bpu-qat-bc-hpc-opt`（c/b 层）与 `bpu-hwperf-analyzer`（7 板池调度测速/ACU 水位/All-in-One HTML）。触发词：AKO、AKO4ALL、深度优化循环、BPU 性能分析与优化、瓶颈分析、优化机会、AAE 偏斜、TAE 闲置、有效 TOPS、L1M/L2M 占用、E0/E1 分级优化、QAT bc 等价变换、HpcContext、编译器 Preset、微网格、切片优化、上板延迟迭代、配方知识库、advise-kb、probe-e1、plan-balance-refine、match-recipe、export-recipes、register-recipe、kb-portal、sync-kb。只做快速初筛走 `hb-analyzer-performance`；只做上板测速与剖析走 `bpu-hwperf-analyzer`。'
 ---
 
-# bpu-ako-ab（AKO v3.3）：BPU 性能分析与优化入口（两层循环 × 四组件解耦 × 全局配方 KB）
+# bpu-ako-ab（AKO v3.4）：BPU 性能分析与优化入口（两层循环 × 四组件解耦 × 编译器 Preset × L2 知识守卫）
 
-本 Skill 是地平线 BPU（J6P `nash-p` / S6P `nash-starry-p`）模型**性能分析与迭代优化的总入口**：融合 AKO4ALL 门禁纪律、**「外层四类机会识别 × 内层 `a/b/c/d/e` 逐层单变量尝试」两层循环**、**「Phase-1 高优 E0 主干封板 → Phase-2 独立 `ako/e1-opt` 分支 E1」** 四组件正交解耦架构，以及 **Gate G3.5 6 层 MLIR 拓扑防呆 × 全局共享多模型配方知识库（`export-recipes` / `match-recipe` / `sync-kb` / `--recipe-kb auto` 热启动）**。
+本 Skill 是地平线 BPU（J6P `nash-p` / S6P `nash-starry-p`）模型**性能分析与迭代优化的总入口**：融合 AKO4ALL 门禁纪律、**「外层五类机会识别（含 `AAE-skew` + `exposed_us`）× 内层 `d → b → c` 逐层单变量尝试」两层循环**、**编译器 `explicit_env` 分层 Preset（`B1/B2/B3_gated`）+ 低开销 `lg×balance` 微网格（local / AIDI Wave A + 条件 Wave B）**、**Layer-2 知识卡片检索与负向规则自动守卫（`advise-kb`）**、**Phase-2 编译前 `probe-e1` 3-Seed 分支敏感度预筛**，以及 **Gate G3.5 6 层 MLIR 拓扑防呆 × 全局共享多模型配方知识库（`export-recipes` / `match-recipe` / `sync-kb` / `kb-portal`）**。
 
 > - **只做快速初筛**（不进优化循环）→ 直接走 `hb-analyzer-performance`；
 > - **只做上板测速、hwperf 解码、1μs L1M/L2M 活区与四账合一报告** → 直接走 `bpu-hwperf-analyzer`；
@@ -37,9 +37,9 @@ description: 'BPU 性能分析与优化总入口（AKO，v3.3 两层循环 + 四
    ↓（E0 主干封板 tag `ako-e0-sealed` → 可选 Phase-2 `init-e1-branch` 在 `ako/e1-opt` 验证 E1 → 阶段 4 终验与双 HTML 交付）
 ```
 
-> **双后端内层默认顺序提示**：
+> **双后端内层默认顺序提示（AKO v3.4）**：
 > - **`--backend pytorch`**（有 PyTorch 源码）：按 `a → b → c → d`（配 `e` 切片→整图）推进；
-> - **`--backend qat_bc`**（仅有 pre-convert QAT `.bc`，无源码跳过 `a`）：优先 **`d`（`BC_EQUIV` 纯减法 E-REDUND/E-CSE → E-FUSE）→ `c`（`BC_HPC` 块级 L1M/Adaptive HpcContext）→ `b`（单点 `lg=60`）**，避免带冗余图做片上布局。
+> - **`--backend qat_bc`**（仅有 pre-convert QAT `.bc`，无源码跳过 `a`）：优先 **`d`（`BC_EQUIV`：内置 E-BEV 5 通用模式 + E-REDUND/E-CSE → E-FUSE）→ `b`（编译器 Preset `B1 / B1+B2+B3_gated` + `lg×balance` 微网格，`local` 4 步 / `aidi` Wave A + 条件 Wave B）→ `c`（Spill 门控 `HpcContext`，仅对高激活溢出或 `--force-hpc` 启用 Top-2 非 `BARRIER_RISK_OVERLAP` 区域）**。全流程自动受 Layer-2 知识卡片负向规则守卫过滤（`blocked_by_guards`）。
 
 ## 四组件解耦职责边界
 
@@ -109,17 +109,25 @@ git add -A && git commit -m "chore: [iter 0] baseline"
 ```bash
 D=~/.claude/skills/bpu-ako-ab/scripts/ako_unified_driver.py
 
-# 1. 自动识别四类瓶颈机会（TAE-idle / TAE-efficiency / memory-occupancy / pipeline）并追加至 ITERATIONS.md
+# 1. 自动识别五类瓶颈机会（AAE-skew / TAE-idle / TAE-efficiency / memory-occupancy / pipeline，按 exposed_us 排序并附 L2 知识卡片）
 python3 "$D" triage --workspace . --round 1 \
   --decoded-json build/baseline_*/decoded/r3/*.json \
   --occ-json build/baseline_*/occ_baseline.json \
   --append-iterations
 
-# 2. qat_bc 后端：联合扫描 bpu-qat-bc-equiv-opt (d) 与 bpu-qat-bc-hpc-opt (c/b)
-#    产出 Phase-1 纯 E0 主干队列 state/qat_bc_candidates.json + Phase-2 独立 E1 预规划 state/qat_bc_e1_candidates.json
+# 2. qat_bc 后端：联合扫描 bpu-qat-bc-equiv-opt (d) 与 bpu-qat-bc-hpc-opt (b/c)，自动加载 L2 负向守卫
+#    产出 Phase-1 纯 E0 主干队列 state/qat_bc_candidates.json（顺序 d -> b -> c）+ Phase-2 独立 E1 预规划
+#    传 --compile-mode aidi 时额外输出 state/aidi_microgrid_wave.json（6-7 臂并行 Wave A）
 python3 "$D" plan-qat-bc --workspace . \
   --perf-json build/baseline_*/decoded/r3/*.json \
-  --occ-json build/baseline_*/occ_baseline.json
+  --occ-json build/baseline_*/occ_baseline.json \
+  --compile-mode local --compiler-presets auto --sweep-balance 100,90
+
+# 2b. 若 Wave A / local 微网格中 bal=90 相对 bal=100 净胜 > 2*noise，触发 Wave B 局部精搜 {85,88,91,92}：
+python3 "$D" plan-balance-refine --workspace . --bal100-us <us100> --bal90-us <us90> --noise-us <noise>
+
+# 2c. 独立查询 Layer-2 知识卡片推荐与可执行负向守卫规则：
+python3 "$D" advise-kb --workspace . --model <model_name> --bottlenecks AAE-skew,TAE-idle
 ```
 
 机会表字段规范与四类瓶颈路由详见 [`references/candidate-register.md`](references/candidate-register.md) 与 [`references/ab-playbook.md`](references/ab-playbook.md)。完成后在飞书进度文档追加「优化机会（第 R 轮）」章节。
@@ -161,7 +169,11 @@ git tag -f ako-e0-sealed
 ```bash
 D=~/.claude/skills/bpu-ako-ab/scripts/ako_unified_driver.py
 
-python3 "$D" init-e1-branch --workspace . --base-ref HEAD --branch ako/e1-opt
+# 0. 编译前先跑 3-Seed CPU HBIR E1 分支敏感度预筛（秒级剪枝有毒分支，生成 state/e1_safe_equiv_spec.json）：
+python3 "$D" probe-e1 --workspace . --isolate-by-prefix
+
+python3 "$D" init-e1-branch --workspace . --base-ref HEAD --branch ako/e1-opt \
+  --e1-probe-json state/e1_sensitivity_probe.json
 python3 "$D" apply-step --workspace . --step 1
 bash scripts/bench.sh e1-iter-1
 # E1 硬门禁：min_cos >= 0.999 且不低于基线、0 CPU hbtl、且相对 E0 封板最优净收益 > 2×noise
@@ -240,7 +252,7 @@ python3 ~/.claude/skills/bpu-ako-ab/scripts/ako_unified_driver.py report \
 |---|---|
 | **严禁碰 post-convert `.bc`** | 所有 `.bc` 算子改写与 `HpcContext` 100% 限定在 `convert()` 之前的 pre-convert QAT HBIR；`convert()` 后仅允许官方端口剥离对齐与只读 `statistics()` |
 | **高优 E0 → 后置独立 E1 分支** | Phase-1 主干只做 E0（全输出 `uint8` 0-byte N/N，3-Seed `101,202,303`）；E1 一律隔离至 `ako/e1-opt` 分支并单独建行过 `min_cos >= 0.999` 且不低于基线门禁；E2/E3 仅探索不验收 |
-| **默认编译搜索收敛策略** | ① **默认取消 L2M 搜索**，L2M 参数严格锁定与 Baseline 等同（仅 `--allow-l2m-search` 显式 opt-in）；② **`max_layer_group_size` 仅测 `lg=60` 单值**（必作 `compile()` 顶层 kwarg，禁放 `extra_params`）；③ 已移除 `.hbo` 分段；④ 全图必开 `--cache-dir`，SHA-256 相同 HBM 不重复上板 |
+| **默认编译搜索收敛策略（v3.4）** | ① **默认取消 L2M 搜索**，L2M 参数严格锁定与 Baseline 等同（仅 `--allow-l2m-search` 显式 opt-in）；② **`b` 层默认启用 `B1/B2/B3_gated` 编译器 Preset + 紧凑 `lg×balance` 微网格**（`local` 4 步：`B1@lg60/bal100`、`full@lg60/bal100`、`bal=90`、`lg=36`；`aidi` 产出 Wave A 6–7 臂并发 + 条件 Wave B `{85,88,91,92}`）；`build.py` 强制净化宿主 `HBDK_*/DEV_B30_*` 环境并按 env 哈希分桶缓存；③ 严格禁用 L2 负向清单（`COMPRESS_ENABLE=1`、`VPU_PREFETCH/PRELOAD=1`、`TRANS_AAE_SHARE_PORT=0`、`warp>0` 时 `NATIVE_LOAD_TO_VIEW_DDR=1`、L2M=0 时 `balance<80`）；④ 全图必开 `--cache-dir`，SHA-256 相同 HBM 不重复上板 |
 | **切片先验与不无限循环** | 内层先在 L0/L1 切片验证过门禁再回填整图（L3）；外层每轮结束后必须汇报收益并征得用户同意才开 `R+1` 轮 |
 | **多核决策门与共用板红线** | 多核按新场景显式询问用户；一律真板实测，严禁 `RemoteBPU`；共用板（`10.64.61.25` / `10.103.122.120`）强制 120s 空闲守卫且一板一工单、不擅换板；`--mock-board` 仅限离线单测 |
 | **封板必入全局 KB（E0 & E1 硬门禁）** | 任何通过实板验收的 E0（`0-Byte Bit-Exact`）或 E1（`min_cos >= 0.999` 且净收益 `> 2×noise`）优胜配方，**交付报告前必须入库全局共享 KB 并刷新 `kb_portal.html`**；标准工作区由 `ako_unified_driver.py report` 自动触发 `export-recipes --tier accepted --merge`，AIDI 队列 / `hbdk-model-opt` 自定义工作区必须运行 `ako_unified_driver.py register-recipe --manifest <m.json>`；未入库不得宣告封板完成 |
@@ -256,8 +268,10 @@ python3 ~/.claude/skills/bpu-ako-ab/scripts/ako_unified_driver.py report \
 | `references/loop-and-gates.md` | 核对 `bench.sh`、`result.txt`、`prof.txt` 合同、三道门（`CORR/NOISE/HACK`）、目标指标四象限与接口记账时 |
 | `references/report-writing-guide.md` | 撰写最终交付物 B（8 章节总报告）、跨版本双口径拆账、负向复盘与 Playwright/HTTP 200 验收时 |
 | `references/aidi-setup.md` | 配置 AIDI 开发机 venv、4 板公钥与 `aidi-inf-cli` 远程批量编译时 |
-| `scripts/summarize_opportunities.py` | 外层循环自动识别 4 类瓶颈机会（含 TAE gap ≥30 us 聚类）并生成 `state/opportunities_r<N>.json` 与 Markdown 表 |
-| `scripts/ako_unified_driver.py` | 统一驱动：`triage`（外层机会识别）、`plan-qat-bc`（生成 E0/E1 队列，支持 `--seed-recipe` 热启动）、`apply-step`、`init-e1-branch`、`match-recipe`（多模型 KB 4 层路由）、`export-recipes`（零 Agent 导出与 `--merge`）、`register-recipe`（AIDI/`hbdk-model-opt` 自定义工作区 E0/E1 清单入库）、`sync-kb`（多端共享状态与同步）、`kb-portal`（生成/刷新 `kb_portal.html` 与 `--apply-actions` 回写）、`report`（双 HTML 报告 + 自动触发 `export-recipes`） |
+| `scripts/compiler_presets.py` | AKO v3.4 编译器 `explicit_env` 分层预设（`B1_SAFE_CORE` / `B2_GRAPH_CLEANUP` / 信号门控 `B3_CONDITIONAL`）、硬禁列表与宿主 env 净化器 |
+| `scripts/l2_kb_advisor.py` | AKO v3.4 Layer-2 `knowledge_cards` 检索器与可执行负向守卫过滤引擎（`advise-kb`，自动接入 `triage` 与 `plan-qat-bc`） |
+| `scripts/summarize_opportunities.py` | 外层循环自动识别 5 类瓶颈机会（含 `AAE-skew` 6 核偏斜、`exposed_us` 临界路径暴露时间、TAE gap ≥30 us 聚类与 L2 知识卡片关联） |
+| `scripts/ako_unified_driver.py` | 统一驱动：`triage`、`plan-qat-bc`（v3.4 `d→b→c` + Preset + micro-grid + AIDI Wave A + L2 守卫）、`plan-balance-refine`（Wave B）、`advise-kb`、`probe-e1`（编译前 3-Seed E1 敏感度预筛）、`apply-step`、`init-e1-branch`、`match-recipe`、`export-recipes`、`register-recipe`、`sync-kb`、`kb-portal`、`report` |
 | `scripts/kb_config.py` | 全局共享知识库解析器与多端同步引擎：按 `CLI > AKO_RECIPE_KB > ~/.ako/config.json > OE-bucket > /workspace/ako_recipes_kb > ~/.ako/recipes_kb` 自动定位，支持本地镜像与 `ssh tar` 拉推同步 |
 | `scripts/build_kb_portal.py` | 共享知识库交互式 `hviz` 管理门户生成器（配合 `scripts/kb_portal_template.py`）：整合 Layer 1 已验证配方 + Layer 2 `knowledge_cards`，内嵌 YAML/SH/JSON/bc_patch（规避 `hviz` 452）、6 大视图与零后端变更闭环；`export-recipes` 自动触发重建 |
 | `scripts/export_recipes.py` | 零 Agent 确定性配方导出器：门禁准入校验（`accepted`）、写入 6 层 `topology_fingerprint` 与紧凑 KB `signature`、支持 `--merge` 增量建库、冻结 `_shared_runtime/` |

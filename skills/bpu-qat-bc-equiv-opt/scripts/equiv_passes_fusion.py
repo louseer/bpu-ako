@@ -508,7 +508,26 @@ def _match_decomposed_rmsnorm(mul_op: Operation, pos_of: Dict[Operation, int]) -
     }
 
 
-def apply_decomposed_rmsnorm_fusion(module, max_sites: Optional[int] = None) -> Dict[str, Any]:
+def _mod_allowed(
+    mod: str,
+    allow_mod_prefixes: Sequence[str] = (),
+    deny_mod_prefixes: Sequence[str] = (),
+) -> bool:
+    allow_pfxs = tuple(str(p).strip() for p in allow_mod_prefixes if str(p).strip())
+    deny_pfxs = tuple(str(p).strip() for p in deny_mod_prefixes if str(p).strip())
+    if allow_pfxs and not any(mod.startswith(p) or p in mod for p in allow_pfxs):
+        return False
+    if deny_pfxs and any(mod.startswith(p) or p in mod for p in deny_pfxs):
+        return False
+    return True
+
+
+def apply_decomposed_rmsnorm_fusion(
+    module,
+    max_sites: Optional[int] = None,
+    allow_mod_prefixes: Sequence[str] = (),
+    deny_mod_prefixes: Sequence[str] = (),
+) -> Dict[str, Any]:
     """Pass `E1-RMSNORM` (E1 Opt-In): Fold `x * rsqrt(mean(x^2) + eps)` into native `hbir.rms_norm`."""
     assert_pre_convert_qat_bc(module)
     if hbir is None or not hasattr(hbir, "rms_norm"):
@@ -522,7 +541,7 @@ def apply_decomposed_rmsnorm_fusion(module, max_sites: Optional[int] = None) -> 
         if all(len(list(r.uses)) == 0 for r in op.results):
             continue
         site = _match_decomposed_rmsnorm(op, pos_of)
-        if site is not None:
+        if site is not None and _mod_allowed(str(site.get("mod") or ""), allow_mod_prefixes, deny_mod_prefixes):
             matched.append(site)
             if max_sites is not None and len(matched) >= max_sites:
                 break
@@ -732,6 +751,8 @@ def apply_sibling_fusion(
     fuse_linear: bool = True,
     allow_e1_mixed_out_fq: bool = False,
     protect_attention_qkv: bool = True,
+    allow_mod_prefixes: Sequence[str] = (),
+    deny_mod_prefixes: Sequence[str] = (),
 ) -> Dict[str, Any]:
     """Pass `E-FUSE` (E0 Bit-Exact by default): Horizontally fuse sibling `1x1 hbir.conv`
     and `hbir.linear` branches sharing an input activation & input FakeQuant.
@@ -747,6 +768,10 @@ def apply_sibling_fusion(
 
     for idx, op in enumerate(ops[:-1]):
         if all(len(list(r.uses)) == 0 for r in op.results):
+            continue
+        if (allow_mod_prefixes or deny_mod_prefixes) and not _mod_allowed(
+            parse_mod_from_loc(op), allow_mod_prefixes, deny_mod_prefixes
+        ):
             continue
         if fuse_conv:
             c_info = _extract_conv1x1_weight_fq(op)
@@ -912,7 +937,12 @@ def apply_sibling_fusion(
     }
 
 
-def apply_resize_conv_commutation(module, max_sites: Optional[int] = None) -> Dict[str, Any]:
+def apply_resize_conv_commutation(
+    module,
+    max_sites: Optional[int] = None,
+    allow_mod_prefixes: Sequence[str] = (),
+    deny_mod_prefixes: Sequence[str] = (),
+) -> Dict[str, Any]:
     """Pass `E-COMMUTE` (E1 Opt-In): Move `1x1 hbir.conv(C_out <= C_in)` before upsampling `hbir.resize2d`."""
     assert_pre_convert_qat_bc(module)
     block = module.functions[0].op.regions[0].blocks[0]
@@ -922,7 +952,7 @@ def apply_resize_conv_commutation(module, max_sites: Optional[int] = None) -> Di
     matched_sites: List[Dict[str, Any]] = []
     for op in ops[:-1]:
         site = _match_resize2d_to_conv1x1(op, pos_of)
-        if site is not None:
+        if site is not None and _mod_allowed(str(site.get("mod") or ""), allow_mod_prefixes, deny_mod_prefixes):
             matched_sites.append(site)
             if max_sites is not None and len(matched_sites) >= max_sites:
                 break

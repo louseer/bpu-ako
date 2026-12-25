@@ -36,9 +36,179 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
+import compiler_presets as _compiler_presets  # noqa: E402
 import kb_config as _kb_config  # noqa: E402
+import l2_kb_advisor as _l2_advisor  # noqa: E402
 import recipe_matcher as _recipe_matcher  # noqa: E402
 import toolchain_probe as _toolchain_probe  # noqa: E402
+
+
+def _should_gate_hpc(
+    scan_doc: Dict[str, Any],
+    occ_doc: Optional[Dict[str, Any]] = None,
+    force_hpc: bool = False,
+    no_hpc: bool = False,
+) -> Tuple[bool, str]:
+    """Spill-gated HpcContext decision (AKO v3.4):
+      - `--no-hpc` disables c-layer manual HpcContext; `--force-hpc` enables it unconditionally.
+      - Default: skip manual HpcContext on REGIME_2/REGIME_4 or when `occ.json` proves low spill
+        (`< 1.0 MiB` activation DDR store) AND no explicit high-spill candidate exists.
+      - When `occ_doc` is absent (offline / scan-only), honor REGIME_1 scan candidates directly.
+    """
+    if no_hpc:
+        return False, "disabled via --no-hpc"
+    regime_raw = str(scan_doc.get("regime") or scan_doc.get("recommended_regime") or "REGIME_1").upper()
+    if not force_hpc and (any(tok in regime_raw for tok in ("REGIME_2", "REGIME_4")) or regime_raw in ("2", "4")):
+        return False, f"skipped for {regime_raw}"
+    if force_hpc:
+        return True, "forced via --force-hpc"
+    if occ_doc:
+        occ_sum = occ_doc.get("summary") or {}
+        occ_segs = occ_doc.get("segments") or []
+        total_spill_mb = float(
+            occ_sum.get("ddr_st_act_mb", occ_sum.get("ddr_act_store_mb", 0.0)) or 0.0
+        )
+        seg_spill_mb = sum(
+            float(s.get("ddr_st_act_mb", s.get("ddr_act_store_mb", 0.0)) or 0.0)
+            for s in occ_segs
+        )
+        eff_spill = max(total_spill_mb, seg_spill_mb)
+        l1m_peak = occ_sum.get("l1m_peak_mb")
+        if eff_spill < 1.0 and (l1m_peak is None or float(l1m_peak) >= 5.5):
+            return False, f"low activation spill ({eff_spill:.2f} MiB < 1.0 MiB) & healthy L1M peak ({l1m_peak} MiB)"
+        return True, f"spill-gated enabled (spill={eff_spill:.2f} MiB, l1m_peak={l1m_peak})"
+    return True, f"REGIME_1 scan candidates ({regime_raw})"
+
+
+def build_aidi_microgrid_wave(
+    *,
+    base_equiv_spec: Dict[str, Any],
+    base_recipe: Dict[str, Any],
+    preset_bundle: Dict[str, Any],
+    signals: Dict[str, Any],
+    sweep_lgs: Tuple[int, ...] = (60,),
+    sweep_balances: Tuple[int, ...] = (100, 90),
+    baseline_l2m_mb: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Generate Wave A parallel micro-grid manifest for AIDI CPU cluster dispatch (AKO v3.4).
+
+    Core 6-arm Wave A:
+      {B1, B1+B2+B3_gated} x {lg in (60, 36)} x {balance in (100, 90)} (compact curated 6 arms)
+      + optional `lg=28` arm when `op_count >= 10000` (e.g. 3in1 super-graphs).
+    """
+    b1 = preset_bundle["b1"]
+    b_full = preset_bundle["selected_full"] or preset_bundle["b1_b2_b3"]
+    op_count = int(signals.get("op_count") or 0)
+
+    primary_lg = sweep_lgs[0] if sweep_lgs else 60
+    alt_lg = 36 if primary_lg != 36 else 60
+    b_hi = sweep_balances[0] if sweep_balances else 100
+    b_lo = next((b for b in sweep_balances if b != b_hi), 90)
+    # Respect low-balance L1M saturation guard on L2M=0
+    if baseline_l2m_mb is not None and baseline_l2m_mb <= 0.0 and b_lo < 80:
+        b_lo = 90
+
+    raw_arms = [
+        ("waveA_b1_lg60_bal100", "B1", primary_lg, b_hi, b1),
+        ("waveA_full_lg60_bal100", "B1+B2+B3_gated", primary_lg, b_hi, b_full),
+        ("waveA_full_lg60_bal90", "B1+B2+B3_gated", primary_lg, b_lo, b_full),
+        ("waveA_b1_lg36_bal100", "B1", alt_lg, b_hi, b1),
+        ("waveA_full_lg36_bal100", "B1+B2+B3_gated", alt_lg, b_hi, b_full),
+        ("waveA_full_lg36_bal90", "B1+B2+B3_gated", alt_lg, b_lo, b_full),
+    ]
+    if op_count >= 10000:
+        raw_arms.append(("waveA_full_lg28_bal90", "B1+B2+B3_gated", 28, b_lo, b_full))
+
+    arms: List[Dict[str, Any]] = []
+    for idx, (aname, ptag, lg_v, bal_v, env_d) in enumerate(raw_arms, 1):
+        arms.append({
+            "arm_id": f"A{idx:02d}",
+            "name": aname,
+            "preset_tag": ptag,
+            "tier": "E0",
+            "compile_opts_patch": {
+                "max_layer_group_size": int(lg_v),
+                "balance": int(bal_v),
+                "explicit_env": copy.deepcopy(env_d),
+            },
+            "equiv_spec": copy.deepcopy(base_equiv_spec),
+            "recipe": copy.deepcopy(base_recipe),
+        })
+
+    return {
+        "schema_version": "ako-aidi-microgrid-wave-v1",
+        "wave": "A",
+        "op_count": op_count,
+        "baseline_l2m_mb": baseline_l2m_mb,
+        "total_arms": len(arms),
+        "wave_b_trigger": "Run `ako_unified_driver.py plan-balance-refine` if bal=90 beats bal=100 by > 2*noise_us",
+        "arms": arms,
+    }
+
+
+def generate_balance_refine_steps(
+    *,
+    base_equiv_spec: Dict[str, Any],
+    base_recipe: Dict[str, Any],
+    base_compile_opts: Dict[str, Any],
+    bal100_us: float,
+    bal90_us: float,
+    noise_us: float,
+    refine_points: Tuple[int, ...] = (85, 88, 91, 92),
+    baseline_l2m_mb: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Wave B local balance refinement around the 90 plateau (`{85, 88, 91, 92}`), triggered
+    ONLY when `bal=90` beats `bal=100` by `> 2 * noise_us` (probing the `91 -> 92` VPU cliff)."""
+    gain_us = float(bal100_us) - float(bal90_us)
+    threshold_us = 2.0 * max(0.0, float(noise_us))
+    triggered = gain_us > threshold_us
+    steps: List[Dict[str, Any]] = []
+
+    if triggered:
+        base_env = copy.deepcopy(base_compile_opts.get("explicit_env") or {})
+        base_lg = base_compile_opts.get("max_layer_group_size")
+        for b_pt in refine_points:
+            if baseline_l2m_mb is not None and baseline_l2m_mb <= 0.0 and int(b_pt) < 80:
+                continue
+            patch: Dict[str, Any] = {"balance": int(b_pt)}
+            if base_lg is not None:
+                patch["max_layer_group_size"] = int(base_lg)
+            if base_env:
+                patch["explicit_env"] = copy.deepcopy(base_env)
+            steps.append({
+                "step_id": len(steps) + 1,
+                "tier": "E0",
+                "name": f"waveB_balance_refine_{int(b_pt)}",
+                "layer": "b",
+                "path_kind": "compile-knobs",
+                "opp_id": "O-R1-BAL",
+                "levels": ["B"],
+                "target_metric": "span_us",
+                "hypothesis": (
+                    f"[Wave B Balance Refine] Probe balance={int(b_pt)} around golden plateau [88..91] "
+                    f"(bal=90 won by -{gain_us:.1f}us > 2*noise={threshold_us:.1f}us; guards 91->92 VPU cliff)"
+                ),
+                "equiv_spec": copy.deepcopy(base_equiv_spec),
+                "recipe": copy.deepcopy(base_recipe),
+                "compile_opts_patch": patch,
+            })
+
+    return {
+        "schema_version": "ako-balance-refine-v1",
+        "wave": "B",
+        "triggered": triggered,
+        "bal100_us": float(bal100_us),
+        "bal90_us": float(bal90_us),
+        "gain_us": round(gain_us, 3),
+        "noise_us": float(noise_us),
+        "threshold_us": round(threshold_us, 3),
+        "reason": (
+            f"TRIGGERED: bal=90 beat bal=100 by {gain_us:.1f} us (> 2*noise {threshold_us:.1f} us)"
+            if triggered
+            else f"SKIPPED: gain {gain_us:.1f} us <= 2*noise {threshold_us:.1f} us"
+        ),
+        "steps": steps,
+    }
 
 
 def _parse_build_from_result(result_txt: str) -> Optional[str]:
@@ -93,24 +263,32 @@ def generate_candidates_from_scan(
     allow_l2m_search: bool = False,
     sweep_lgs: Tuple[int, ...] = (60,),
     seed_recipe_doc: Optional[Dict[str, Any]] = None,
+    *,
+    sweep_balances: Tuple[int, ...] = (100, 90),
+    compiler_presets: str = "auto",
+    compile_mode: str = "local",
+    prof_summary: Optional[Dict[str, Any]] = None,
+    occ_doc: Optional[Dict[str, Any]] = None,
+    force_hpc: bool = False,
+    no_hpc: bool = False,
+    l2_advice: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """Translate decoupled `bpu-qat-bc-equiv-opt` + `bpu-qat-bc-hpc-opt` scan reports into
-    strict single-variable AKO iteration steps (`BC_EQUIV -> BC_HPC -> B`).
+    strict single-variable AKO v3.4 iteration steps:
 
-    When `seed_recipe_doc` is supplied (Recipe-Seeded AKO Warm-Start), emits:
-      1. Step 1 (`seed_replay_<model>`): Full statically-pruned seed recipe combo
-         (equiv_spec + matched HPC regions + portable compile_opts, baseline L2M locked).
-      2. Prioritized single-variable seed decomposition fallback steps (equiv-only,
-         then equiv + HPC regions) so any regression in Step 1 isolates cleanly.
-      3. Deduplicated incremental cold-start opportunities discovered on the new `.bc`
-         that were not already covered by the seed recipe.
+        **d (`BC_EQUIV` incl. built-in BEV/DiT patterns)
+         → b (Compiler Presets B1 / B1+B2+B3_gated + `lg x balance` micro-grid)
+         → c (Spill-Gated `HpcContext`, top 2 non-BARRIER regions)**
 
     Default search-space policy:
       1. L2M search is DISABLED by default (`allow_l2m_search=False`); `max_l2m_size` / `max_l2m_mb`
          stays strictly identical to the baseline model (`compile_opts.json` / `ref_deploy.hbm`).
-      2. `max_layer_group_size` search evaluates ONLY `lg=60` (`sweep_lgs=(60,)`) by default.
+      2. Compiler presets (`B1` safe core, `B1+B2+B3_gated`) and compact `lg x balance`
+         micro-grid run BEFORE manual `HpcContext` (`d -> b -> c`), backed by empirical
+         attribution across all 12 accepted Layer-1 recipes.
+      3. When `l2_advice` is supplied, hard-forbidden / conditional-sign-flip steps are filtered
+         via Layer-2 guardrails (`filter_steps_with_l2_guards`).
     """
-    regime_raw = str(scan_doc.get("regime") or scan_doc.get("recommended_regime") or "REGIME_1")
     candidates_raw = (
         scan_doc.get("candidates")
         or scan_doc.get("top_candidates")
@@ -118,6 +296,17 @@ def generate_candidates_from_scan(
         or []
     )
     baseline_l2m_mb = _infer_baseline_l2m_mb(scan_doc, base_compile_opts)
+    signals = _compiler_presets.extract_model_signals(
+        scan_doc=scan_doc,
+        equiv_scan_doc=equiv_scan_doc,
+        prof_summary=prof_summary,
+        baseline_l2m_mb=baseline_l2m_mb,
+    )
+    preset_bundle = _compiler_presets.build_compiler_preset_envs(
+        signals=signals,
+        preset_mode=compiler_presets,
+        tier="E0",
+    )
 
     steps: List[Dict[str, Any]] = []
     cur_equiv: Dict[str, Any] = {
@@ -125,6 +314,12 @@ def generate_candidates_from_scan(
         "enable_redundancy_elim": True,
         "enable_cse": True,
         "enable_sibling_fusion": False,
+        "enable_homog_separable_1d": False,
+        "enable_f16_sat_clip_bypass": False,
+        "enable_layernorm_pre_transpose": False,
+        "enable_concat_flatten": False,
+        "enable_zero_keepalive_reassoc": False,
+        "enable_f16_mul_roundtrip_elim": False,
         "fuse_conv": True,
         "fuse_linear": True,
         "protect_attention_qkv": True,
@@ -151,6 +346,8 @@ def generate_candidates_from_scan(
     seed_covered_cse_redund = False
     seed_covered_sibling_fuse = False
     seed_covered_qkv_fuse = False
+    seed_covered_bev = False
+    seed_covered_env = False
 
     if seed_recipe_doc:
         src_model = str(seed_recipe_doc.get("source_model_id") or "seed")
@@ -189,6 +386,8 @@ def generate_candidates_from_scan(
         )
         if "max_layer_group_size" in seed_opts_patch:
             seeded_lgs.add(int(seed_opts_patch["max_layer_group_size"]))
+        if seed_opts_patch.get("explicit_env"):
+            seed_covered_env = True
 
         seed_levels: List[str] = []
         if any(seed_eq.get(k) for k in ("enable_bc_patch", "enable_redundancy_elim", "enable_cse", "enable_sibling_fusion")):
@@ -203,7 +402,7 @@ def generate_candidates_from_scan(
         seed_step: Dict[str, Any] = {
             "step_id": len(steps) + 1,
             "name": f"seed_replay_{src_model}_{src_tier}",
-            "layer": "d+c+b",
+            "layer": "d+b+c",
             "path_kind": "seed-warm-start",
             "opp_id": "O-R1-00",
             "levels": seed_levels,
@@ -221,7 +420,6 @@ def generate_candidates_from_scan(
             seed_step["bc_patch_source"] = seed_recipe_doc["bc_patch_source"]
         steps.append(seed_step)
 
-        # Single-variable fallback decomposition when combo has multiple active axes
         has_eq_axis = "BC_EQUIV" in seed_levels
         has_hpc_axis = "BC_HPC" in seed_levels
         has_b_axis = "B" in seed_levels
@@ -264,20 +462,42 @@ def generate_candidates_from_scan(
                 hpc_only_step["bc_patch_source"] = seed_recipe_doc["bc_patch_source"]
             steps.append(hpc_only_step)
 
-        # Advance baseline cursor for incremental new-opportunity steps
         cur_equiv = copy.deepcopy(seed_eq)
         cur_recipe = copy.deepcopy(seed_hpc)
         seed_covered_cse_redund = bool(seed_eq.get("enable_cse") and seed_eq.get("enable_redundancy_elim"))
         seed_covered_sibling_fuse = bool(seed_eq.get("enable_sibling_fusion"))
         seed_covered_qkv_fuse = bool(seed_eq.get("enable_sibling_fusion") and not seed_eq.get("protect_attention_qkv", True))
+        seed_covered_bev = any(
+            bool(seed_eq.get(k))
+            for k in (
+                "enable_homog_separable_1d",
+                "enable_f16_sat_clip_bypass",
+                "enable_layernorm_pre_transpose",
+                "enable_concat_flatten",
+                "enable_zero_keepalive_reassoc",
+            )
+        )
 
+    # =========================================================================
+    # LAYER d: Pre-Convert QAT .bc Equivalence Passes (`BC_EQUIV`, pure E0)
+    # =========================================================================
     if equiv_scan_doc is not None:
         cse_cnt = int((equiv_scan_doc.get("e_cse") or {}).get("total_cse_eliminated") or 0)
         red_cnt = sum(int(v) for v in (equiv_scan_doc.get("e_redund") or {}).values())
+        bev_info = equiv_scan_doc.get("e_bev_patterns") or {}
+        bev_hits = int(bev_info.get("total_e0_pattern_hits") or 0)
+
         if not seed_covered_cse_redund:
             cur_equiv = copy.deepcopy(cur_equiv)
             cur_equiv["enable_redundancy_elim"] = True
             cur_equiv["enable_cse"] = True
+            if bev_hits > 0 and not seed_covered_bev:
+                cur_equiv["enable_homog_separable_1d"] = bool(bev_info.get("homog_separable_1d_count"))
+                cur_equiv["enable_f16_sat_clip_bypass"] = bool(bev_info.get("f16_sat_clip_count"))
+                cur_equiv["enable_layernorm_pre_transpose"] = bool(bev_info.get("layernorm_pre_transpose_count"))
+                cur_equiv["enable_concat_flatten"] = bool(bev_info.get("concat_flatten_count"))
+                cur_equiv["enable_zero_keepalive_reassoc"] = bool(bev_info.get("zero_keepalive_adds_saved"))
+            bev_tag = f" + E-BEV ({bev_hits} structural hits)" if bev_hits > 0 else ""
             steps.append({
                 "step_id": len(steps) + 1,
                 "name": "e0_cse_and_redundancy_elim",
@@ -287,8 +507,8 @@ def generate_candidates_from_scan(
                 "levels": ["BC_EQUIV"],
                 "target_metric": "span_us",
                 "hypothesis": (
-                    f"Apply pre-convert E0 equivalence passes E-REDUND ({red_cnt} rewrites: bounded f16 clip / "
-                    f"concat const fold / tile hoist) + E-CSE ({cse_cnt} duplicate ops across steps/blocks)"
+                    f"Apply pre-convert E0 equivalence passes E-REDUND ({red_cnt} rewrites) "
+                    f"+ E-CSE ({cse_cnt} duplicate ops){bev_tag}"
                 ),
                 "equiv_spec": copy.deepcopy(cur_equiv),
                 "recipe": copy.deepcopy(cur_recipe),
@@ -354,24 +574,169 @@ def generate_candidates_from_scan(
             "compile_opts_patch": {},
         })
 
-    # Regime 1 (`BC_HPC`): Add top Conv spill/transpose blocks one region per iteration.
-    # Sync with `bpu-qat-bc-hpc-opt` v3.6:
-    #   1) Deprioritize `BARRIER_RISK_OVERLAP` candidates (Law 7) and auto-enable fine-grained
-    #      `block_partition` when high cross-module overlap is detected;
-    #   2) Bind `in_layout="LsAny"`, `out_layout="Ls16WxC"`, and non-splitting `tiling=[[1, 1]]`
-    #      so HBDK4 genuinely activates `b30fusion.generic` + Tier-1 L1M/L2M differentiation
-    #      without redundant entry `trans_layout` or 3x3 halo tiling explosions;
-    #   3) Respect baseline L2M lock: if baseline has L2M disabled (`<= 0`), force `L1M`.
-    regime_upper = regime_raw.upper()
-    is_skip_hpc_regime = any(tok in regime_upper for tok in ("REGIME_2", "REGIME_4")) or regime_upper in ("2", "4")
-    if not is_skip_hpc_regime:
+    # =========================================================================
+    # LAYER b (AKO v3.4 Priority #2, BEFORE c): Compiler Presets + lg/balance Micro-Grid
+    # =========================================================================
+    primary_lg = sweep_lgs[0] if sweep_lgs else 60
+    base_lg = base_compile_opts.get("max_layer_group_size")
+    base_bal = int(base_compile_opts.get("balance", 100))
+    use_presets = (preset_bundle["mode"] != "none") and not seed_covered_env
+
+    # Single-point lg sweep (preserving legacy step name `sweep_max_lg_<lg>` when lg differs from baseline)
+    for lg in sweep_lgs:
+        if base_lg == lg or lg in seeded_lgs:
+            continue
+        steps.append({
+            "step_id": len(steps) + 1,
+            "name": f"sweep_max_lg_{lg}",
+            "layer": "b",
+            "path_kind": "compile-knobs",
+            "opp_id": "O-R1-01",
+            "levels": ["B"],
+            "target_metric": "ld_mb",
+            "hypothesis": f"Tune compiler max_layer_group_size={lg} (baseline L2M strictly locked)",
+            "equiv_spec": copy.deepcopy(cur_equiv),
+            "recipe": copy.deepcopy(cur_recipe),
+            "compile_opts_patch": {"max_layer_group_size": lg},
+        })
+
+    if use_presets:
+        b1_env = preset_bundle["b1"]
+        full_env = preset_bundle["selected_full"]
+        b3_enabled_keys = sorted(preset_bundle["b3_enabled"].keys())
+
+        # b-1: Safe Core Preset B1 + primary_lg + bal=100
+        patch_b1: Dict[str, Any] = {"explicit_env": copy.deepcopy(b1_env), "balance": base_bal}
+        if base_lg != primary_lg:
+            patch_b1["max_layer_group_size"] = primary_lg
+        steps.append({
+            "step_id": len(steps) + 1,
+            "name": f"compiler_preset_b1_lg{primary_lg}_bal{base_bal}",
+            "layer": "b",
+            "path_kind": "compile-knobs",
+            "opp_id": "O-R1-01",
+            "levels": ["B"],
+            "target_metric": "span_us",
+            "hypothesis": (
+                f"Apply AKO v3.4 Compiler Preset B1 Safe Core ({len(b1_env)} E0 flags: Post-DP Coalesce 800/16, "
+                f"WARP_SPLIT_AT_HW=0, OOO-Load, VPU Warp2D Fast) @ lg={primary_lg}, bal={base_bal}"
+            ),
+            "equiv_spec": copy.deepcopy(cur_equiv),
+            "recipe": copy.deepcopy(cur_recipe),
+            "compile_opts_patch": patch_b1,
+        })
+
+        # b-2: Full Gated Preset B1+B2+B3_gated + primary_lg + bal=100 (only if richer than B1)
+        if full_env != b1_env:
+            patch_full: Dict[str, Any] = {"explicit_env": copy.deepcopy(full_env), "balance": base_bal}
+            if base_lg != primary_lg:
+                patch_full["max_layer_group_size"] = primary_lg
+            b3_note = f" + B3_gated={b3_enabled_keys}" if b3_enabled_keys else ""
+            steps.append({
+                "step_id": len(steps) + 1,
+                "name": f"compiler_preset_full_lg{primary_lg}_bal{base_bal}",
+                "layer": "b",
+                "path_kind": "compile-knobs",
+                "opp_id": "O-R1-01",
+                "levels": ["B"],
+                "target_metric": "span_us",
+                "hypothesis": (
+                    f"Apply AKO v3.4 Compiler Preset {preset_bundle['mode']} ({len(full_env)} E0 flags: B1 + B2 "
+                    f"Graph/Attention Cleanup{b3_note}) @ lg={primary_lg}, bal={base_bal}"
+                ),
+                "equiv_spec": copy.deepcopy(cur_equiv),
+                "recipe": copy.deepcopy(cur_recipe),
+                "compile_opts_patch": patch_full,
+            })
+
+        active_env = full_env if full_env else b1_env
+
+        # b-3: Balance micro-grid probe (e.g. bal=90 vs bal=100)
+        for bal in sweep_balances:
+            if int(bal) == base_bal:
+                continue
+            patch_bal: Dict[str, Any] = {"explicit_env": copy.deepcopy(active_env), "balance": int(bal)}
+            if base_lg != primary_lg:
+                patch_bal["max_layer_group_size"] = primary_lg
+            steps.append({
+                "step_id": len(steps) + 1,
+                "name": f"compiler_microgrid_lg{primary_lg}_bal{int(bal)}",
+                "layer": "b",
+                "path_kind": "compile-knobs",
+                "opp_id": "O-R1-01",
+                "levels": ["B"],
+                "target_metric": "span_us",
+                "hypothesis": (
+                    f"Probe 2D micro-grid balance={int(bal)} (vs {base_bal}) with Preset {preset_bundle['mode']} "
+                    f"@ lg={primary_lg} (avoids 91->92 VPU cliff; triggers Wave B refine if gain > 2*noise)"
+                ),
+                "equiv_spec": copy.deepcopy(cur_equiv),
+                "recipe": copy.deepcopy(cur_recipe),
+                "compile_opts_patch": patch_bal,
+            })
+
+        # b-4: Compact alt-lg micro-grid point (`lg=36`, plus `lg=28` on >=10k-op super-graphs)
+        alt_lgs: List[int] = []
+        if 36 not in sweep_lgs and 36 not in seeded_lgs and base_lg != 36:
+            alt_lgs.append(36)
+        if int(signals.get("op_count") or 0) >= 10000 and 28 not in sweep_lgs and 28 not in seeded_lgs:
+            alt_lgs.append(28)
+        for alg in alt_lgs:
+            steps.append({
+                "step_id": len(steps) + 1,
+                "name": f"compiler_microgrid_lg{alg}_bal{base_bal}",
+                "layer": "b",
+                "path_kind": "compile-knobs",
+                "opp_id": "O-R1-01",
+                "levels": ["B"],
+                "target_metric": "span_us",
+                "hypothesis": (
+                    f"Probe 2D micro-grid max_layer_group_size={alg} with Post-DP Coalesce 800/16 "
+                    f"(proven to beat lg=60 on dense multi-stage graphs like 1204T1_dt_3in1)"
+                ),
+                "equiv_spec": copy.deepcopy(cur_equiv),
+                "recipe": copy.deepcopy(cur_recipe),
+                "compile_opts_patch": {
+                    "max_layer_group_size": alg,
+                    "balance": base_bal,
+                    "explicit_env": copy.deepcopy(active_env),
+                },
+            })
+
+    # Opt-in L2M quota search (DISABLED by default; L2M stays identical to baseline)
+    if allow_l2m_search:
+        sweet_l2m = 8.0 if whole_chip_l2m_mb <= 12.0 else 12.0
+        if baseline_l2m_mb != sweet_l2m:
+            steps.append({
+                "step_id": len(steps) + 1,
+                "name": f"lock_l2m_quota_{int(sweet_l2m)}m",
+                "layer": "b",
+                "path_kind": "compile-knobs",
+                "opp_id": "O-R1-02",
+                "levels": ["B"],
+                "target_metric": "LL2M",
+                "hypothesis": f"Explicit opt-in L2M quota search {sweet_l2m:.0f} MiB (chip total {whole_chip_l2m_mb:.0f} MiB)",
+                "equiv_spec": copy.deepcopy(cur_equiv),
+                "recipe": copy.deepcopy(cur_recipe),
+                "compile_opts_patch": {"max_l2m_mb": sweet_l2m},
+            })
+
+    # =========================================================================
+    # LAYER c (AKO v3.4 Priority #3, Spill-Gated): Block-Level HpcContext (`BC_HPC`)
+    # =========================================================================
+    enable_hpc_layer, hpc_gate_reason = _should_gate_hpc(
+        scan_doc, occ_doc=occ_doc, force_hpc=force_hpc, no_hpc=no_hpc
+    )
+    if enable_hpc_layer:
         eligible_cands = [m for m in candidates_raw if m.get("eligible", True) is not False]
         ordered_cands = sorted(
             eligible_cands,
             key=lambda m: ("BARRIER_RISK_OVERLAP" in (m.get("flags") or []),),
         )
+        # Keep top-2 by default (up to 4 if --force-hpc) to stay surgical & low-overhead
+        max_hpc_regions = 4 if force_hpc else 2
         added_regions: List[Dict[str, Any]] = copy.deepcopy(cur_recipe.get("regions") or [])
-        for idx, mod in enumerate(ordered_cands[:4]):
+        for idx, mod in enumerate(ordered_cands[:max_hpc_regions]):
             prefix = mod.get("prefix") or mod.get("mod_prefix") or mod.get("module") or mod.get("name")
             if not prefix or prefix in seeded_region_prefixes:
                 continue
@@ -411,9 +776,8 @@ def generate_candidates_from_scan(
                 "levels": ["BC_HPC"],
                 "target_metric": "st_mb",
                 "hypothesis": (
-                    f"Wrap {prefix} ({conv_cnt} convs) in Pure-NHWC HpcContext "
-                    f"({mem_space}, in=LsAny, out=Ls16WxC, tiling=[[1,1]], baseline L2M locked) "
-                    f"to activate on-chip residency and cut DDR activation spill{barrier_note}"
+                    f"[Spill-Gated HPC: {hpc_gate_reason}] Wrap {prefix} ({conv_cnt} convs) in Pure-NHWC HpcContext "
+                    f"({mem_space}, in=LsAny, out=Ls16WxC, tiling=[[1,1]], baseline L2M locked){barrier_note}"
                 ),
                 "equiv_spec": copy.deepcopy(cur_equiv),
                 "recipe": rec_i,
@@ -421,48 +785,11 @@ def generate_candidates_from_scan(
             })
         cur_recipe["regions"] = copy.deepcopy(added_regions)
 
-    # Compiler schedule sweep (`b`: single value `lg=60` by default to avoid cold-cache blowup)
-    for lg in sweep_lgs:
-        if base_compile_opts.get("max_layer_group_size") == lg or lg in seeded_lgs:
-            continue
-        steps.append({
-            "step_id": len(steps) + 1,
-            "name": f"sweep_max_lg_{lg}",
-            "layer": "b",
-            "path_kind": "compile-knobs",
-            "opp_id": "O-R1-01",
-            "levels": ["B"],
-            "target_metric": "ld_mb",
-            "hypothesis": f"Tune compiler max_layer_group_size={lg} (single-point sweet spot, keeping L2M identical to baseline)",
-            "equiv_spec": copy.deepcopy(cur_equiv),
-            "recipe": copy.deepcopy(cur_recipe),
-            "compile_opts_patch": {"max_layer_group_size": lg},
-        })
-
-    # Opt-in L2M quota search (DISABLED by default; L2M stays identical to baseline unless user explicitly requests L2M search)
-    if allow_l2m_search:
-        sweet_l2m = 8.0 if whole_chip_l2m_mb <= 12.0 else 12.0
-        if baseline_l2m_mb != sweet_l2m:
-            steps.append({
-                "step_id": len(steps) + 1,
-                "name": f"lock_l2m_quota_{int(sweet_l2m)}m",
-                "layer": "b",
-                "path_kind": "compile-knobs",
-                "opp_id": "O-R1-02",
-                "levels": ["B"],
-                "target_metric": "LL2M",
-                "hypothesis": f"Explicit opt-in L2M quota search {sweet_l2m:.0f} MiB (chip total {whole_chip_l2m_mb:.0f} MiB)",
-                "equiv_spec": copy.deepcopy(cur_equiv),
-                "recipe": copy.deepcopy(cur_recipe),
-                "compile_opts_patch": {"max_l2m_mb": sweet_l2m},
-            })
-
-    # NOTE: High-priority E0 trunk NEVER mixes E1 candidates by default.
-    # Only if a caller explicitly calls `generate_candidates_from_scan(..., allow_e1=True)` in legacy Python API
-    # do we append E1 at the very end; CLI `plan-qat-bc` always isolates E1 into `state/qat_bc_e1_candidates.json`
-    # for the post-E0 independent verification branch (`init-e1-branch` -> `ako/e1-opt`).
     for st in steps:
         st.setdefault("tier", "E0")
+
+    if l2_advice is not None:
+        steps, _ = _l2_advisor.filter_steps_with_l2_guards(steps, l2_advice, signals=signals)
 
     if allow_e1:
         for e1_st in generate_e1_branch_candidates(
@@ -474,6 +801,7 @@ def generate_candidates_from_scan(
             st_copy["step_id"] = len(steps) + 1
             steps.append(st_copy)
 
+    _ = compile_mode  # Wave A manifest is built alongside steps in `cmd_plan_qat_bc`
     return steps
 
 
@@ -481,13 +809,47 @@ def generate_e1_branch_candidates(
     base_equiv_spec: Dict[str, Any],
     base_recipe: Dict[str, Any],
     equiv_scan_doc: Optional[Dict[str, Any]] = None,
+    e1_probe_doc: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """Generate post-E0 single-variable E1 mathematical-equivalence candidates for the
-    independent `ako/e1-opt` verification branch. Each step carries `equiv_spec_patch` so
-    consecutive E1 iterations stack cleanly on top of whichever prior E1 step won.
+    independent `ako/e1-opt` verification branch.
+
+    AKO v3.4: When `e1_probe_doc` (output of `probe-e1` / `e1_sensitivity_probe.py`) is supplied:
+      - Automatically prunes passes with `PRUNE_EARLY` and no safe isolated prefixes (saving
+        hours of futile full-model compiles!).
+      - Automatically attaches `e1_allow_mod_prefixes_by_pass` / `e1_deny_mod_prefixes_by_pass`
+        onto branch-isolated steps so toxic heads (e.g. `god`) are skipped while safe heads pass.
+      - Includes opt-in `E-POSTNORM-F16` (`enable_f16_mul_roundtrip_elim`) when scanned > 0.
     """
     e1_info = (equiv_scan_doc or {}).get("e1_opportunities") or {}
     fuse_after = (equiv_scan_doc or {}).get("e_fuse_unlocked_after_cse") or {}
+    probe_passes = (e1_probe_doc or {}).get("passes") or {}
+
+    def _probe_filter(pass_name: str) -> Tuple[bool, Dict[str, Any], str]:
+        if pass_name not in probe_passes:
+            return True, {}, ""
+        pr = probe_passes[pass_name]
+        gev = pr.get("global_eval") or {}
+        iso = pr.get("isolation")
+        verdict = str(gev.get("verdict") or "")
+        min_cos = gev.get("min_cos")
+        if verdict == "PASS_HIGH_CONF":
+            return True, {}, f" [probe-e1: PASS_HIGH_CONF min_cos={min_cos}]"
+        if iso:
+            safe_pfxs = list(iso.get("safe_allow_prefixes") or [])
+            deny_pfxs = list(iso.get("toxic_deny_prefixes") or [])
+            if not safe_pfxs:
+                return False, {}, f" [probe-e1: PRUNE_EARLY all branches toxic]"
+            patch_extra = {
+                "e1_allow_mod_prefixes_by_pass": {pass_name: safe_pfxs},
+                "e1_deny_mod_prefixes_by_pass": {pass_name: deny_pfxs},
+            }
+            c_cos = (iso.get("combined_eval") or {}).get("min_cos")
+            return True, patch_extra, f" [probe-e1 isolated allow={safe_pfxs} deny={deny_pfxs} min_cos={c_cos}]"
+        if verdict == "BORDERLINE":
+            return True, {}, f" [probe-e1: BORDERLINE min_cos={min_cos}]"
+        return False, {}, f" [probe-e1: PRUNE_EARLY min_cos={min_cos}]"
+
     raw_commute = (
         e1_info["resize_conv1x1_count"]
         if "resize_conv1x1_count" in e1_info
@@ -503,72 +865,121 @@ def generate_e1_branch_candidates(
     mixed_fq_cnt = int(e1_info.get("mixed_out_fq_extra_conv_groups") or 0) + int(
         e1_info.get("mixed_out_fq_extra_linear_groups") or 0
     )
+    f16_mul_rt_cnt = int(e1_info.get("f16_mul_roundtrip_count") or 0)
 
     e1_steps: List[Dict[str, Any]] = []
     running_eq = copy.deepcopy(base_equiv_spec)
 
     if commute_cnt > 0:
-        running_eq = copy.deepcopy(running_eq)
-        running_eq["allow_e1_commute"] = True
-        e1_steps.append({
-            "step_id": len(e1_steps) + 1,
-            "tier": "E1",
-            "branch": "ako/e1-opt",
-            "name": "e1_resize_conv_commutation",
-            "levels": ["BC_EQUIV_E1"],
-            "target_metric": "tae_busy_us",
-            "hypothesis": (
-                f"[Post-E0 E1 Branch] Enable Pass E1-COMMUTE ({commute_cnt} Resize2d <-> 1x1 Conv sites: "
-                f"-75% 1x1 MACs & -50% upsample/transpose channels, gated by cos >= 0.999 & net gain vs E0 best)"
-            ),
-            "equiv_spec_patch": {"allow_e1_commute": True},
-            "equiv_spec": copy.deepcopy(running_eq),
-            "recipe": copy.deepcopy(base_recipe),
-            "compile_opts_patch": {},
-        })
+        ok, extra, pnote = _probe_filter("e1_commute")
+        if ok:
+            patch_d: Dict[str, Any] = {"allow_e1_commute": True, **extra}
+            running_eq = copy.deepcopy(running_eq)
+            running_eq.update(copy.deepcopy(patch_d))
+            e1_steps.append({
+                "step_id": len(e1_steps) + 1,
+                "tier": "E1",
+                "branch": "ako/e1-opt",
+                "name": "e1_resize_conv_commutation",
+                "levels": ["BC_EQUIV_E1"],
+                "target_metric": "tae_busy_us",
+                "hypothesis": (
+                    f"[Post-E0 E1 Branch] Enable Pass E1-COMMUTE ({commute_cnt} Resize2d <-> 1x1 Conv sites: "
+                    f"-75% 1x1 MACs & -50% upsample/transpose channels, gated by cos >= 0.999 & net gain vs E0 best){pnote}"
+                ),
+                "equiv_spec_patch": patch_d,
+                "equiv_spec": copy.deepcopy(running_eq),
+                "recipe": copy.deepcopy(base_recipe),
+                "compile_opts_patch": {},
+            })
 
     if rmsnorm_cnt > 0:
-        running_eq = copy.deepcopy(running_eq)
-        running_eq["allow_e1_rmsnorm_fusion"] = True
-        e1_steps.append({
-            "step_id": len(e1_steps) + 1,
-            "tier": "E1",
-            "branch": "ako/e1-opt",
-            "name": "e1_decomposed_rmsnorm_fusion",
-            "levels": ["BC_EQUIV_E1"],
-            "target_metric": "vpu_busy_us",
-            "hypothesis": (
-                f"[Post-E0 E1 Branch] Enable Pass E1-RMSNORM ({rmsnorm_cnt} unrolled x*rsqrt(mean(x^2)+eps) "
-                f"subgraphs folded into native hbir.rms_norm -> b30vpu.rmsnorm_head, gated by cos >= 0.999)"
-            ),
-            "equiv_spec_patch": {"allow_e1_rmsnorm_fusion": True},
-            "equiv_spec": copy.deepcopy(running_eq),
-            "recipe": copy.deepcopy(base_recipe),
-            "compile_opts_patch": {},
-        })
+        ok, extra, pnote = _probe_filter("e1_rmsnorm")
+        if ok:
+            patch_d = {"allow_e1_rmsnorm_fusion": True, **extra}
+            running_eq = copy.deepcopy(running_eq)
+            running_eq.update(copy.deepcopy(patch_d))
+            e1_steps.append({
+                "step_id": len(e1_steps) + 1,
+                "tier": "E1",
+                "branch": "ako/e1-opt",
+                "name": "e1_decomposed_rmsnorm_fusion",
+                "levels": ["BC_EQUIV_E1"],
+                "target_metric": "vpu_busy_us",
+                "hypothesis": (
+                    f"[Post-E0 E1 Branch] Enable Pass E1-RMSNORM ({rmsnorm_cnt} unrolled x*rsqrt(mean(x^2)+eps) "
+                    f"subgraphs folded into native hbir.rms_norm -> b30vpu.rmsnorm_head, gated by cos >= 0.999){pnote}"
+                ),
+                "equiv_spec_patch": patch_d,
+                "equiv_spec": copy.deepcopy(running_eq),
+                "recipe": copy.deepcopy(base_recipe),
+                "compile_opts_patch": {},
+            })
 
     if mixed_fq_cnt > 0 or equiv_scan_doc is None:
-        running_eq = copy.deepcopy(running_eq)
-        running_eq["enable_sibling_fusion"] = True
-        running_eq["allow_e1_mixed_out_fq"] = True
-        e1_steps.append({
-            "step_id": len(e1_steps) + 1,
-            "tier": "E1",
-            "branch": "ako/e1-opt",
-            "name": "e1_mixed_out_fq_sibling_fusion",
-            "levels": ["BC_EQUIV_E1"],
-            "target_metric": "ld_mb",
-            "hypothesis": (
-                f"[Post-E0 E1 Branch] Enable Pass E1-MIXED-FUSE (horizontal sibling Conv1x1/Linear fusion "
-                f"across distinct output FakeQuant scales, preserving per-branch slice -> out_fq)"
-            ),
-            "equiv_spec_patch": {"enable_sibling_fusion": True, "allow_e1_mixed_out_fq": True},
-            "equiv_spec": copy.deepcopy(running_eq),
-            "recipe": copy.deepcopy(base_recipe),
-            "compile_opts_patch": {},
-        })
+        ok, extra, pnote = _probe_filter("e1_mixed_out_fq")
+        if ok:
+            patch_d = {"enable_sibling_fusion": True, "allow_e1_mixed_out_fq": True, **extra}
+            running_eq = copy.deepcopy(running_eq)
+            running_eq.update(copy.deepcopy(patch_d))
+            e1_steps.append({
+                "step_id": len(e1_steps) + 1,
+                "tier": "E1",
+                "branch": "ako/e1-opt",
+                "name": "e1_mixed_out_fq_sibling_fusion",
+                "levels": ["BC_EQUIV_E1"],
+                "target_metric": "ld_mb",
+                "hypothesis": (
+                    f"[Post-E0 E1 Branch] Enable Pass E1-MIXED-FUSE (horizontal sibling Conv1x1/Linear fusion "
+                    f"across distinct output FakeQuant scales, preserving per-branch slice -> out_fq){pnote}"
+                ),
+                "equiv_spec_patch": patch_d,
+                "equiv_spec": copy.deepcopy(running_eq),
+                "recipe": copy.deepcopy(base_recipe),
+                "compile_opts_patch": {},
+            })
+
+    if f16_mul_rt_cnt > 0:
+        ok, extra, pnote = _probe_filter("e1_f16_mul_roundtrip")
+        if ok:
+            patch_d = {"enable_f16_mul_roundtrip_elim": True, **extra}
+            running_eq = copy.deepcopy(running_eq)
+            running_eq.update(copy.deepcopy(patch_d))
+            e1_steps.append({
+                "step_id": len(e1_steps) + 1,
+                "tier": "E1",
+                "branch": "ako/e1-opt",
+                "name": "e1_f16_mul_roundtrip_elim",
+                "levels": ["BC_EQUIV_E1"],
+                "target_metric": "vae_busy_us",
+                "hypothesis": (
+                    f"[Post-E0 E1 Branch] Enable Pass E-POSTNORM-F16 ({f16_mul_rt_cnt} f16->f32->mul->f16 "
+                    f"roundtrips folded to native f16 mul, gated by cos >= 0.999){pnote}"
+                ),
+                "equiv_spec_patch": patch_d,
+                "equiv_spec": copy.deepcopy(running_eq),
+                "recipe": copy.deepcopy(base_recipe),
+                "compile_opts_patch": {},
+            })
 
     return e1_steps
+
+
+def _load_latest_prof_summary(ws: str) -> Optional[Dict[str, Any]]:
+    traj_root = os.path.join(ws, "trajectory")
+    if not os.path.isdir(traj_root):
+        return None
+    cands = sorted(
+        os.path.join(traj_root, d, "prof_summary.json")
+        for d in os.listdir(traj_root)
+        if os.path.isfile(os.path.join(traj_root, d, "prof_summary.json"))
+    )
+    if not cands:
+        return None
+    try:
+        return json.load(open(cands[-1], encoding="utf-8"))
+    except Exception:
+        return None
 
 
 def cmd_plan_qat_bc(args: argparse.Namespace) -> None:
@@ -609,7 +1020,12 @@ def cmd_plan_qat_bc(args: argparse.Namespace) -> None:
             equiv_scan_doc = json.load(open(default_eq, encoding="utf-8"))
 
     sweep_lgs = tuple(int(x.strip()) for x in str(args.sweep_lg).split(",") if x.strip())
+    sweep_balances = tuple(int(x.strip()) for x in str(getattr(args, "sweep_balance", "100,90")).split(",") if x.strip())
+    compile_mode = str(getattr(args, "compile_mode", "local") or "local").strip().lower()
+    compiler_presets = str(getattr(args, "compiler_presets", "auto") or "auto").strip().lower()
     scan_doc = json.load(open(scan_json, encoding="utf-8"))
+    occ_doc = json.load(open(args.occ_json, encoding="utf-8")) if (args.occ_json and os.path.isfile(args.occ_json)) else None
+    prof_summary = _load_latest_prof_summary(ws)
 
     # Resolve optional seed recipe (explicit --seed-recipe > state/seed_recipe.json)
     seed_recipe_doc: Optional[Dict[str, Any]] = None
@@ -630,8 +1046,33 @@ def cmd_plan_qat_bc(args: argparse.Namespace) -> None:
         if os.path.isfile(default_seed_json):
             seed_recipe_doc = json.load(open(default_seed_json, encoding="utf-8"))
 
-    # Phase 1 (Trunk): High-priority E0 ONLY (`allow_e1=False`)
-    e0_steps = generate_candidates_from_scan(
+    baseline_l2m_mb = _infer_baseline_l2m_mb(scan_doc, base_opts)
+    signals = _compiler_presets.extract_model_signals(
+        scan_doc=scan_doc,
+        equiv_scan_doc=equiv_scan_doc,
+        prof_summary=prof_summary,
+        baseline_l2m_mb=baseline_l2m_mb,
+    )
+    seed_origin = (
+        f"{seed_recipe_doc.get('source_model_id')}__{seed_recipe_doc.get('source_tier')}"
+        if seed_recipe_doc
+        else None
+    )
+
+    # Layer-2 Knowledge Card Advisor + Executable Negative Guardrails (opt-out via --no-l2-kb)
+    l2_advice: Optional[Dict[str, Any]] = None
+    if not getattr(args, "no_l2_kb", False):
+        l2_advice = _l2_advisor.advise_from_l2_kb(
+            kb_dir=getattr(args, "kb", None),
+            model_name=str(plan.get("exp") or os.path.basename(ws)),
+            family=getattr(args, "family", None),
+            seed_origin=seed_origin,
+            platform=str(plan.get("chip") or "J6P"),
+            signals=signals,
+        )
+
+    # Phase 1 (Trunk): High-priority E0 ONLY (`allow_e1=False`), ordered d -> b -> c
+    raw_e0_steps = generate_candidates_from_scan(
         scan_doc=scan_doc,
         base_compile_opts=base_opts,
         whole_chip_l2m_mb=float(plan.get("whole_chip_l2m_mb") or 24.0),
@@ -640,7 +1081,23 @@ def cmd_plan_qat_bc(args: argparse.Namespace) -> None:
         allow_l2m_search=bool(args.allow_l2m_search),
         sweep_lgs=sweep_lgs,
         seed_recipe_doc=seed_recipe_doc,
+        sweep_balances=sweep_balances,
+        compiler_presets=compiler_presets,
+        compile_mode=compile_mode,
+        prof_summary=prof_summary,
+        occ_doc=occ_doc,
+        force_hpc=bool(getattr(args, "force_hpc", False)),
+        no_hpc=bool(getattr(args, "no_hpc", False)),
+        l2_advice=None,  # filter explicitly below so we capture `blocked_by_guards` in JSON
     )
+    blocked_by_guards: List[Dict[str, Any]] = []
+    if l2_advice is not None:
+        e0_steps, blocked_by_guards = _l2_advisor.filter_steps_with_l2_guards(
+            raw_e0_steps, l2_advice, signals=signals
+        )
+    else:
+        e0_steps = raw_e0_steps
+
     out_q = args.out or os.path.join(ws, "state", "qat_bc_candidates.json")
     os.makedirs(os.path.dirname(out_q), exist_ok=True)
     with open(out_q, "w", encoding="utf-8") as fh:
@@ -649,33 +1106,68 @@ def cmd_plan_qat_bc(args: argparse.Namespace) -> None:
                 "workspace": ws,
                 "phase": "PHASE_1_E0_HIGH_PRIORITY",
                 "tier": "E0",
+                "order": "d -> b -> c (AKO v3.4)",
+                "compile_mode": compile_mode,
+                "compiler_presets": compiler_presets,
                 "scan_source": scan_json,
-                "seed_origin": (
-                    f"{seed_recipe_doc.get('source_model_id')}__{seed_recipe_doc.get('source_tier')}"
-                    if seed_recipe_doc
-                    else None
-                ),
+                "seed_origin": seed_origin,
+                "signals": signals,
+                "l2_kb_summary": {
+                    "available": bool(l2_advice and l2_advice.get("available")),
+                    "family": l2_advice.get("family") if l2_advice else None,
+                    "positive_cards_count": len((l2_advice or {}).get("positive_cards") or []),
+                    "negative_patterns_count": len((l2_advice or {}).get("negative_patterns") or []),
+                    "blocked_steps_count": len(blocked_by_guards),
+                },
                 "steps": e0_steps,
+                "blocked_by_guards": blocked_by_guards,
             },
             fh,
             indent=2,
             ensure_ascii=False,
         )
-    seed_note = (
-        f" (warm-started from {seed_recipe_doc['source_model_id']}__{seed_recipe_doc['source_tier']})"
-        if seed_recipe_doc
-        else ""
+    seed_note = f" (warm-started from {seed_origin})" if seed_origin else ""
+    guard_note = f", blocked_by_guards={len(blocked_by_guards)}" if blocked_by_guards else ""
+    print(
+        f"Generated {len(e0_steps)} Phase-1 (High-Priority E0, d->b->c) QAT-BC AKO steps"
+        f"{seed_note}{guard_note} -> {out_q}"
     )
-    print(f"Generated {len(e0_steps)} Phase-1 (High-Priority E0) QAT-BC AKO steps{seed_note} -> {out_q}")
+
+    # AIDI parallel Wave A micro-grid manifest when `--compile-mode aidi`
+    if compile_mode == "aidi":
+        preset_bundle = _compiler_presets.build_compiler_preset_envs(
+            signals=signals, preset_mode=compiler_presets, tier="E0"
+        )
+        d_steps = [s for s in e0_steps if s.get("layer") == "d"]
+        wave_eq = d_steps[-1]["equiv_spec"] if d_steps else (e0_steps[0]["equiv_spec"] if e0_steps else {})
+        wave_rec = {"backend": "qat_bc", "forbid_post_convert_bc_edit": True, "regions": []}
+        wave_doc = build_aidi_microgrid_wave(
+            base_equiv_spec=wave_eq,
+            base_recipe=wave_rec,
+            preset_bundle=preset_bundle,
+            signals=signals,
+            sweep_lgs=sweep_lgs,
+            sweep_balances=sweep_balances,
+            baseline_l2m_mb=baseline_l2m_mb,
+        )
+        wave_path = os.path.join(ws, "state", "aidi_microgrid_wave.json")
+        with open(wave_path, "w", encoding="utf-8") as fh:
+            json.dump(wave_doc, fh, indent=2, ensure_ascii=False)
+        print(f"Generated AIDI Wave A parallel micro-grid ({wave_doc['total_arms']} arms) -> {wave_path}")
 
     # Phase 2 (Post-E0 Independent Branch): Pre-stage E1 queue in separate file `state/qat_bc_e1_candidates.json`
     if not args.no_e1_branch:
+        e1_probe_doc: Optional[Dict[str, Any]] = None
+        probe_p = getattr(args, "e1_probe_json", None) or os.path.join(ws, "state", "e1_sensitivity_probe.json")
+        if probe_p and os.path.isfile(probe_p):
+            e1_probe_doc = json.load(open(probe_p, encoding="utf-8"))
         seed_eq = e0_steps[-1]["equiv_spec"] if e0_steps else {}
         seed_rec = e0_steps[-1]["recipe"] if e0_steps else {"backend": "qat_bc", "forbid_post_convert_bc_edit": True, "regions": []}
         e1_steps = generate_e1_branch_candidates(
             base_equiv_spec=seed_eq,
             base_recipe=seed_rec,
             equiv_scan_doc=equiv_scan_doc,
+            e1_probe_doc=e1_probe_doc,
         )
         out_e1 = args.out_e1 or os.path.join(ws, "state", "qat_bc_e1_candidates.json")
         with open(out_e1, "w", encoding="utf-8") as fh:
@@ -687,6 +1179,7 @@ def cmd_plan_qat_bc(args: argparse.Namespace) -> None:
                     "branch": "ako/e1-opt",
                     "requires_e0_sealed_first": True,
                     "scan_source": scan_json,
+                    "e1_probe_applied": bool(e1_probe_doc),
                     "steps": e1_steps,
                 },
                 fh,
@@ -695,7 +1188,7 @@ def cmd_plan_qat_bc(args: argparse.Namespace) -> None:
             )
         print(
             f"Pre-staged {len(e1_steps)} Phase-2 (Post-E0 Independent E1 Branch) steps -> {out_e1} "
-            f"(run `init-e1-branch` after sealing E0 winner)"
+            f"(run `probe-e1` & `init-e1-branch` after sealing E0 winner)"
         )
 
 
@@ -781,10 +1274,20 @@ def cmd_init_e1_branch(args: argparse.Namespace) -> None:
     if os.path.isfile(eq_scan_path):
         equiv_scan_doc = json.load(open(eq_scan_path, encoding="utf-8"))
 
+    e1_probe_doc: Optional[Dict[str, Any]] = None
+    probe_path = (
+        getattr(args, "e1_probe_json", None)
+        or os.path.join(target_ws, "state", "e1_sensitivity_probe.json")
+        or os.path.join(ws, "state", "e1_sensitivity_probe.json")
+    )
+    if probe_path and os.path.isfile(probe_path):
+        e1_probe_doc = json.load(open(probe_path, encoding="utf-8"))
+
     e1_steps = generate_e1_branch_candidates(
         base_equiv_spec=base_equiv,
         base_recipe=base_rec,
         equiv_scan_doc=equiv_scan_doc,
+        e1_probe_doc=e1_probe_doc,
     )
     out_e1 = args.out or os.path.join(target_ws, "state", "qat_bc_e1_candidates.json")
     os.makedirs(os.path.dirname(out_e1), exist_ok=True)
@@ -865,7 +1368,13 @@ def cmd_apply_step(args: argparse.Namespace) -> None:
     if "equiv_spec_patch" in step and os.path.isfile(equiv_path):
         cur_eq = json.load(open(equiv_path, encoding="utf-8"))
         new_eq = dict(cur_eq)
-        new_eq.update(step["equiv_spec_patch"] or {})
+        for pk, pv in (step["equiv_spec_patch"] or {}).items():
+            if isinstance(pv, dict) and isinstance(new_eq.get(pk), dict):
+                merged = dict(new_eq[pk])
+                merged.update(pv)
+                new_eq[pk] = merged
+            else:
+                new_eq[pk] = pv
         with open(equiv_path, "w", encoding="utf-8") as fh:
             json.dump(new_eq, fh, indent=2, ensure_ascii=False)
     elif "equiv_spec" in step:
@@ -1039,10 +1548,129 @@ def cmd_triage(args: argparse.Namespace) -> None:
         cmd.extend(["--decoded-json", args.decoded_json])
     if args.occ_json:
         cmd.extend(["--occ-json", args.occ_json])
+    if getattr(args, "kb", None):
+        cmd.extend(["--kb", args.kb])
+    if getattr(args, "family", None):
+        cmd.extend(["--family", args.family])
+    if getattr(args, "no_l2_kb", False):
+        cmd.append("--no-l2-kb")
     if args.out_json:
         cmd.extend(["--out-json", args.out_json])
     if args.append_iterations:
         cmd.append("--append-iterations")
+    subprocess.run(cmd, check=True)
+
+
+def cmd_plan_balance_refine(args: argparse.Namespace) -> None:
+    """AKO v3.4 Wave B balance local refinement ({85, 88, 91, 92}) if bal=90 beat bal=100 by > 2*noise."""
+    ws = os.path.abspath(args.workspace)
+    base_opts = json.load(open(os.path.join(ws, "solution", "compile_opts.json"), encoding="utf-8"))
+    equiv_path = os.path.join(ws, "solution", "qat_bc_equiv_spec.json")
+    rec_path = os.path.join(ws, "solution", "qat_bc_recipe.json")
+    base_equiv = json.load(open(equiv_path, encoding="utf-8")) if os.path.isfile(equiv_path) else {}
+    base_rec = json.load(open(rec_path, encoding="utf-8")) if os.path.isfile(rec_path) else {
+        "backend": "qat_bc", "forbid_post_convert_bc_edit": True, "regions": []
+    }
+    points = tuple(int(x.strip()) for x in str(args.points).split(",") if x.strip())
+    baseline_l2m_mb = _infer_baseline_l2m_mb({}, base_opts)
+
+    res = generate_balance_refine_steps(
+        base_equiv_spec=base_equiv,
+        base_recipe=base_rec,
+        base_compile_opts=base_opts,
+        bal100_us=float(args.bal100_us),
+        bal90_us=float(args.bal90_us),
+        noise_us=float(args.noise_us),
+        refine_points=points,
+        baseline_l2m_mb=baseline_l2m_mb,
+    )
+    out_p = args.out or os.path.join(ws, "state", "qat_bc_balance_refine.json")
+    os.makedirs(os.path.dirname(out_p), exist_ok=True)
+    with open(out_p, "w", encoding="utf-8") as fh:
+        json.dump(res, fh, indent=2, ensure_ascii=False)
+    print(f"[plan-balance-refine] {res['reason']} ({len(res['steps'])} steps) -> {out_p}")
+
+
+def cmd_advise_kb(args: argparse.Namespace) -> None:
+    """Query Layer-2 knowledge_cards for family/bottleneck advice & executable guard rules."""
+    signals: Dict[str, Any] = {}
+    if args.workspace and os.path.isdir(args.workspace):
+        ws = os.path.abspath(args.workspace)
+        prof = _load_latest_prof_summary(ws)
+        eq_p = os.path.join(ws, "state", "qat_equiv_scan_report.json")
+        sc_p = os.path.join(ws, "state", "qat_scan_report.json")
+        eq_doc = json.load(open(eq_p, encoding="utf-8")) if os.path.isfile(eq_p) else None
+        sc_doc = json.load(open(sc_p, encoding="utf-8")) if os.path.isfile(sc_p) else None
+        opts_p = os.path.join(ws, "solution", "compile_opts.json")
+        opts_doc = json.load(open(opts_p, encoding="utf-8")) if os.path.isfile(opts_p) else {}
+        l2m = _infer_baseline_l2m_mb(sc_doc or {}, opts_doc)
+        signals = _compiler_presets.extract_model_signals(
+            scan_doc=sc_doc, equiv_scan_doc=eq_doc, prof_summary=prof, baseline_l2m_mb=l2m
+        )
+    if args.warp_count is not None:
+        signals["warp_count"] = int(args.warp_count)
+        signals["warp_known"] = True
+    if args.l2m_mb is not None:
+        signals["baseline_l2m_mb"] = float(args.l2m_mb)
+
+    bottlenecks = [x.strip() for x in str(args.bottlenecks or "").split(",") if x.strip()]
+    advice = _l2_advisor.advise_from_l2_kb(
+        kb_dir=args.kb,
+        model_name=args.model,
+        family=args.family,
+        platform=args.platform,
+        bottlenecks=bottlenecks,
+        signals=signals,
+        top_k_positive=int(args.top_k),
+        top_k_negative=int(args.top_k),
+    )
+    txt = json.dumps(advice, indent=2, ensure_ascii=False)
+    if args.out_json:
+        os.makedirs(os.path.dirname(os.path.abspath(args.out_json)), exist_ok=True)
+        with open(args.out_json, "w", encoding="utf-8") as fh:
+            fh.write(txt + "\n")
+    print(txt)
+
+
+def cmd_probe_e1(args: argparse.Namespace) -> None:
+    """AKO v3.4 Pre-Compile E1 Per-Branch Numerical Sensitivity Probe (3-Seed CPU HBIR feed)."""
+    ws = os.path.abspath(args.workspace) if args.workspace else os.getcwd()
+    plan_p = os.path.join(ws, "plan.json")
+    plan = json.load(open(plan_p, encoding="utf-8")) if os.path.isfile(plan_p) else {}
+    equiv_skill = os.path.expanduser(plan.get("qat_bc_equiv_skill_dir") or "~/.claude/skills/bpu-qat-bc-equiv-opt")
+    probe_py = os.path.join(equiv_skill, "scripts", "e1_sensitivity_probe.py")
+    if not os.path.isfile(probe_py):
+        # Fallback relative to repo sibling skill directory
+        repo_alt = os.path.abspath(
+            os.path.join(SCRIPT_DIR, "..", "..", "bpu-qat-bc-equiv-opt", "scripts", "e1_sensitivity_probe.py")
+        )
+        if os.path.isfile(repo_alt):
+            probe_py = repo_alt
+        else:
+            raise SystemExit(f"e1_sensitivity_probe.py not found at {probe_py}")
+
+    base_bc = args.base_bc or os.path.join(ws, "shared", "qat_source", "model_qat.bc")
+    out_json = args.out_json or os.path.join(ws, "state", "e1_sensitivity_probe.json")
+    out_safe = args.out_safe_spec or os.path.join(ws, "state", "e1_safe_equiv_spec.json")
+    cmd = [
+        sys.executable,
+        probe_py,
+        "--base-bc", os.path.abspath(base_bc),
+        "--passes", args.passes,
+        "--seeds", args.seeds,
+        "--min-cos", str(float(args.min_cos)),
+        "--high-conf-cos", str(float(args.high_conf_cos)),
+        "--prefix-depth", str(int(args.prefix_depth)),
+        "--out-json", os.path.abspath(out_json),
+        "--out-safe-spec", os.path.abspath(out_safe),
+    ]
+    if args.e1_bc:
+        cmd.extend(["--e1-bc", os.path.abspath(args.e1_bc)])
+    if not args.isolate_by_prefix:
+        cmd.append("--no-isolate-by-prefix")
+    base_spec = os.path.join(ws, "solution", "qat_bc_equiv_spec.json")
+    if os.path.isfile(base_spec):
+        cmd.extend(["--base-equiv-spec", base_spec])
     subprocess.run(cmd, check=True)
 
 
@@ -1216,7 +1844,7 @@ def run_self_test() -> None:
             "mixed_out_fq_extra_linear_groups": 0,
         },
     }
-    # 1. Default Phase-1 (High-Priority E0): NO E1 steps, NO L2M search, ONLY lg=60 search
+    # 1. Default Phase-1 (High-Priority E0, AKO v3.4 d -> b -> c): NO E1, NO L2M search, B1/B2/B3 presets + micro-grid
     steps_default = generate_candidates_from_scan(
         scan_doc=scan_l2m0,
         base_compile_opts={"max_l2m_mb": None},
@@ -1228,6 +1856,11 @@ def run_self_test() -> None:
     assert not any("l2m" in n.lower() for n in names), f"Unexpected L2M search step in default mode: {names}"
     lg_steps = [s for s in steps_default if s["name"].startswith("sweep_max_lg_")]
     assert [s["name"] for s in lg_steps] == ["sweep_max_lg_60"], f"Expected only sweep_max_lg_60, got {lg_steps}"
+    # Verify d -> b -> c ordering (compiler presets precede manual HpcContext)
+    layers_seq = [s["layer"] for s in steps_default]
+    assert layers_seq.index("d") < layers_seq.index("b") < layers_seq.index("c"), f"Expected d->b->c order, got {layers_seq}"
+    assert any(n.startswith("compiler_preset_b1_") for n in names), f"Expected B1 compiler preset step in {names}"
+    assert any("_bal90" in n for n in names), f"Expected balance=90 micro-grid step in {names}"
     for s in steps_default:
         patch = s.get("compile_opts_patch") or {}
         assert "max_l2m_mb" not in patch and "max_l2m_size" not in patch, f"Mutated L2M in default mode: {s}"
@@ -1262,7 +1895,7 @@ def run_self_test() -> None:
         allow_l2m_search=True,
     )
     assert any(s["name"] == "lock_l2m_quota_12m" for s in steps_optin_l2m)
-    print("SELF_TEST=PASS (Phase-1 E0 priority + Phase-2 isolated E1 branch + baseline L2M lock + single lg=60)")
+    print("SELF_TEST=PASS (AKO v3.4: d->b->c + Compiler Presets B1/B2/B3 + lg/bal micro-grid + E0/E1 isolation + L2M lock)")
 
 
 def main() -> None:
@@ -1274,20 +1907,23 @@ def main() -> None:
 
     p_tri = sub.add_parser(
         "triage",
-        help="Outer-loop Round R opportunity identification (TAE-idle / TAE-efficiency / memory-occupancy / pipeline)",
+        help="Outer-loop Round R opportunity identification (AAE-skew / TAE-idle / TAE-efficiency / memory-occupancy / pipeline + L2 KB cards)",
     )
     p_tri.add_argument("--workspace", default=".")
     p_tri.add_argument("--prof-json", default=None)
     p_tri.add_argument("--decoded-json", default=None)
     p_tri.add_argument("--occ-json", default=None)
     p_tri.add_argument("--round", type=int, default=1)
+    p_tri.add_argument("--kb", default=None, help="Optional global KB path for Layer-2 knowledge card retrieval")
+    p_tri.add_argument("--family", default=None, help="Optional explicit KB family (e.g. dt_family, transformer_sdpa, bev_warp)")
+    p_tri.add_argument("--no-l2-kb", action="store_true", default=False, help="Disable automatic Layer-2 knowledge card retrieval")
     p_tri.add_argument("--out-json", default=None)
     p_tri.add_argument("--append-iterations", action="store_true")
     p_tri.set_defaults(func=cmd_triage)
 
     p_plan = sub.add_parser(
         "plan-qat-bc",
-        help="Generate Phase-1 (high-priority E0) trunk queue + Phase-2 (post-E0 isolated E1 branch) queue",
+        help="Generate Phase-1 (E0 d->b->c + Compiler Presets + micro-grid + L2 guards) & Phase-2 (E1 branch) queues",
     )
     p_plan.add_argument("--workspace", default=".")
     p_plan.add_argument("--scan-json", default=None, help="Precomputed hpc scan_report.json (runs scan_and_slice_bc if omitted)")
@@ -1305,8 +1941,31 @@ def main() -> None:
     p_plan.add_argument(
         "--sweep-lg",
         default="60",
-        help="Comma-separated max_layer_group_size candidates to search (default: '60' single value)",
+        help="Comma-separated max_layer_group_size candidates to search (default: '60')",
     )
+    p_plan.add_argument(
+        "--sweep-balance",
+        default="100,90",
+        help="Comma-separated balance micro-grid values (default: '100,90'; avoids 91->92 VPU cliff)",
+    )
+    p_plan.add_argument(
+        "--compiler-presets",
+        choices=("auto", "b1", "b1+b2", "b1+b2+b3", "none"),
+        default="auto",
+        help="Compiler explicit_env preset tier (default: 'auto' = B1 + B2 + signal-gated B3)",
+    )
+    p_plan.add_argument(
+        "--compile-mode",
+        choices=("local", "aidi"),
+        default="local",
+        help="'local' emits 4 compact b-layer steps; 'aidi' additionally emits state/aidi_microgrid_wave.json (Wave A)",
+    )
+    p_plan.add_argument("--force-hpc", action="store_true", default=False, help="Force c-layer manual HpcContext steps even under low spill")
+    p_plan.add_argument("--no-hpc", action="store_true", default=False, help="Skip c-layer manual HpcContext steps")
+    p_plan.add_argument("--kb", default=None, help="Optional global KB path for Layer-2 guardrails & advice")
+    p_plan.add_argument("--family", default=None, help="Optional explicit KB family for Layer-2 retrieval")
+    p_plan.add_argument("--no-l2-kb", action="store_true", default=False, help="Opt-out of Layer-2 knowledge card retrieval & guardrails")
+    p_plan.add_argument("--e1-probe-json", default=None, help="Optional state/e1_sensitivity_probe.json from `probe-e1` to prune/isolate E1 steps")
     p_plan.add_argument(
         "--seed-recipe",
         default=None,
@@ -1316,6 +1975,52 @@ def main() -> None:
     p_plan.add_argument("--out", default=None, help="Output path for Phase-1 E0 candidate queue")
     p_plan.add_argument("--out-e1", default=None, help="Output path for Phase-2 E1 branch candidate queue")
     p_plan.set_defaults(func=cmd_plan_qat_bc)
+
+    p_bref = sub.add_parser(
+        "plan-balance-refine",
+        help="AKO v3.4 Wave B: emit 4-point balance refine {85,88,91,92} ONLY if bal=90 beat bal=100 by > 2*noise",
+    )
+    p_bref.add_argument("--workspace", default=".")
+    p_bref.add_argument("--bal100-us", type=float, required=True, help="Measured median latency (us) at balance=100")
+    p_bref.add_argument("--bal90-us", type=float, required=True, help="Measured median latency (us) at balance=90")
+    p_bref.add_argument("--noise-us", type=float, required=True, help="Measured board noise (us)")
+    p_bref.add_argument("--points", default="85,88,91,92", help="Comma-separated Wave B balance probe points (default: 85,88,91,92)")
+    p_bref.add_argument("--out", default=None, help="Output JSON path (default: <ws>/state/qat_bc_balance_refine.json)")
+    p_bref.set_defaults(func=cmd_plan_balance_refine)
+
+    p_adv = sub.add_parser(
+        "advise-kb",
+        help="AKO v3.4: Query Layer-2 knowledge_cards for family/bottleneck advice & executable guard rules",
+    )
+    p_adv.add_argument("--workspace", default=None, help="Optional AKO workspace for auto signal extraction")
+    p_adv.add_argument("--kb", default=None, help="Optional KB path (default: auto-resolved global KB)")
+    p_adv.add_argument("--model", default=None, help="Model name or alias (e.g. 1204T1_dt_3in1)")
+    p_adv.add_argument("--family", default=None, help="Explicit family (e.g. dt_family, transformer_sdpa, bev_warp)")
+    p_adv.add_argument("--platform", default="J6P", help="Target BPU platform (default: J6P)")
+    p_adv.add_argument("--bottlenecks", default="", help="Comma-separated bottleneck types (e.g. AAE-skew,TAE-idle,memory-occupancy)")
+    p_adv.add_argument("--warp-count", type=int, default=None, help="Optional explicit warp/grid_sample op count")
+    p_adv.add_argument("--l2m-mb", type=float, default=None, help="Optional explicit baseline L2M quota in MiB")
+    p_adv.add_argument("--top-k", type=int, default=8, help="Max positive & negative cards to return (default: 8)")
+    p_adv.add_argument("--out-json", default=None, help="Optional output JSON file")
+    p_adv.set_defaults(func=cmd_advise_kb)
+
+    p_pe1 = sub.add_parser(
+        "probe-e1",
+        help="AKO v3.4: Pre-compile 3-Seed CPU HBIR E1 sensitivity probe + automatic per-branch prefix isolation",
+    )
+    p_pe1.add_argument("--workspace", default=".", help="AKO workspace directory")
+    p_pe1.add_argument("--base-bc", default=None, help="Baseline pre-convert QAT .bc (default: <ws>/shared/qat_source/model_qat.bc)")
+    p_pe1.add_argument("--e1-bc", default=None, help="Optional pre-built E1 .bc for direct 3-Seed comparison")
+    p_pe1.add_argument("--passes", default="e1_commute,e1_rmsnorm,e1_mixed_out_fq,e1_f16_mul_roundtrip")
+    p_pe1.add_argument("--seeds", default="101,202,303")
+    p_pe1.add_argument("--min-cos", type=float, default=0.999)
+    p_pe1.add_argument("--high-conf-cos", type=float, default=0.9995)
+    p_pe1.add_argument("--prefix-depth", type=int, default=2)
+    p_pe1.add_argument("--isolate-by-prefix", dest="isolate_by_prefix", action="store_true", default=True)
+    p_pe1.add_argument("--no-isolate-by-prefix", dest="isolate_by_prefix", action="store_false")
+    p_pe1.add_argument("--out-json", default=None, help="Output probe report JSON (default: <ws>/state/e1_sensitivity_probe.json)")
+    p_pe1.add_argument("--out-safe-spec", default=None, help="Output safe E1 equiv_spec JSON (default: <ws>/state/e1_safe_equiv_spec.json)")
+    p_pe1.set_defaults(func=cmd_probe_e1)
 
     p_e1 = sub.add_parser(
         "init-e1-branch",
@@ -1330,6 +2035,7 @@ def main() -> None:
         help="Optional separate Git worktree directory for `ako/e1-opt` so the sealed E0 workspace stays untouched",
     )
     p_e1.add_argument("--equiv-scan-json", default=None)
+    p_e1.add_argument("--e1-probe-json", default=None, help="Optional e1_sensitivity_probe.json from `probe-e1`")
     p_e1.add_argument("--out", default=None)
     p_e1.set_defaults(func=cmd_init_e1_branch)
 

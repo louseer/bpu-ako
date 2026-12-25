@@ -84,6 +84,7 @@ def _load_patch_callable(patch_py: str):
 
 def cmd_scan(args: argparse.Namespace) -> None:
     from hbdk4.compiler import load
+    from equiv_passes_bev_patterns import apply_bev_patterns, scan_bev_patterns
     from equiv_passes_cse_redund import (
         apply_global_cse,
         apply_redundancy_elimination,
@@ -96,6 +97,7 @@ def cmd_scan(args: argparse.Namespace) -> None:
     assert_pre_convert_qat_bc(mod)
     ops_before = _count_live_ops(mod)
     cse_info = scan_global_cse(mod)
+    bev_raw = scan_bev_patterns(mod)
     fuse_raw = scan_fusion_and_commutation(
         mod,
         max_conv_out_channels=args.max_conv_out_channels,
@@ -103,8 +105,9 @@ def cmd_scan(args: argparse.Namespace) -> None:
         protect_attention_qkv=args.protect_attention_qkv,
     )
 
-    # Simulate E-CSE + E-REDUND on an in-memory copy to reveal unlocked sibling Linear/Conv groups
+    # Simulate E-BEV-PATTERNS + E-CSE + E-REDUND on an in-memory copy to reveal unlocked sibling Linear/Conv groups
     sim_mod = load(args.bc)
+    bev_sim = apply_bev_patterns(sim_mod)
     redund_sim = apply_redundancy_elimination(sim_mod)
     apply_global_cse(sim_mod)
     fuse_after_cse = scan_fusion_and_commutation(
@@ -127,6 +130,8 @@ def cmd_scan(args: argparse.Namespace) -> None:
         "live_op_counts": ops_before,
         "e_cse": cse_info,
         "e_redund": redund_sim,
+        "e_bev_patterns": bev_raw,
+        "e_bev_patterns_sim": bev_sim,
         "e_fuse_before_cse": fuse_raw,
         "e_fuse_unlocked_after_cse": fuse_after_cse,
         "e_fuse_unlocked_if_qkv_norm_isolated": {
@@ -141,17 +146,23 @@ def cmd_scan(args: argparse.Namespace) -> None:
             "decomposed_rmsnorm_sites": fuse_after_cse["decomposed_rmsnorm_sites"],
             "mixed_out_fq_extra_conv_groups": fuse_after_cse["e1_mixed_out_fq_extra_conv_groups"],
             "mixed_out_fq_extra_linear_groups": fuse_after_cse["e1_mixed_out_fq_extra_linear_groups"],
+            "f16_mul_roundtrip_count": bev_raw["e1_f16_mul_roundtrip_count"],
+            "f16_mul_roundtrip_mods": bev_raw["e1_f16_mul_roundtrip_mods"],
         },
     }
     print(
         f"[bpu-qat-bc-equiv-opt scan] E-CSE={cse_info['total_cse_eliminated']} ops | "
         f"E-REDUND={sum(redund_sim.values())} rewrites | "
+        f"E-BEV[homog={bev_raw['homog_separable_1d_count']}, sat_clip={bev_raw['f16_sat_clip_count']}, "
+        f"ln_tr={bev_raw['layernorm_pre_transpose_count']}, cat_flat={bev_raw['concat_flatten_count']}, "
+        f"keepalive={bev_raw['zero_keepalive_adds_saved']}] | "
         f"E-FUSE Conv1x1={fuse_after_cse['conv1x1_group_count']} groups "
         f"Linear(strict)={fuse_after_cse['linear_group_count']} groups "
         f"Linear(qkv-norm-isolated)={fuse_after_cse_relaxed_qkv['linear_group_count']} groups | "
         f"E1[COMMUTE={fuse_after_cse['resize_conv1x1_count']}, "
         f"RMSNORM={fuse_after_cse['decomposed_rmsnorm_count']}, "
-        f"MIXED_FQ=+{fuse_after_cse['e1_mixed_out_fq_extra_conv_groups'] + fuse_after_cse['e1_mixed_out_fq_extra_linear_groups']}]"
+        f"MIXED_FQ=+{fuse_after_cse['e1_mixed_out_fq_extra_conv_groups'] + fuse_after_cse['e1_mixed_out_fq_extra_linear_groups']}, "
+        f"F16_MUL_RT={bev_raw['e1_f16_mul_roundtrip_count']}]"
     )
     if args.out_json:
         os.makedirs(os.path.dirname(os.path.abspath(args.out_json)), exist_ok=True)
@@ -160,8 +171,17 @@ def cmd_scan(args: argparse.Namespace) -> None:
         print(f"Saved scan report -> {args.out_json}")
 
 
+def _resolve_pass_prefix_filters(spec: Dict[str, Any], pass_name: str) -> Tuple[Sequence[str], Sequence[str]]:
+    allow_by = spec.get("e1_allow_mod_prefixes_by_pass") or {}
+    deny_by = spec.get("e1_deny_mod_prefixes_by_pass") or {}
+    allow = allow_by.get(pass_name) if pass_name in allow_by else (spec.get("e1_allow_mod_prefixes") or ())
+    deny = deny_by.get(pass_name) if pass_name in deny_by else (spec.get("e1_deny_mod_prefixes") or ())
+    return tuple(allow or ()), tuple(deny or ())
+
+
 def cmd_apply(args: argparse.Namespace) -> None:
     from hbdk4.compiler import load, save
+    from equiv_passes_bev_patterns import apply_bev_patterns
     from equiv_passes_cse_redund import (
         apply_global_cse,
         apply_redundancy_elimination,
@@ -181,6 +201,12 @@ def cmd_apply(args: argparse.Namespace) -> None:
     enable_cse = bool(args.enable_cse or spec.get("enable_cse", False))
     enable_redund = bool(args.enable_redund or spec.get("enable_redundancy_elim", False))
     enable_fusion = bool(args.enable_fusion or spec.get("enable_sibling_fusion", False))
+    enable_homog_1d = bool(getattr(args, "enable_homog_separable_1d", False) or spec.get("enable_homog_separable_1d", False))
+    enable_sat_clip = bool(getattr(args, "enable_f16_sat_clip_bypass", False) or spec.get("enable_f16_sat_clip_bypass", False))
+    enable_ln_pre_tr = bool(getattr(args, "enable_layernorm_pre_transpose", False) or spec.get("enable_layernorm_pre_transpose", False))
+    enable_cat_flat = bool(getattr(args, "enable_concat_flatten", False) or spec.get("enable_concat_flatten", False))
+    enable_keepalive = bool(getattr(args, "enable_zero_keepalive_reassoc", False) or spec.get("enable_zero_keepalive_reassoc", False))
+    enable_f16_mul_rt = bool(getattr(args, "enable_f16_mul_roundtrip_elim", False) or spec.get("enable_f16_mul_roundtrip_elim", False))
     allow_e1_commute = bool(args.allow_e1 or args.allow_e1_commute or spec.get("allow_e1_commute", False))
     allow_e1_rmsnorm = bool(args.allow_e1_rmsnorm or spec.get("allow_e1_rmsnorm_fusion", False))
     allow_e1_mixed_fq = bool(args.allow_e1_mixed_out_fq or spec.get("allow_e1_mixed_out_fq", False))
@@ -213,6 +239,18 @@ def cmd_apply(args: argparse.Namespace) -> None:
         mod.module.operation.verify()
         report["passes_applied"]["bc_patch"] = patch_stats or {"applied": True}
 
+    # 1.5. Built-in reusable E0 structural BEV/DiT/Transformer passes (zero hardcoded Mod names)
+    if any((enable_homog_1d, enable_sat_clip, enable_ln_pre_tr, enable_cat_flat, enable_keepalive)):
+        report["passes_applied"]["e_bev_patterns"] = apply_bev_patterns(
+            mod,
+            enable_homog_separable_1d=enable_homog_1d,
+            enable_f16_sat_clip_bypass=enable_sat_clip,
+            enable_layernorm_pre_transpose=enable_ln_pre_tr,
+            enable_concat_flatten=enable_cat_flat,
+            enable_zero_keepalive_reassoc=enable_keepalive,
+            enable_f16_mul_roundtrip_elim=False,
+        )
+
     # 2. Pass E-REDUND (pre-CSE algebraic cleanup + tile hoist + concat const fold)
     if enable_redund:
         report["passes_applied"]["e_redund_pre"] = apply_redundancy_elimination(
@@ -232,6 +270,7 @@ def cmd_apply(args: argparse.Namespace) -> None:
 
     # 4. Pass E-FUSE (Horizontal sibling 1x1 Conv & 4D-reshape-aware Linear fusion)
     if enable_fusion or allow_e1_mixed_fq:
+        e1_mf_allow, e1_mf_deny = _resolve_pass_prefix_filters(spec, "e1_mixed_out_fq") if allow_e1_mixed_fq else ((), ())
         report["passes_applied"]["e_fuse"] = apply_sibling_fusion(
             mod,
             max_conv_out_channels=max_conv_ch,
@@ -240,6 +279,8 @@ def cmd_apply(args: argparse.Namespace) -> None:
             fuse_linear=bool(spec.get("fuse_linear", True)),
             allow_e1_mixed_out_fq=allow_e1_mixed_fq,
             protect_attention_qkv=protect_qkv,
+            allow_mod_prefixes=e1_mf_allow,
+            deny_mod_prefixes=e1_mf_deny,
         )
 
     # 5. Post-fusion algebraic cleanup if redundancy pass is enabled
@@ -248,9 +289,28 @@ def cmd_apply(args: argparse.Namespace) -> None:
 
     # 6. Post-E0 Opt-In E1 Mathematical-Equivalence Passes (for dedicated E1 verification branch)
     if allow_e1_commute:
-        report["passes_applied"]["e1_commute"] = apply_resize_conv_commutation(mod)
+        c_allow, c_deny = _resolve_pass_prefix_filters(spec, "e1_commute")
+        report["passes_applied"]["e1_commute"] = apply_resize_conv_commutation(
+            mod, allow_mod_prefixes=c_allow, deny_mod_prefixes=c_deny
+        )
     if allow_e1_rmsnorm:
-        report["passes_applied"]["e1_rmsnorm_fusion"] = apply_decomposed_rmsnorm_fusion(mod)
+        r_allow, r_deny = _resolve_pass_prefix_filters(spec, "e1_rmsnorm")
+        report["passes_applied"]["e1_rmsnorm_fusion"] = apply_decomposed_rmsnorm_fusion(
+            mod, allow_mod_prefixes=r_allow, deny_mod_prefixes=r_deny
+        )
+    if enable_f16_mul_rt:
+        m_allow, m_deny = _resolve_pass_prefix_filters(spec, "e1_f16_mul_roundtrip")
+        report["passes_applied"]["e1_f16_mul_roundtrip"] = apply_bev_patterns(
+            mod,
+            enable_homog_separable_1d=False,
+            enable_f16_sat_clip_bypass=False,
+            enable_layernorm_pre_transpose=False,
+            enable_concat_flatten=False,
+            enable_zero_keepalive_reassoc=False,
+            enable_f16_mul_roundtrip_elim=True,
+            allow_mod_prefixes=m_allow,
+            deny_mod_prefixes=m_deny,
+        )
 
     # 7. Optional pre-convert `replace_index_tensor_type()` (eliminates si64 index CPU ops pre-convert!)
     if do_replace_idx and hasattr(mod, "replace_index_tensor_type"):
@@ -319,6 +379,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp_app.add_argument("--enable-cse", action="store_true", default=False)
     sp_app.add_argument("--enable-redund", action="store_true", default=False)
     sp_app.add_argument("--enable-fusion", action="store_true", default=False)
+    sp_app.add_argument("--enable-homog-separable-1d", action="store_true", default=False, help="Enable E0 Pass E-HOMOG-1D (1D separable homography broadcast factoring)")
+    sp_app.add_argument("--enable-f16-sat-clip-bypass", action="store_true", default=False, help="Enable E0 Pass E-SAT-CLIP (bypass f16 +-65504 clips on add/sub/mul)")
+    sp_app.add_argument("--enable-layernorm-pre-transpose", action="store_true", default=False, help="Enable E0 Pass E-LN-PRE-TR (hoist param-free layernorm before invariant-axis transpose)")
+    sp_app.add_argument("--enable-concat-flatten", action="store_true", default=False, help="Enable E0 Pass E-CAT-FLATTEN (flatten single-use same-axis nested concats)")
+    sp_app.add_argument("--enable-zero-keepalive-reassoc", action="store_true", default=False, help="Enable E0 Pass E-ZERO-KEEPALIVE (reassociate *0.0 keepalive add chains)")
+    sp_app.add_argument("--enable-f16-mul-roundtrip-elim", action="store_true", default=False, help="Enable opt-in Pass E-POSTNORM-F16 (fold f16->f32->mul->f16 -> native f16 mul)")
     sp_app.add_argument("--allow-norm-isolated-qkv-fusion", action="store_true", default=False)
     sp_app.add_argument("--allow-e1", action="store_true", default=False, help="Alias for --allow-e1-commute")
     sp_app.add_argument("--allow-e1-commute", action="store_true", default=False, help="Enable E1 Pass E1-COMMUTE (Resize2d <-> 1x1 Conv)")

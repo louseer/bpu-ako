@@ -116,28 +116,33 @@ class TestAkoUnifiedBackends(unittest.TestCase):
             q_doc = _read_json(os.path.join(ws, "state", "qat_bc_candidates.json"))
             e1_doc = _read_json(os.path.join(ws, "state", "qat_bc_e1_candidates.json"))
             step_names = [s["name"] for s in q_doc["steps"]]
-            # Phase-1 trunk queue is strictly pure E0 (4 steps: 1 BC_EQUIV + 2 BC_HPC + 1 lg=60; 0 E1 mixed in!)
-            self.assertEqual(len(q_doc["steps"]), 4)
+            # Phase-1 trunk queue is strictly pure E0 ordered d -> b (presets + lg/bal micro-grid) -> c (HPC)
+            self.assertEqual(len(q_doc["steps"]), 8)
             self.assertEqual(q_doc["tier"], "E0")
             self.assertTrue(all(s.get("tier") == "E0" and not s["name"].startswith("e1_") for s in q_doc["steps"]))
+            layers_seq = [s["layer"] for s in q_doc["steps"]]
+            self.assertLess(layers_seq.index("d"), layers_seq.index("b"))
+            self.assertLess(layers_seq.index("b"), layers_seq.index("c"))
             # Phase-2 E1 queue is pre-staged separately for the post-E0 `ako/e1-opt` branch
             self.assertEqual(e1_doc["tier"], "E1")
             self.assertEqual(e1_doc["branch"], "ako/e1-opt")
             self.assertGreaterEqual(len(e1_doc["steps"]), 2)
-            # Default policy: (1) NO L2M search (`lock_l2m_quota_*` absent), (2) ONLY `lg=60` single value searched
+            # Default policy: (1) NO L2M search (`lock_l2m_quota_*` absent), (2) `sweep_max_lg_60` + compiler presets present
             self.assertEqual([n for n in step_names if n.startswith("lock_l2m_quota_")], [])
             self.assertEqual([n for n in step_names if n.startswith("sweep_max_lg_")], ["sweep_max_lg_60"])
+            self.assertTrue(any(n.startswith("compiler_preset_b1_") for n in step_names))
             base_opts = _read_json(os.path.join(ws, "solution", "compile_opts.json"))
             self.assertIsNone(base_opts.get("max_l2m_mb"))
 
-            # Apply E0 step 2 (L1M HpcContext for <=8 convs) and verify shared/ integrity remains intact
+            # Apply first c-layer E0 step (L1M HpcContext for <=8 convs) and verify shared/ integrity remains intact
+            first_hpc_step = next(s["step_id"] for s in q_doc["steps"] if s["layer"] == "c")
             subprocess.run(
                 [
                     sys.executable,
                     os.path.join(SCRIPTS_DIR, "ako_unified_driver.py"),
                     "apply-step",
                     "--workspace", ws,
-                    "--step", "2",
+                    "--step", str(first_hpc_step),
                 ],
                 check=True,
             )
@@ -148,10 +153,18 @@ class TestAkoUnifiedBackends(unittest.TestCase):
             self.assertEqual(rec["regions"][0]["out_layout"], "Ls16WxC")
             self.assertEqual(rec["regions"][0]["tiling"], [[1, 1]])
 
-            # Verify solution/build.py template forwards v3.6 compile flags & captures compiler_remarks
+            # Verify solution/build.py template forwards v3.4/v3.6 compile flags, explicit_env scrub & compiler_remarks
             with open(os.path.join(ws, "solution", "build.py"), encoding="utf-8") as bfh:
                 build_py_txt = bfh.read()
-            for tok in ("--enable-merge-layer", "--max-time-per-fc", "--no-debug", "compiler_remarks"):
+            for tok in (
+                "--enable-merge-layer",
+                "--disable-broadcast-const-fold",
+                "--max-time-per-fc",
+                "--no-debug",
+                "compiler_remarks",
+                "_build_clean_compile_env",
+                "explicit_env",
+            ):
                 self.assertIn(tok, build_py_txt)
 
             # Run baseline and iter-1 via bench.sh --mock-board and verify outer-loop triage + check_gates.py

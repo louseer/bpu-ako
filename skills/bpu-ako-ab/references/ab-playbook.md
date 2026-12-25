@@ -7,12 +7,13 @@
 > 2. **严禁触碰 `convert()` 后的 `.bc`**：一切图改写与 `HpcContext` 标注 **100% 在 `convert()` 之前的 pre-convert QAT HBIR 层完成**；`convert()` 之后仅做官方标准端口剥离对齐与 `statistics()` 零 CPU 检查。
 > 3. **职责解耦**：在 `qat_bc` 模式下，代数等价变换写 `solution/qat_bc_equiv_spec.json` / `solution/bc_patch.py`（由 `bpu-qat-bc-equiv-opt` 执行），片上存储驻留 `HpcContext` 写 `solution/qat_bc_recipe.json`（由 `bpu-qat-bc-hpc-opt` 执行），编译旋钮写 `solution/compile_opts.json`。
 
-## 0. 外层四类瓶颈机会 → 内层 `a/b/c/d` 双后端路由矩阵
+## 0. 外层五类瓶颈机会 → 内层 `a/b/c/d` 双后端路由矩阵（AKO v3.4）
 
-> 先运行 `python3 ~/.claude/skills/bpu-ako-ab/scripts/ako_unified_driver.py triage --workspace . --round 1`（或 `summarize_opportunities.py`）生成 Opportunity Register（`O-R1-01...`），再按所属机会类型路由对应内层手段（`--backend pytorch` 顺序 `a → b → c → d`；`--backend qat_bc` 无源码跳过 `a`，顺序 **`d → c → b`**；每次尝试均遵守 **`e` 切片先验 → 整图回填**）：
+> 先运行 `python3 ~/.claude/skills/bpu-ako-ab/scripts/ako_unified_driver.py triage --workspace . --round 1`（自动计算 6 核 `AAE-skew` 与 `exposed_us`，并关联 Layer-2 知识卡片）生成 Opportunity Register（`O-R1-01...`），再按所属机会类型路由对应内层手段（`--backend pytorch` 顺序 `a → b → c → d`；**`--backend qat_bc` 无源码跳过 `a`，v3.4 默认顺序为 `d → b → c`**；每次尝试均遵守 **`e` 切片先验 → 整图回填**）：
 
-| 外层机会类型 | 关键判据（`prof.txt` / `occ.json` / timeline） | `a` PyTorch 源码等价 | `b` 编译选项（Baseline L2M 锁死 + 单点 `lg=60`） | `c` `HpcContext`（`bpu-qat-bc-hpc-opt` v3.6） | `d` Pre-Convert BC 等价（`bpu-qat-bc-equiv-opt`） |
+| 外层机会类型 | 关键判据（`prof.txt` / `occ.json` / timeline） | `a` PyTorch 源码等价 | `b` 编译选项（Preset B1/B2/B3 + `lg×balance` 微网格，L2M 锁死） | `c` Spill 门控 `HpcContext`（`bpu-qat-bc-hpc-opt` v3.6） | `d` Pre-Convert BC 等价（`bpu-qat-bc-equiv-opt`） |
 |---|---|---|---|---|---|
+| **`AAE-skew`**（6 核 AAE Warp 偏斜） | `aae_skew_ratio >= 2.0` 且 `max >= 500 us`，或 `exposed AAE >= 300 us` | 合并同尺寸 `grid_sample` / 消除大 2D 网格构造 | **Preset B1（`DEV_B30_DISABLE_WARP_SPLIT_AT_HW=0` + `HBDK_VPU_WARP2D_SI16_FAST=1`）+ `balance=90`**（条件触发 Wave B `{85,88,91,92}`） | 仅对非 warp 卷积溢出段使用（避开 warp 融合区） | 内置 **`E-HOMOG-1D`**（1D 可分离单应性网格因子分解，零 4D slice、严格左结合 IEEE-754 0B） |
 | **`TAE-idle`**（TAE 闲置过高） | `TAE_idle >= 35%`；扫 TAE gap `>=30 us`、`<200 us` 聚类，按 `idle × 并发单元忙碌` 排序挑 Top 3–5 段 | 融合串行前端小算子、合并分支消除跨引擎同步 | 开启 `enable_hpc=True` + 单点 `max_layer_group_size=60`（顶层 kwarg，禁放 `extra_params`） | 细粒度 L1M-First 块级 `HpcContext`（`in_layout=LsAny` + `out_layout=Ls16WxC` + `tiling=[[1,1]]`；避开 Law 7 `BARRIER_RISK_OVERLAP`） | `E-REDUND`（消冗余 `f16 clip`、`tile` 前移降维）+ `E-CSE`（跨步复用循环不变投影）+ `replace_index_type` 消 `0 CPU hbtl` |
 | **`TAE-efficiency`**（TAE 忙但有效 TOPS 低） | `TAE_busy >= 50%` 但 `ops / TAE_time` 偏低；小 pointwise / 退化小矩阵 / 未合批兄弟投影 | 合并兄弟 `Linear`/`Conv1x1`、提升循环不变量 | 验证 `enable_hpc=True` + `lg=60`（检查 OS-fd `compiler_remarks` 确认 Flash-Attn/SDPA 未降级） | 块级 Pure-NHWC `HpcContext`（严禁包裹纯 Linear/SwiGLU MLP 与 3D Token Generic 禁区） | **`E-FUSE`** 穿透 4D `reshape` 横向合批同源 `1×1 Conv` / `Linear`；后置独立 `ako/e1-opt` 分支验证 `E1-COMMUTE` |
 | **`memory-occupancy`**（访存多但 L1M/L2M 占用低） | `DDR_RATIO >= 1.35` / `LDDR >= 35%` / `STORE >= 15%` 且 `L1M_peak < 5.5 MiB` 或高 Temp Spill | 融合逐元素链减少中间张量落盘、消重复读取 | 默认锁死 Baseline L2M（仅用户显式 `--allow-l2m-search` 才调）；配合 `analyze-l1m`/`analyze-l2m` 处方闭环 | `<=8` Conv 块绑定 `MemorySpace.L1M` + `in_layout=LsAny` + `tiling=[[1,1]]`；直连 `--l1m-prescription` 处方 | **`E-CSE`** 消除跨步重复 K/V 与 `1.09 MB` Mask；**`E-REDUND`** 将算子前移至 `hbir.tile` 之前 |
@@ -41,20 +42,20 @@
    - 自动经静态区间分析 `[-65504, +65504]` 无损旁路 `horizon_plugin_pytorch` 注入的冗余 `f16 clip(-65504, +65504)`；
    - 将 `(concat(const_mask, tile(dyn_mask)) - 1.0) * 65504.0` 的常量左半边在编译期直接折叠为 `f16` 常量，并将动态右半边前移到 `hbir.tile` 之前的小张量上计算，计算与访存骤降两个数量级。
 
-## 2. 单变量迭代顺序建议（`--backend qat_bc`）
+## 2. 单变量迭代顺序建议（`--backend qat_bc`，AKO v3.4 `d → b → c`）
 
-1. **Iter 1（`BC_EQUIV` 纯减法）**：开启 `enable_redundancy_elim: true` + `enable_cse: true`（零合批膨胀风险，纯削减冗余计算与 DDR 读写，只读预检确认 Flash-SDPA 数量不降）。
-2. **Iter 2（`BC_EQUIV` 横向合批）**：开启 `enable_sibling_fusion: true`（先 `protect_attention_qkv: true`，若模型 Q/KV 后有 `LayerNorm` 隔离可在下一轮单变量测试 `protect_attention_qkv: false` 并核验 SDPA 计数不变）。
-3. **Iter 3（`BC_EQUIV` 模型专属钩子）**：若 `prof.txt` 仍显示特定静态网格或重复代数链，在 `solution/bc_patch.py` 编写针对性 pre-convert HBIR 等价重写并置 `enable_bc_patch: true`。
-4. **Iter 4..K（`BC_HPC` 片上驻留）**：针对存在 4D Conv 激活 Spill 的子模块，在 `solution/qat_bc_recipe.json` 逐块添加 L1M/L2M `HpcContext`。
-5. **Iter K+1（`Level B` 编译旋钮收敛规范，主干 E0 收官封板）**：
-   - **默认取消 L2M 搜索**：`max_l2m_mb` / `max_l2m_size` 必须保持与 baseline 模型完全等同（自动从 `ref_deploy.hbm` 继承），除非用户明确要求搜索 L2M；
-   - **`max_layer_group_size` 只搜索 `lg=60` 单一值**：不扫描 `32/48/80/84`，避免全图编译缓存 `0%` 命中的冷重编耗时黑洞；
-   - 主干完成 `reshuffle + final` 门禁验收后提交封板（`ako-e0-sealed`）。
-6. **Phase 2（后置独立 `ako/e1-opt` 分支，E1 数学等价验证迭代）**：
-   - **严禁在主干 E0 阶段混入 E1 候选**；必须在 E0 封板后执行 `ako_unified_driver.py init-e1-branch --workspace .` 切出独立 Git 分支 `ako/e1-opt`；
-   - 在 E0 最优配置之上按单变量顺序验证 E1 候选（① `E1-COMMUTE`：`Resize2d <-> 1×1 Conv(C_out<=C_in)`；② `E1-RMSNORM`：手写分解态 `x*rsqrt(mean(x^2)+eps) -> hbir.rms_norm`；③ `E1-MIXED-FUSE`：跨 `out_fq` 兄弟合批）；
-   - 使用 `check_gates.py --tier E1` 考核：同时要求 `cos >= 0.999`、`0 CPU hbtl`，且**相对 E0 封板最优继续取得 `> 2×noise` 净延迟加速**才予保留。
+1. **Iter 1（`d` 层 `BC_EQUIV` 纯减法 + 内置 E-BEV 通用 Pass）**：开启 `enable_redundancy_elim: true` + `enable_cse: true` + 命中的内置 E0 结构 Pass（`E-HOMOG-1D` / `E-SAT-CLIP` / `E-LN-PRE-TR` / `E-CAT-FLATTEN` / `E-ZERO-KEEPALIVE`，零硬编码 `Mod` 名）。
+2. **Iter 2（`d` 层 `BC_EQUIV` 横向合批）**：开启 `enable_sibling_fusion: true`（先 `protect_attention_qkv: true`，若模型 Q/KV 后有 `LayerNorm` 隔离可在下一轮单变量测试 `protect_attention_qkv: false` 并核验 SDPA 计数不变）。
+3. **Iter 3（`d` 层模型专属钩子，可选）**：若 `prof.txt` 仍显示特定静态网格或重复代数链，在 `solution/bc_patch.py` 编写针对性 pre-convert HBIR 等价重写并置 `enable_bc_patch: true`。
+4. **Iter 4..7（`b` 层编译器 Preset + `lg×balance` 微网格，优先于手工 `HpcContext`）**：
+   - **默认取消 L2M 搜索**：`max_l2m_mb` / `max_l2m_size` 严格继承 baseline；`build.py` 自动净化宿主 `HBDK_*/DEV_B30_*` 环境并按 env 哈希分桶缓存；
+   - **`local` 模式 4 步**：`B1@lg60/bal100` → `B1+B2+B3_gated@lg60/bal100` → `bal=90` → `lg=36`（≥10k ops 补测 `lg=28`）；
+   - **`aidi` 模式**：产出 `state/aidi_microgrid_wave.json`（6–7 臂并行 Wave A），若 `bal=90` 净胜 `bal=100` 超过 `2×noise`，调用 `plan-balance-refine` 触发 Wave B `{85,88,91,92}`（避开 `91→92` VPU 断崖与 `<80` L1M 饱和区）；
+   - 自动受 Layer-2 知识卡片负向守卫过滤（`warp>0` 禁开 `NATIVE_LOAD_TO_VIEW_DDR=1`、严禁 `VPU_PREFETCH/PRELOAD=1` / `COMPRESS_ENABLE=1` / `TRANS_AAE_SHARE_PORT=0`）。
+5. **Iter 8..K（`c` 层 Spill 门控 `BC_HPC` 片上驻留）**：仅当 `occ.json` 证实激活溢出 `>= 1.0 MiB`（或 `--force-hpc`）时，针对 Top-2 非 `BARRIER_RISK_OVERLAP` 4D Conv 块逐块叠加 L1M/Adaptive `HpcContext` 并经 `loo-ablate` 边际裁决；主干完成 `reshuffle + final` 后打标封板 `ako-e0-sealed`。
+6. **Phase 2（后置独立 `ako/e1-opt` 分支，先 `probe-e1` 预筛再编板）**：
+   - **先跑编译前 3-Seed CPU 预筛**：`ako_unified_driver.py probe-e1 --workspace . --isolate-by-prefix`，对 `E1-COMMUTE` / `E1-RMSNORM` / `E1-MIXED-FUSE` / `E-POSTNORM-F16` 在秒级剔除 `PRUNE_EARLY`（`<0.999`）并自动按模块前缀剥离有毒分支（写入 `state/e1_safe_equiv_spec.json`）；
+   - 再执行 `ako_unified_driver.py init-e1-branch --workspace . --e1-probe-json state/e1_sensitivity_probe.json` 切出独立分支 `ako/e1-opt`，用 `check_gates.py --tier E1` 真板坚守 `min_cos >= 0.999` 且相对 E0 最优净增益 `> 2×noise`。
 
 ## 3. 迭代纪律
 

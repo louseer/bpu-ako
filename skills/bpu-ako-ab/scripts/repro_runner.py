@@ -92,6 +92,12 @@ def _has_active_equiv_stage(equiv_spec: Dict[str, Any]) -> bool:
             "enable_redundancy_elim",
             "enable_cse",
             "enable_sibling_fusion",
+            "enable_homog_separable_1d",
+            "enable_f16_sat_clip_bypass",
+            "enable_layernorm_pre_transpose",
+            "enable_concat_flatten",
+            "enable_zero_keepalive_reassoc",
+            "enable_f16_mul_roundtrip_elim",
             "allow_e1_commute",
             "allow_e1_rmsnorm_fusion",
             "allow_e1_mixed_out_fq",
@@ -162,6 +168,8 @@ def _run_snapshot_compile(
         os.environ["MAX_LAYER_GROUP_SIZE"] = str(int(lg))
     if compile_opts.get("enable_merge_layer"):
         ckw["enable_merge_layer"] = True
+    if compile_opts.get("enable_broadcast_const_fold") is False:
+        ckw["enable_broadcast_const_fold"] = False
     if compile_opts.get("max_time_per_fc") is not None:
         ckw["max_time_per_fc"] = float(compile_opts["max_time_per_fc"])
     if compile_opts.get("alloc_l2m_only_for_specified"):
@@ -288,6 +296,8 @@ def _run_qat_bc_full(
         cmd_hpc.append("--no-debug")
     if compile_opts.get("enable_merge_layer"):
         cmd_hpc.append("--enable-merge-layer")
+    if compile_opts.get("enable_broadcast_const_fold") is False:
+        cmd_hpc.append("--disable-broadcast-const-fold")
     if compile_opts.get("max_time_per_fc") is not None:
         cmd_hpc.extend(["--max-time-per-fc", str(float(compile_opts["max_time_per_fc"]))])
     if contract.get("baseline_l2m_bytes") is not None:

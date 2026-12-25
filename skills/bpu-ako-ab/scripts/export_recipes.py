@@ -49,6 +49,9 @@ EQUIV_RUNTIME_FILES = (
     "equiv_passes_cse_redund.py",
     "equiv_passes_fusion.py",
 )
+EQUIV_OPTIONAL_RUNTIME_FILES = (
+    "equiv_passes_bev_patterns.py",
+)
 HPC_RUNTIME_FILES = (
     "apply_full_recipe.py",
     "qat_bc_hpc_editor.py",
@@ -245,6 +248,10 @@ def _stage_shared_runtime(
             if not os.path.isfile(src):
                 raise FileNotFoundError(f"Missing bpu-qat-bc-equiv-opt script: {src}")
             shutil.copy2(src, os.path.join(eq_dst, fn))
+        for fn in EQUIV_OPTIONAL_RUNTIME_FILES:
+            src = os.path.join(eq_dir, "scripts", fn)
+            if os.path.isfile(src):
+                shutil.copy2(src, os.path.join(eq_dst, fn))
 
         for fn in HPC_RUNTIME_FILES:
             src = os.path.join(hpc_dir, "scripts", fn)
@@ -292,6 +299,12 @@ def _extract_recipe_hints(
             "enable_redundancy_elim",
             "enable_cse",
             "enable_sibling_fusion",
+            "enable_homog_separable_1d",
+            "enable_f16_sat_clip_bypass",
+            "enable_layernorm_pre_transpose",
+            "enable_concat_flatten",
+            "enable_zero_keepalive_reassoc",
+            "enable_f16_mul_roundtrip_elim",
             "allow_e1_commute",
             "allow_e1_rmsnorm_fusion",
             "allow_e1_mixed_out_fq",

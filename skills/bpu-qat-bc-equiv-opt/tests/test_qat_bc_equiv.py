@@ -14,6 +14,8 @@ SCRIPTS_DIR = os.path.join(SKILL_ROOT, "scripts")
 if SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, SCRIPTS_DIR)
 
+import e1_sensitivity_probe as e1_probe  # noqa: E402
+import equiv_passes_bev_patterns as ep_bev  # noqa: E402
 import equiv_passes_cse_redund as ep_cse  # noqa: E402
 import equiv_passes_fusion as ep_fuse  # noqa: E402
 import run_qat_bc_equiv as cli_mod  # noqa: E402
@@ -104,6 +106,87 @@ class TestQatBcEquivDecoupled(unittest.TestCase):
                 fh.write("def apply_pre_convert_bc_patch(module, spec):\n    return {'rewritten': 3}\n")
             fn = cli_mod._load_patch_callable(p)
             self.assertEqual(fn(None, {}), {"rewritten": 3})
+
+    def test_v34_homog_1d_separable_math_and_ieee754_exactness(self):
+        h, w = 8, 12
+        u1 = np.arange(w, dtype=np.float32)
+        v1 = np.arange(h, dtype=np.float32)
+        uu, vv = np.meshgrid(u1, v1)
+        ones = np.ones((h, w), dtype=np.float32)
+        grid3 = np.stack([uu, vv, ones], axis=0).reshape(1, 1, 3, h * w)
+        grid2 = np.stack([uu, vv], axis=0).reshape(1, 2, h * w)
+
+        sep = ep_bev.verify_separable_homography_grid(grid3, grid2, h, w)
+        self.assertIsNotNone(sep)
+        assert sep is not None
+        x_1d, y_1d = sep
+        self.assertTrue(np.array_equal(x_1d, u1))
+        self.assertTrue(np.array_equal(y_1d, v1))
+
+        # Verify exact IEEE-754 left-to-right bit equality between 2D reduce_sum and 1D separable
+        rng = np.random.default_rng(101)
+        t_mat = rng.standard_normal((2, 3, 3)).astype(np.float32)
+        # Original: reduce_sum(T.reshape(B,3,3,1) * grid3, axis=2) -> slice(0..2) -> sub(grid2)
+        prod = t_mat.reshape(2, 3, 3, 1) * grid3
+        # Left-to-right sum across dim=2: ((prod[:,:,0,:] + prod[:,:,1,:]) + prod[:,:,2,:])
+        rsum = (prod[:, :, 0, :] + prod[:, :, 1, :]) + prod[:, :, 2, :]
+        orig = (rsum[:, :2, :] - grid2).reshape(2, 2, h, w).transpose(0, 2, 3, 1)
+
+        xc = x_1d.reshape(1, 1, w, 1)
+        yc = y_1d.reshape(1, h, 1, 1)
+        outs = []
+        for row, sc in ((0, xc), (1, yc)):
+            h0 = t_mat[:, row:row + 1, 0:1].reshape(2, 1, 1, 1)
+            h1 = t_mat[:, row:row + 1, 1:2].reshape(2, 1, 1, 1)
+            h2 = t_mat[:, row:row + 1, 2:3].reshape(2, 1, 1, 1)
+            outs.append(((h0 * xc + h1 * yc) + h2) - sc)
+        opt = np.concatenate(outs, axis=3)
+        self.assertTrue(np.array_equal(orig.view(np.uint32), opt.view(np.uint32)))
+
+        # Non-separable grid must be rejected
+        bad_g3 = grid3.copy()
+        bad_g3[0, 0, 0, 5] += 1.0
+        self.assertIsNone(ep_bev.verify_separable_homography_grid(bad_g3, grid2, h, w))
+
+    def test_v34_e1_sensitivity_probe_multi_seed_and_prefix_isolation(self):
+        rng = np.random.default_rng(101)
+        base_out = {s: {"out_main": rng.standard_normal(256).astype(np.float32)} for s in (101, 202, 303)}
+        good_out = {s: {"out_main": base_out[s]["out_main"] + 1e-4} for s in (101, 202, 303)}
+        bad_out = {s: {"out_main": base_out[s]["out_main"] * 0.5 + rng.standard_normal(256).astype(np.float32) * 0.4} for s in (101, 202, 303)}
+
+        ev_good = e1_probe.evaluate_outputs_multi_seed(base_out, good_out)
+        self.assertEqual(ev_good["verdict"], "PASS_HIGH_CONF")
+        self.assertGreaterEqual(ev_good["min_cos"], 0.9995)
+
+        ev_bad = e1_probe.evaluate_outputs_multi_seed(base_out, bad_out)
+        self.assertEqual(ev_bad["verdict"], "PRUNE_EARLY")
+        self.assertLess(ev_bad["min_cos"], 0.999)
+
+        # Prefix isolation: `head.dynamic` + `head.road` are safe, `head.god` is toxic
+        def _mock_eval(subset):
+            if "head.god" in subset:
+                return {"verdict": "PRUNE_EARLY", "min_cos": 0.9866, "worst_port": "god_out", "max_abs": 0.42}
+            cos = 0.9999 if len(subset) == 1 else 0.9997
+            return {"verdict": "PASS_HIGH_CONF", "min_cos": cos, "worst_port": "dyn_out", "max_abs": 0.002}
+
+        iso = e1_probe.isolate_safe_prefixes(["head.god", "head.dynamic", "head.road"], _mock_eval)
+        self.assertEqual(iso["safe_allow_prefixes"], ["head.dynamic", "head.road"])
+        self.assertEqual(iso["toxic_deny_prefixes"], ["head.god"])
+        self.assertEqual(iso["combined_verdict"], "PASS_HIGH_CONF")
+
+        # Verify v3.4 CLI flags exist on run_qat_bc_equiv.py
+        parser = cli_mod.build_parser()
+        ns_bev = parser.parse_args([
+            "apply", "--bc", "in.bc", "--out-bc", "out.bc",
+            "--enable-homog-separable-1d", "--enable-f16-sat-clip-bypass",
+            "--enable-layernorm-pre-transpose", "--enable-concat-flatten",
+            "--enable-zero-keepalive-reassoc",
+        ])
+        self.assertTrue(ns_bev.enable_homog_separable_1d)
+        self.assertTrue(ns_bev.enable_f16_sat_clip_bypass)
+        self.assertTrue(ns_bev.enable_layernorm_pre_transpose)
+        self.assertTrue(ns_bev.enable_concat_flatten)
+        self.assertTrue(ns_bev.enable_zero_keepalive_reassoc)
 
 
 if __name__ == "__main__":

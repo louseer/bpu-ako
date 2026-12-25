@@ -75,11 +75,40 @@ def _has_active_equiv_stage(equiv_spec):
             "enable_redundancy_elim",
             "enable_cse",
             "enable_sibling_fusion",
+            "enable_homog_separable_1d",
+            "enable_f16_sat_clip_bypass",
+            "enable_layernorm_pre_transpose",
+            "enable_concat_flatten",
+            "enable_zero_keepalive_reassoc",
+            "enable_f16_mul_roundtrip_elim",
             "allow_e1_commute",
             "allow_e1_rmsnorm_fusion",
             "allow_e1_mixed_out_fq",
         )
     )
+
+
+def _build_clean_compile_env(opts):
+    """Scrub ambient HBDK_*/DEV_B30_*/DEV_ENABLE_*/DEV_DISABLE_*/MAX_LAYER_GROUP_SIZE from host
+    environment and inject ONLY whitelisted `opts['explicit_env']` (AKO v3.4 deterministic env)."""
+    scrub_prefixes = ("HBDK_", "DEV_B30_", "DEV_ENABLE_", "DEV_DISABLE_")
+    scrub_exact = {"MAX_LAYER_GROUP_SIZE"}
+    child_env = {}
+    scrubbed = []
+    for k, v in os.environ.items():
+        if k in scrub_exact or any(k.startswith(p) for p in scrub_prefixes):
+            scrubbed.append(k)
+            continue
+        child_env[k] = v
+    explicit_env = opts.get("explicit_env") or {}
+    applied = {}
+    if isinstance(explicit_env, dict):
+        for k, v in explicit_env.items():
+            ks, vs = str(k).strip(), str(v).strip()
+            if ks:
+                child_env[ks] = vs
+                applied[ks] = vs
+    return child_env, sorted(scrubbed), applied
 
 
 def main():
@@ -250,6 +279,8 @@ def main():
         cmd.append("--no-debug")
     if opts.get("enable_merge_layer"):
         cmd.append("--enable-merge-layer")
+    if opts.get("enable_broadcast_const_fold") is False:
+        cmd.append("--disable-broadcast-const-fold")
     if opts.get("max_time_per_fc") is not None:
         cmd.extend(["--max-time-per-fc", str(float(opts["max_time_per_fc"]))])
     if opts.get("max_l2m_mb") is not None:
@@ -265,7 +296,8 @@ def main():
     if opts.get("output_no_padding"):
         cmd.append("--output-no-padding")
 
-    subprocess.run(cmd, check=True)
+    compile_env, scrubbed_env_keys, applied_explicit_env = _build_clean_compile_env(opts)
+    subprocess.run(cmd, env=compile_env, check=True)
     if not os.path.isfile(out_hbm):
         raise SystemExit("apply_full_recipe.py did not produce model.hbm")
 
@@ -284,6 +316,8 @@ def main():
         "compile_jobs": jobs,
         "effective_compile_jobs": effective_jobs,
         "compile_kwargs": effective_compile_kwargs,
+        "explicit_env": applied_explicit_env,
+        "scrubbed_host_env_keys": scrubbed_env_keys,
         "options": opts,
         "equiv_spec": equiv_spec,
         "recipe": recipe,

@@ -55,8 +55,10 @@ python3 "$S" apply \
 
 | 文件 | 作用 |
 |---|---|
-| `scripts/run_qat_bc_equiv.py` | 独立 CLI（`scan` 只读机会扫描 + `apply` 等价改写 + IO 契约守卫 + 只读 SDPA 预检） |
+| `scripts/run_qat_bc_equiv.py` | 独立 CLI（`scan` 只读机会扫描 + `apply` 等价改写 + 模块前缀 allow/deny 过滤 + IO 契约守卫 + 只读 SDPA 预检） |
 | `scripts/equiv_passes_cse_redund.py` | `E-CSE` 全局量化感知 CSE + `E-REDUND` 静态区间有界 Clip 消除 / `concat` 常量折叠 / `tile` 前移 |
-| `scripts/equiv_passes_fusion.py` | `E-FUSE` 4D 权重穿透同源 `1x1 Conv`/`Linear` 静态权重合批与贪心分块 + 后置 E1 家族（`E1-COMMUTE` / `E1-RMSNORM` / `E1-MIXED-FUSE`） |
+| `scripts/equiv_passes_bev_patterns.py` | AKO v3.4 纯结构内置 Pass（零硬编码 `Mod` 名）：5 个 E0 Pass（`E-HOMOG-1D` / `E-SAT-CLIP` / `E-LN-PRE-TR` / `E-CAT-FLATTEN` / `E-ZERO-KEEPALIVE`）+ opt-in `E-POSTNORM-F16` |
+| `scripts/equiv_passes_fusion.py` | `E-FUSE` 4D 权重穿透同源 `1x1 Conv`/`Linear` 静态权重合批与贪心分块 + 后置 E1 家族（`E1-COMMUTE` / `E1-RMSNORM` / `E1-MIXED-FUSE`，支持 `allow_mod_prefixes`/`deny_mod_prefixes`） |
+| `scripts/e1_sensitivity_probe.py` | AKO v3.4 编译前 3-Seed CPU HBIR E1 分支敏感度预筛探针（`PASS_HIGH_CONF`/`BORDERLINE`/`PRUNE_EARLY` + `--isolate-by-prefix` 自动剔除有毒分支并输出 `e1_safe_equiv_spec.json`） |
 | `references/equiv-catalog.md` | E0 + 后置 E1 Pass 家族的数学等价不变量、`bc_patch.py` 编写规范与禁区守卫 |
-| `tests/test_qat_bc_equiv.py` | 单元测试（覆盖静态区间证明、分块切分、post-convert `.bc` 拒绝守卫与 CLI 参数契约） |
+| `tests/test_qat_bc_equiv.py` | 单元测试（覆盖静态区间证明、1D 可分离单应性验证、E1 分支隔离算法、post-convert `.bc` 拒绝守卫与 CLI 参数契约） |

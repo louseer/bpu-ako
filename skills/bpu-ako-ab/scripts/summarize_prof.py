@@ -28,9 +28,11 @@ import statistics
 import sys
 from collections import defaultdict
 
-# Canonical profiling units in display order. The other units (for example AAE) are reported
-# separately instead of being folded into one of these.
+# Canonical profiling units in display order. AAE sub-engines (AAE0..AAE5) are tracked
+# separately as `aae_sub_us` / `aae_skew_ratio` AND unioned into `AAE` so both 7-unit PROF
+# line compatibility and 6-core AAE skew detection work seamlessly.
 CORE_UNITS = ["LDDR", "LL2M", "STORE", "TRANS", "TAE", "VAE", "VPU"]
+EXPOSED_UNITS = ["LDDR", "STORE", "TRANS", "VAE", "VPU", "AAE"]
 
 # A decoder may print a single LOAD lane (LOAD, LOAD0..LOAD3) or split it into LDDR and LL2M.
 UNIT_ALIASES = {
@@ -48,7 +50,16 @@ UNIT_ALIASES = {
     "TAE": "TAE",
     "VAE": "VAE",
     "VPU": "VPU",
+    "AAE": "AAE",
+    "AAE0": "AAE",
+    "AAE1": "AAE",
+    "AAE2": "AAE",
+    "AAE3": "AAE",
+    "AAE4": "AAE",
+    "AAE5": "AAE",
 }
+
+AAE_SUB_RE = re.compile(r"^AAE([0-5])$", re.IGNORECASE)
 
 DBG = re.compile(r'"OP"\s*:\s*"([^"]*)",\s*"Mod"\s*:\s*"([^"]*)"')
 HOP = re.compile(r"unamed_([A-Za-z0-9]+)\.([A-Za-z0-9_]+?)_id_\d+")
@@ -158,15 +169,67 @@ def stage_key(op, mod):
 
 
 def unit_of(inst_type):
-    return UNIT_ALIASES.get(inst_type, inst_type)
+    u = str(inst_type or "").strip()
+    return UNIT_ALIASES.get(u.upper(), u)
+
+
+def aae_sub_of(inst_type):
+    """Return canonical `'AAE0'..'AAE5'` if `inst_type` names a specific AAE engine, else None."""
+    m = AAE_SUB_RE.match(str(inst_type or "").strip())
+    return f"AAE{m.group(1)}" if m else None
+
+
+def subtract_intervals(base_ivs, mask_ivs):
+    """Exact interval set-difference `union(base_ivs) \\ union(mask_ivs)`."""
+    base = merge(base_ivs)
+    mask = merge(mask_ivs)
+    if not base or not mask:
+        return base
+    out = []
+    mi = 0
+    for a, b in base:
+        cur = a
+        while mi < len(mask) and mask[mi][1] <= cur:
+            mi += 1
+        j = mi
+        while j < len(mask) and mask[j][0] < b:
+            ms, me = mask[j]
+            if ms > cur:
+                out.append((cur, min(ms, b)))
+            cur = max(cur, me)
+            if cur >= b:
+                break
+            j += 1
+        if cur < b:
+            out.append((cur, b))
+    return out
+
+
+def compute_aae_skew(aae_sub_us):
+    """Compute `max / median` across the 6 AAE sub-engines (uses all non-zero lanes if >=2, else 0)."""
+    if not aae_sub_us:
+        return 0.0
+    vals = [float(v) for v in aae_sub_us.values() if float(v) >= 0.0]
+    if len(vals) < 2:
+        return 0.0
+    mx = max(vals)
+    if mx <= 0.0:
+        return 0.0
+    med = float(statistics.median(vals))
+    if med <= 1e-6:
+        pos = [v for v in vals if v > 0.0]
+        med = min(pos) if pos else 1.0
+        return round(mx / max(med, 1.0), 3) if len(pos) < len(vals) else round(mx / med, 3)
+    return round(mx / med, 3)
 
 
 def collect(doc):
-    """Per-core spans, per-unit interval lists, stage interval lists and row counts."""
+    """Per-core spans, per-unit interval lists, AAE sub-engine intervals, stage intervals and row counts."""
     cores = details_of(doc)
     n = len(cores)
     spans = []
     unit_iv = [defaultdict(list) for _ in range(n)]
+    aae_sub_iv = [defaultdict(list) for _ in range(n)]
     stage_iv = [defaultdict(list) for _ in range(n)]
     stage_rows = defaultdict(int)
     raw_units = set()
@@ -180,6 +243,9 @@ def collect(doc):
             u = r.get("inst_type", "")
             raw_units.add(u)
             unit_iv[c][unit_of(u)].append((a, a + b))
+            sub = aae_sub_of(u)
+            if sub:
+                aae_sub_iv[c][sub].append((a, a + b))
             op, mod = parse_loc(r.get("source_layer_names", ""))
             stage_iv[c][stage_key(op, mod)].append((a, a + b))
             stage_rows[stage_key(op, mod)] += 1
@@ -187,7 +253,7 @@ def collect(doc):
             spans.append((min(starts), max(ends)))
         else:
             spans.append((0.0, 0.0))
-    return n, spans, unit_iv, stage_iv, stage_rows, raw_units
+    return n, spans, unit_iv, aae_sub_iv, stage_iv, stage_rows, raw_units
 
 
 def gaps_longer_than(busy, lo, hi, minimum):
@@ -233,7 +299,7 @@ def main():
     order = sorted(range(len(docs)), key=lambda i: ends[i])
     mid = order[len(order) // 2]
     picked_path, picked = docs[mid]
-    n_cores, spans, unit_iv, stage_iv, stage_rows, raw_units = collect(picked)
+    n_cores, spans, unit_iv, aae_sub_iv, stage_iv, stage_rows, raw_units = collect(picked)
 
     # Per-run latency: the runner-reported latency when every run has it, otherwise node end.
     reported = []
@@ -263,6 +329,20 @@ def main():
     pct = {u: (100.0 * t / span0 if span0 else 0.0) for u, t in unit_busy.items()}
     top = max(CORE_UNITS, key=lambda u: unit_busy[u]) if span0 else "na"
 
+    # AKO v3.4: Exact non-TAE-overlapped exposed time (`unit \\ TAE`) + 6-core AAE skew
+    tae_iv0 = unit_iv[0].get("TAE", [])
+    exposed_us0 = {
+        u: round(union_len(subtract_intervals(unit_iv[0].get(u, []), tae_iv0)), 3)
+        for u in EXPOSED_UNITS
+    }
+    aae_total_us0 = round(union_len(unit_iv[0].get("AAE", [])), 3)
+    aae_sub_us0 = (
+        {f"AAE{i}": round(union_len(aae_sub_iv[0].get(f"AAE{i}", [])), 3) for i in range(6)}
+        if aae_sub_iv[0]
+        else {}
+    )
+    aae_skew_ratio0 = compute_aae_skew(aae_sub_us0)
+
     # Per-core details for the text report.
     per_core = []
     for c in range(n_cores):
@@ -270,10 +350,24 @@ def main():
         core_span = e
         ub = {u: union_len(unit_iv[c].get(u, [])) for u in CORE_UNITS}
         core_busy = union_len([iv for ivs in unit_iv[c].values() for iv in ivs])
+        tae_ivc = unit_iv[c].get("TAE", [])
+        exp_c = {
+            u: round(union_len(subtract_intervals(unit_iv[c].get(u, []), tae_ivc)), 3)
+            for u in EXPOSED_UNITS
+        }
+        aae_sub_c = (
+            {f"AAE{i}": round(union_len(aae_sub_iv[c].get(f"AAE{i}", [])), 3) for i in range(6)}
+            if aae_sub_iv[c]
+            else {}
+        )
         per_core.append({
             "core": c, "span_us": core_span, "first_start_us": s, "end_us": e,
             "unit_busy_us": ub,
             "unit_pct": {u: (100.0 * t / core_span if core_span else 0.0) for u, t in ub.items()},
+            "exposed_us": exp_c,
+            "aae_total_us": round(union_len(unit_iv[c].get("AAE", [])), 3),
+            "aae_sub_us": aae_sub_c,
+            "aae_skew_ratio": compute_aae_skew(aae_sub_c),
             "idle_us": max(0.0, core_span - core_busy),
             "gaps": gaps_longer_than([iv for ivs in unit_iv[c].values() for iv in ivs],
                                      0.0, e, args.idle_gap_us)[:10],
@@ -315,6 +409,10 @@ def main():
                   "unit_busy_us": unit_busy,
                   "unit_pct": pct,
                   "other_unit_busy_us": other_busy,
+                  "exposed_us": exposed_us0,
+                  "aae_total_us": aae_total_us0,
+                  "aae_sub_us": aae_sub_us0,
+                  "aae_skew_ratio": aae_skew_ratio0,
                   "idle_us": idle_us},
         "per_core": per_core,
         "ddr": {"per_core": per_core_ddr, "load_bytes": load_b, "store_bytes": store_b,
@@ -355,6 +453,10 @@ def main():
     if other_busy:
         lines.append("  other units: " + ", ".join(f"{u}={100.0 * t / span0:.1f}%"
                                                     for u, t in sorted(other_busy.items())))
+    lines.append("  exposed (not hidden by TAE): " + ", ".join(f"{u}={exposed_us0[u]:.1f}us" for u in EXPOSED_UNITS))
+    if aae_sub_us0:
+        sub_s = " ".join(f"{k}={v:.1f}us" for k, v in sorted(aae_sub_us0.items()))
+        lines.append(f"  AAE 6-core skew={aae_skew_ratio0:.2f}x (total={aae_total_us0:.1f}us; {sub_s})")
     lines.append(f"  idle   {100.0 * idle_us / span0 if span0 else 0.0:6.1f}%  ({idle_us:.2f} us)")
     lines.append(f"  top    {top}")
     if single_load_lane:

@@ -423,6 +423,8 @@ def cmd_apply(args: argparse.Namespace) -> None:
             os.environ.pop("MAX_LAYER_GROUP_SIZE", None)
         if getattr(args, "enable_merge_layer", False):
             ckw["enable_merge_layer"] = True
+        if getattr(args, "disable_broadcast_const_fold", False):
+            ckw["enable_broadcast_const_fold"] = False
         if getattr(args, "max_time_per_fc", None) is not None:
             ckw["max_time_per_fc"] = float(args.max_time_per_fc)
         if args.max_l2m_size_none:
@@ -446,8 +448,22 @@ def cmd_apply(args: argparse.Namespace) -> None:
             if args.alloc_l2m_only_for_specified:
                 l2m_tag += "_specOnly"
             ml_tag = "_ml1" if getattr(args, "enable_merge_layer", False) else ""
+            bcf_tag = "_bcf0" if getattr(args, "disable_broadcast_const_fold", False) else ""
+            # Include active HBDK_*/DEV_B30_*/DEV_ENABLE_* env vars in cache bucket hash so
+            # distinct compiler preset arms never collide in the same HBDK compile cache bucket!
+            import hashlib as _hb
+            active_env_items = sorted(
+                (k, v)
+                for k, v in os.environ.items()
+                if k.startswith(("HBDK_", "DEV_B30_", "DEV_ENABLE_", "DEV_DISABLE_"))
+            )
+            env_tag = (
+                "_env" + _hb.sha256(json.dumps(active_env_items).encode()).hexdigest()[:8]
+                if active_env_items
+                else ""
+            )
             bucket_dir = os.path.join(
-                eff_cache_dir, f"ehpc_{int(bool(args.enable_hpc))}_b{args.balance}_{lg_tag}_{l2m_tag}{ml_tag}"
+                eff_cache_dir, f"ehpc_{int(bool(args.enable_hpc))}_b{args.balance}_{lg_tag}_{l2m_tag}{ml_tag}{bcf_tag}{env_tag}"
             )
             # Backward-compatible warm-cache reuse: if caller passed a pre-populated flat hbdk cache
             # directory (containing `b30p/` or `b25*/` directly and no bucket dirs yet), seed/use it directly.
@@ -818,6 +834,7 @@ def cmd_loo_ablate(args: argparse.Namespace) -> None:
             enable_hpc=args.enable_hpc,
             max_layer_group_size=args.max_layer_group_size,
             enable_merge_layer=args.enable_merge_layer,
+            disable_broadcast_const_fold=getattr(args, "disable_broadcast_const_fold", False),
             max_time_per_fc=args.max_time_per_fc,
             max_l2m_size_none=args.max_l2m_size_none,
             alloc_l2m_only_for_specified=args.alloc_l2m_only_for_specified,
@@ -884,6 +901,7 @@ def _add_common_compile_args(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--disable-hpc", dest="enable_hpc", action="store_false")
     sp.add_argument("--max-layer-group-size", type=int, default=None, help="Top-level HBDK4 kwarg (recommend single value 60)")
     sp.add_argument("--enable-merge-layer", action="store_true", default=False, help="Explicit opt-in: pass enable_merge_layer=True to hbdk4.compile()")
+    sp.add_argument("--disable-broadcast-const-fold", action="store_true", default=False, help="Pass enable_broadcast_const_fold=False to hbdk4.compile() (avoids const-fold blowup on large broadcast grids)")
     sp.add_argument("--max-time-per-fc", type=float, default=None, help="Optional hbdk4.compile(..., max_time_per_fc=...) cap in us")
     sp.add_argument("--max-l2m-size-none", action="store_true", default=False, help="Explicit opt-in only: top-level max_l2m_size=None (disabled by default to keep L2M locked to baseline)")
     sp.add_argument("--alloc-l2m-only-for-specified", action="store_true", default=False, help="Explicit opt-in only: pass alloc_l2m_only_for_specified=True to hbdk4.compile() (disabled by default)")
