@@ -145,9 +145,15 @@ class TestBuildKbPortal(unittest.TestCase):
             # Ensure trailing Chinese punctuation stripped from contract URLs
             self.assertIn("https://horizonrobotics.feishu.cn/docx/ABC123", html_txt)
             self.assertNotIn("ABC123`，来源", html_txt)
-            # Second bump-rev should increment to _r2.html
+            # Second bump-rev should increment to _r2.html and update portal_latest.json + kb_portal_latest.html
             rep2 = _portal.build_kb_portal(kb_dir=td, bump_rev=True, sync_mirror=False)
             self.assertTrue(rep2["revision_html"].endswith("kb_portal_r2.html"))
+            self.assertTrue(os.path.isfile(rep2["latest_loader_html"]))
+            self.assertTrue(os.path.isfile(rep2["latest_manifest_json"]))
+            with open(rep2["latest_manifest_json"], encoding="utf-8") as fh:
+                lm = json.load(fh)
+            self.assertEqual(lm["revision_filename"], "kb_portal_r2.html")
+            self.assertTrue(lm["hviz_revision_url"].endswith("kb_portal_r2.html"))
 
     def test_recipe_only_graceful_degradation(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ako_portal_rec_only_") as td:

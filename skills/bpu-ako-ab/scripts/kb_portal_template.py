@@ -743,7 +743,7 @@ PORTAL_BODY = r"""
             <p id="overviewSubtitle"></p>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <button class="btn btn-sm" onclick="copyText(PORTAL_DATA.meta.hviz_portal_url,'已复制 hviz 门户链接')">复制 hviz 链接</button>
+            <button class="btn btn-sm" onclick="copyText(PORTAL_DATA.meta.hviz_latest_url || PORTAL_DATA.meta.hviz_portal_url,'已复制永久最新 hviz 链接')">复制永久最新链接</button>
             <button class="btn btn-sm" onclick="copyText(PORTAL_DATA.meta.oe_uri_base,'已复制 OE-bucket URI')">复制 DMP URI</button>
           </div>
         </div>
@@ -753,7 +753,7 @@ PORTAL_BODY = r"""
             <div class="panel-head">
               <div>
                 <h2 class="panel-title">已验收配方端到端延迟降幅（Baseline → Final）</h2>
-                <div class="panel-sub">单变量 / 封板 E0 实板收益（点击柱条查看完整配方与内嵌源码）</div>
+                <div class="panel-sub">已验收 E0 (0-Byte Bit-Exact) / E1 (Near-Exact) 实板收益（点击柱条查看完整配方与内嵌源码）</div>
               </div>
               <button class="btn btn-sm" onclick="switchView('recipes')">查看配方表</button>
             </div>
@@ -2441,10 +2441,25 @@ ${esc(warmStart)}</pre>
       }
       const recChanged = liveRec.exported_at_utc && liveRec.exported_at_utc !== m.recipe_index_exported_at;
       const cardsChanged = liveCards && liveCards.generated_at_utc && liveCards.generated_at_utc !== m.cards_index_generated_at;
-      if (recChanged || cardsChanged) {
-        txt.textContent = `检测到 OE-bucket 有更新！Recipe Index: ${liveRec.exported_at_utc} (${liveRec.total_recipes} 配方)` +
+      let latestUrl = m.hviz_latest_url || "";
+      let latestRev = "";
+      if (m.hviz_latest_manifest_url) {
+        try {
+          const r3 = await fetch(m.hviz_latest_manifest_url, { cache: "no-store" });
+          if (r3.ok) {
+            const lm = JSON.parse(await r3.text());
+            if (lm.hviz_revision_url) latestUrl = lm.hviz_revision_url;
+            if (lm.revision_filename) latestRev = lm.revision_filename;
+          }
+        } catch (_) {}
+      }
+      const newerRev = latestRev && latestRev !== (m.revision_filename || "");
+      if (recChanged || cardsChanged || newerRev) {
+        txt.innerHTML = esc(
+          `检测到 OE-bucket 有更新！Recipe Index: ${liveRec.exported_at_utc} (${liveRec.total_recipes} 配方)` +
           (liveCards ? ` · Cards Index: ${liveCards.generated_at_utc} (${(liveCards.cards || []).length} 卡片)` : "") +
-          `。建议运行 ako_unified_driver.py kb-portal 重建完整快照。`;
+          (latestRev ? ` · 最新版本：${latestRev}` : "")
+        ) + (latestUrl ? ` &nbsp;<a href="${esc(latestUrl)}" style="color:var(--accent);font-weight:600">立即打开最新 Portal ↗</a>` : "");
         banner.classList.add("show");
       } else {
         txt.textContent = `当前 Portal 与 OE-bucket 完全同步（Recipe Index: ${m.recipe_index_exported_at || "-"}，Cards Index: ${m.cards_index_generated_at || "-"}）。`;

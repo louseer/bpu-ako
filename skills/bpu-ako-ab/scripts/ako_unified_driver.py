@@ -1185,6 +1185,8 @@ def cmd_kb_portal(args: argparse.Namespace) -> None:
         argv += ["--oe-uri", args.oe_uri]
     if args.bump_rev:
         argv.append("--bump-rev")
+    else:
+        argv.append("--no-bump-rev")
     if args.verify_hviz:
         argv.append("--verify-hviz")
     if args.apply_actions:
@@ -1447,7 +1449,8 @@ def main() -> None:
     p_portal.add_argument("--kb", default=None, help="KB directory (default: auto-resolved global KB via kb_config.py)")
     p_portal.add_argument("--out", default=None, help="Output HTML path (default: <kb>/kb_portal.html)")
     p_portal.add_argument("--oe-uri", default=None, help="Explicit dmpv2://OE-bucket/... base URI for hviz links")
-    p_portal.add_argument("--bump-rev", action="store_true", default=False, help="Also write cache-busted kb_portal_r<N>.html")
+    p_portal.add_argument("--bump-rev", action="store_true", default=True, help="Write cache-busted kb_portal_r<N>.html + portal_latest.json (default: on)")
+    p_portal.add_argument("--no-bump-rev", dest="bump_rev", action="store_false", help="Skip writing kb_portal_r<N>.html")
     p_portal.add_argument("--verify-hviz", action="store_true", default=False, help="Verify hviz static URL returns HTTP 200 OK")
     p_portal.add_argument("--apply-actions", default=None, help="Apply exported kb_review_actions_*.json (reviews & draft cards) before rebuilding")
     p_portal.add_argument("--no-mirror", action="store_true", default=False, help="Skip refreshing configured container mirror")

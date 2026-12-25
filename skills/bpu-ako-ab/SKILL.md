@@ -202,10 +202,10 @@ python3 "$D" match-recipe --bc /path/to/new_model_qat.bc --march nash-p
 python3 "$D" sync-kb --status
 python3 "$D" sync-kb --direction pull
 
-# 生成/刷新全局共享知识库交互式 hviz 管理门户（kb_portal.html；export-recipes 写入全局 KB 时也会自动重建）：
-python3 "$D" kb-portal --bump-rev --verify-hviz
+# 生成/刷新全局共享知识库交互式 hviz 管理门户（默认递增版本 kb_portal_r<N>.html 并刷新 portal_latest.json + 永久零缓存跳转入口 kb_portal_latest.html；export-recipes / register-recipe 写入全局 KB 时也会自动重建）：
+python3 "$D" kb-portal --verify-hviz
 # 回写页面导出的审阅标记与新建卡片草稿 JSON：
-python3 "$D" kb-portal --apply-actions ./kb_review_actions_YYYY-MM-DD.json --bump-rev --verify-hviz
+python3 "$D" kb-portal --apply-actions ./kb_review_actions_YYYY-MM-DD.json --verify-hviz
 
 # 脱离 Agent/Skills 目录一键复现（G1 宿主净化 + G2 清单自检 + G3 工具链指纹 + G3.5 拓扑防呆 + G4 输出 SHA 强校验）：
 "$AKO_RECIPE_KB"/<model>__e0.sh ./out/model.hbm

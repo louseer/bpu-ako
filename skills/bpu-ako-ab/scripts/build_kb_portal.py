@@ -52,9 +52,71 @@ import kb_portal_template as _tpl  # noqa: E402
 
 PORTAL_SCHEMA_VERSION = "ako-kb-portal-v1"
 DEFAULT_PORTAL_FILENAME = "kb_portal.html"
+PORTAL_LATEST_MANIFEST = "portal_latest.json"
+PORTAL_LOADER_FILENAME = "kb_portal_latest.html"
 HVIZ_STATIC_PREFIX = "https://hviz.aidi.hobot.cc/file/static?filePath="
 MAX_INLINE_FILE_BYTES = 128 * 1024  # 128 KiB cap per text asset for lean HTML
 _SAFE_RE_URL_TRAIL = re.compile(r"[`\"')>\]，。；、》」】].*$")
+
+
+def _render_latest_loader_html(manifest_url: str, fallback_url: str) -> str:
+    """Render an immutable zero-stale-cache permanent loader (`kb_portal_latest.html`).
+
+    `hviz` caches overwritten `.html` paths server-side, while `.json` manifests update immediately.
+    Because `kb_portal_latest.html` itself never needs to change, its server-side cached copy always
+    fetches the uncached `portal_latest.json` and immediately redirects (`location.replace`) to the
+    newest cache-busted `kb_portal_r<N>.html`.
+    """
+    m_json = json.dumps(manifest_url)
+    f_json = json.dumps(fallback_url)
+    return f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>AKO Knowledge Base Portal · 正在跳转至最新版本</title>
+<style>
+  body {{ margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+         background: #0f1115; color: #eceef2; display: grid; place-items: center; min-height: 100vh; }}
+  .box {{ max-width: 520px; padding: 24px 28px; border-radius: 12px; background: #191c22;
+          border: 1px solid #2b313c; text-align: center; }}
+  h1 {{ font-size: 16px; margin: 0 0 8px; }}
+  p {{ font-size: 13px; color: #9ea6b4; margin: 0 0 14px; line-height: 1.5; }}
+  a {{ color: #338ced; text-decoration: none; font-weight: 600; }}
+</style>
+</head>
+<body>
+<div class="box">
+  <h1>AKO Shared Knowledge Base Portal</h1>
+  <p id="msg">正在查询 OE-bucket 最新门户版本并自动跳转…</p>
+  <p id="fallback" style="display:none"><a id="fbLink" href="#">点击直接打开最新 Portal ↗</a></p>
+</div>
+<script>
+(async function() {{
+  const MANIFEST_URL = {m_json};
+  const FALLBACK_URL = {f_json};
+  const msg = document.getElementById("msg");
+  const fb = document.getElementById("fallback");
+  const fbLink = document.getElementById("fbLink");
+  try {{
+    const resp = await fetch(MANIFEST_URL, {{ cache: "no-store" }});
+    if (!resp.ok) throw new Error("HTTP " + resp.status);
+    const doc = JSON.parse(await resp.text());
+    const target = doc.hviz_revision_url || doc.hviz_portal_url || FALLBACK_URL;
+    msg.textContent = "已定位最新版本 " + (doc.revision_filename || "") + "（" + (doc.recipes_count || "?") + " 配方 / " + (doc.cards_count || "?") + " 卡片），正在跳转…";
+    fbLink.href = target;
+    fb.style.display = "block";
+    window.location.replace(target);
+  }} catch (err) {{
+    msg.textContent = "查询最新清单失败（" + String(err.message || err) + "），将使用兜底链接。";
+    fbLink.href = FALLBACK_URL;
+    fb.style.display = "block";
+  }}
+}})();
+</script>
+</body>
+</html>
+"""
 
 
 def _now_utc_iso() -> str:
@@ -478,6 +540,8 @@ def collect_portal_data(
         "kb_dir": kb_abs,
         "oe_uri_base": oe_base,
         "hviz_portal_url": _make_hviz_url(oe_base, portal_filename),
+        "hviz_latest_url": _make_hviz_url(oe_base, PORTAL_LOADER_FILENAME),
+        "hviz_latest_manifest_url": _make_hviz_url(oe_base, PORTAL_LATEST_MANIFEST),
         "hviz_recipe_index_url": _make_hviz_url(oe_base, "index.json"),
         "hviz_cards_index_url": _make_hviz_url(oe_base, "knowledge_cards/index.json") if has_kc else None,
         "hviz_legacy_cards_html_url": _make_hviz_url(oe_base, "knowledge_cards/INDEX.html") if has_kc else None,
@@ -629,17 +693,18 @@ def build_kb_portal(
     *,
     out_html: Optional[str] = None,
     oe_uri_base: Optional[str] = None,
-    bump_rev: bool = False,
+    bump_rev: bool = True,
     verify_hviz: bool = False,
     sync_mirror: bool = True,
 ) -> Dict[str, Any]:
-    """Build standalone `kb_portal.html` (and optional `_r<N>.html`) for the AKO Knowledge Base."""
+    """Build standalone `kb_portal.html` + cache-busted `_r<N>.html` + uncached redirector `kb_portal_latest.html`."""
     resolved_kb, kb_src = _kb_config.resolve_kb_path(kb_dir, require_exists=True)
     if os.path.isfile(resolved_kb):
         resolved_kb = os.path.dirname(resolved_kb)
 
     primary_out = os.path.abspath(os.path.expanduser(out_html)) if out_html else os.path.join(resolved_kb, DEFAULT_PORTAL_FILENAME)
     primary_fn = os.path.basename(primary_out)
+    out_dir = os.path.dirname(primary_out)
 
     # Load any persisted review ledger so previously applied statuses show up immediately
     kc_ledger = _read_json(os.path.join(resolved_kb, "knowledge_cards", "review_ledger.json"))
@@ -651,8 +716,8 @@ def build_kb_portal(
 
     rev_out: Optional[str] = None
     rev_url: Optional[str] = None
+    rev_fn: Optional[str] = None
     if bump_rev:
-        out_dir = os.path.dirname(primary_out)
         stem = os.path.splitext(primary_fn)[0]
         _, rev_fn = _next_revision_filename(out_dir, stem=stem)
         rev_out = os.path.join(out_dir, rev_fn)
@@ -662,14 +727,39 @@ def build_kb_portal(
 
     json_blob = _safe_json_for_script_tag(data)
     html_text = _tpl.render_portal_html(json_blob=json_blob, title="AKO Shared Knowledge Base Portal")
+    html_sha = _sha256_text(html_text)
 
     _write_text_safe(primary_out, html_text)
     if rev_out:
         _write_text_safe(rev_out, html_text)
 
+    # Write uncached JSON pointer + immutable permanent loader `kb_portal_latest.html`
+    latest_manifest_path = os.path.join(out_dir, PORTAL_LATEST_MANIFEST)
+    latest_loader_path = os.path.join(out_dir, PORTAL_LOADER_FILENAME)
+    manifest_payload = {
+        "schema_version": "ako-kb-portal-latest-v1",
+        "updated_at_utc": data["meta"]["built_at_utc"],
+        "revision_filename": rev_fn or primary_fn,
+        "hviz_revision_url": rev_url or data["meta"]["hviz_portal_url"],
+        "hviz_portal_url": data["meta"]["hviz_portal_url"],
+        "hviz_latest_url": data["meta"]["hviz_latest_url"],
+        "sha256": html_sha,
+        "recipes_count": len(data["recipes"]),
+        "tiers_summary": data["meta"]["tiers_summary"],
+        "cards_count": len(data["cards"]),
+        "models_count": len(data["models"]),
+    }
+    _write_text_safe(latest_manifest_path, json.dumps(manifest_payload, indent=2, ensure_ascii=False) + "\n")
+    loader_html = _render_latest_loader_html(
+        manifest_url=data["meta"]["hviz_latest_manifest_url"],
+        fallback_url=rev_url or data["meta"]["hviz_portal_url"],
+    )
+    if not os.path.isfile(latest_loader_path):
+        _write_text_safe(latest_loader_path, loader_html)
+
     # Keep container mirror fresh when running directly on OE-bucket host
     mirror_synced = None
-    if sync_mirror and os.path.abspath(os.path.dirname(primary_out)) == os.path.abspath(resolved_kb):
+    if sync_mirror and os.path.abspath(out_dir) == os.path.abspath(resolved_kb):
         cfg = _kb_config.load_ako_config()
         mirror_dir = str(cfg.get("container_mirror_kb") or "").strip()
         if mirror_dir:
@@ -679,13 +769,20 @@ def build_kb_portal(
                     _write_text_safe(os.path.join(m_abs, primary_fn), html_text)
                     if rev_out:
                         _write_text_safe(os.path.join(m_abs, os.path.basename(rev_out)), html_text)
+                    _write_text_safe(
+                        os.path.join(m_abs, PORTAL_LATEST_MANIFEST),
+                        json.dumps(manifest_payload, indent=2, ensure_ascii=False) + "\n",
+                    )
+                    if not os.path.isfile(os.path.join(m_abs, PORTAL_LOADER_FILENAME)):
+                        _write_text_safe(os.path.join(m_abs, PORTAL_LOADER_FILENAME), loader_html)
                     mirror_synced = m_abs
                 except OSError:
                     pass
 
     hviz_checks: List[Dict[str, Any]] = []
     if verify_hviz:
-        hviz_checks.append(_verify_hviz_http_200(data["meta"]["hviz_portal_url"]))
+        hviz_checks.append(_verify_hviz_http_200(data["meta"]["hviz_latest_url"]))
+        hviz_checks.append(_verify_hviz_http_200(data["meta"]["hviz_latest_manifest_url"]))
         if rev_url:
             hviz_checks.append(_verify_hviz_http_200(rev_url))
 
@@ -694,13 +791,16 @@ def build_kb_portal(
         "kb_source": kb_src,
         "out_html": primary_out,
         "revision_html": rev_out,
+        "latest_loader_html": latest_loader_path,
+        "latest_manifest_json": latest_manifest_path,
         "bytes": len(html_text.encode("utf-8")),
-        "sha256": _sha256_text(html_text),
+        "sha256": html_sha,
         "recipes_count": len(data["recipes"]),
         "cards_count": len(data["cards"]),
         "families_count": len(data["families"]),
         "models_count": len(data["models"]),
         "experiments_count": len(data["experiments"]),
+        "hviz_latest_url": data["meta"]["hviz_latest_url"],
         "hviz_portal_url": data["meta"]["hviz_portal_url"],
         "hviz_revision_url": rev_url,
         "mirror_synced": mirror_synced,
@@ -715,7 +815,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--kb", default=None, help="KB directory (default: auto-resolved global KB via kb_config.py)")
     ap.add_argument("--out", default=None, help="Output HTML path (default: <kb>/kb_portal.html)")
     ap.add_argument("--oe-uri", default=None, help="Explicit dmpv2://OE-bucket/... base URI for hviz links")
-    ap.add_argument("--bump-rev", action="store_true", default=False, help="Also write cache-busted kb_portal_r<N>.html")
+    ap.add_argument("--bump-rev", action="store_true", default=True, help="Write cache-busted kb_portal_r<N>.html + portal_latest.json (default: enabled)")
+    ap.add_argument("--no-bump-rev", dest="bump_rev", action="store_false", help="Skip writing kb_portal_r<N>.html")
     ap.add_argument("--verify-hviz", action="store_true", default=False, help="Run HTTP HEAD verification against hviz URL")
     ap.add_argument("--apply-actions", default=None, help="Optional exported kb_review_actions_*.json to apply before rebuilding")
     ap.add_argument("--no-mirror", action="store_true", default=False, help="Skip updating configured container mirror")
