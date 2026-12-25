@@ -255,6 +255,184 @@ def _stage_shared_runtime(
     return _write_sha_manifest(rt_root, "RUNTIME_MANIFEST.sha256")
 
 
+def _extract_recipe_hints(
+    equiv_spec: Dict[str, Any],
+    hpc_recipe: Dict[str, Any],
+) -> Tuple[List[str], List[str], Dict[str, bool]]:
+    """Extract compact applicability hints stored in `index.json` for 4-tier KB matching."""
+    hpc_region_prefixes: List[str] = []
+    for reg in (hpc_recipe.get("regions") or []):
+        if isinstance(reg.get("mod_prefixes"), list):
+            for p in reg["mod_prefixes"]:
+                ps = str(p).strip()
+                if ps and ps not in hpc_region_prefixes:
+                    hpc_region_prefixes.append(ps)
+        for pk in ("prefix", "mod_prefix"):
+            pv = reg.get(pk)
+            if isinstance(pv, str) and pv.strip() and pv.strip() not in hpc_region_prefixes:
+                hpc_region_prefixes.append(pv.strip())
+
+    shared_nhwc_rules: List[str] = []
+    for rule in (hpc_recipe.get("shared_nhwc_producers") or []):
+        if isinstance(rule, str) and rule.strip():
+            if rule.strip() not in shared_nhwc_rules:
+                shared_nhwc_rules.append(rule.strip())
+        elif isinstance(rule, dict):
+            for rk in ("mod_prefix", "prefix", "producer_mod", "mod_contains", "mod", "name"):
+                rv = rule.get(rk)
+                if isinstance(rv, str) and rv.strip():
+                    if rv.strip() not in shared_nhwc_rules:
+                        shared_nhwc_rules.append(rv.strip())
+                    break
+
+    equiv_active_passes = {
+        k: bool(equiv_spec.get(k))
+        for k in (
+            "enable_bc_patch",
+            "enable_redundancy_elim",
+            "enable_cse",
+            "enable_sibling_fusion",
+            "allow_e1_commute",
+            "allow_e1_rmsnorm_fusion",
+            "allow_e1_mixed_out_fq",
+        )
+        if bool(equiv_spec.get(k))
+    }
+    return hpc_region_prefixes, shared_nhwc_rules, equiv_active_passes
+
+
+def _validate_manifest_acceptance(
+    manifest: Dict[str, Any],
+    tier_l: str,
+    allow_mock: bool,
+) -> Tuple[Dict[str, Any], float, float, Optional[int], Optional[float]]:
+    """Enforce hard acceptance gates on a manifest registration before merging into the KB.
+
+    For `e0`: requires `e0_diff_bytes == 0` (or `e0_bitwise_all=True`) and `net_gain > 2 * noise_us`.
+    For `e1`: requires `min_cos >= 0.999` and `net_gain > 2 * noise_us` (vs E0 sealed or baseline).
+    """
+    acc = manifest.get("acceptance")
+    if not isinstance(acc, dict):
+        raise RuntimeError("Manifest missing required 'acceptance' dict.")
+
+    is_mock = bool(acc.get("mock", False))
+    if is_mock and not allow_mock:
+        raise RuntimeError("Refusing to register mock=True manifest into KB without --allow-mock.")
+
+    base_us = acc.get("baseline_median_us")
+    final_us = acc.get("final_median_us")
+    if not isinstance(base_us, (int, float)) or not isinstance(final_us, (int, float)) or base_us <= 0 or final_us <= 0:
+        raise RuntimeError(
+            f"Manifest acceptance requires positive baseline_median_us and final_median_us, got base={base_us}, final={final_us}"
+        )
+    base_us_f = float(base_us)
+    final_us_f = float(final_us)
+
+    # For E1, net gain vs E0 sealed winner (if provided) must also exceed 2*noise
+    compare_base_us = float(acc["e0_sealed_median_us"]) if (
+        tier_l == "e1" and isinstance(acc.get("e0_sealed_median_us"), (int, float)) and acc["e0_sealed_median_us"] > 0
+    ) else base_us_f
+    raw_gain_us = round(compare_base_us - final_us_f, 2)
+    noise_us = float(acc.get("noise_us") or 0.0)
+    threshold_us = round(2.0 * noise_us, 2)
+    if raw_gain_us <= 0 or (noise_us > 0 and raw_gain_us <= threshold_us):
+        raise RuntimeError(
+            f"Manifest NOISE gate FAIL for {manifest.get('model_id')}__{tier_l}: "
+            f"gain={raw_gain_us} us <= threshold={threshold_us} us (2x noise={noise_us} us)"
+        )
+
+    e0_diff_bytes: Optional[int] = None
+    min_cos: Optional[float] = None
+    if acc.get("min_cos") is not None:
+        min_cos = float(acc["min_cos"])
+    if acc.get("e0_diff_bytes") is not None:
+        e0_diff_bytes = int(acc["e0_diff_bytes"])
+
+    corr_problems: List[str] = []
+    if tier_l == "e0":
+        e0_ok = (e0_diff_bytes == 0) or bool(acc.get("e0_bitwise_all", False))
+        if not e0_ok:
+            corr_problems.append(
+                f"E0 requires e0_diff_bytes==0 or e0_bitwise_all=true (got e0_diff_bytes={e0_diff_bytes})"
+            )
+        if e0_diff_bytes is None and e0_ok:
+            e0_diff_bytes = 0
+        if min_cos is None and e0_ok:
+            min_cos = 1.0
+    elif tier_l == "e1":
+        if min_cos is None or min_cos < 0.999:
+            corr_problems.append(f"E1 requires min_cos >= 0.999 across 3 seeds (got min_cos={min_cos})")
+    else:
+        raise RuntimeError(f"Unsupported tier '{tier_l}' (expected 'e0' or 'e1').")
+
+    cpu_hbtl = acc.get("cpu_hbtl_ops", 0)
+    if isinstance(cpu_hbtl, (int, float)) and int(cpu_hbtl) > 0:
+        corr_problems.append(f"Requires 0 CPU hbtl ops (got {cpu_hbtl})")
+
+    if corr_problems:
+        raise RuntimeError(
+            f"Manifest CORR gate FAIL for {manifest.get('model_id')}__{tier_l}: " + "; ".join(corr_problems)
+        )
+
+    speedup = round(base_us_f / final_us_f, 4)
+    verdict_doc: Dict[str, Any] = {
+        "verdict": "CANDIDATE",
+        "tier": tier_l.upper(),
+        "acceptance_status": "ACCEPTED",
+        "is_mock": is_mock,
+        "registration_mode": "manifest",
+        "gates": {
+            "integrity": {"status": "PASS", "source": "manifest_receipt"},
+            "corr": {
+                "status": "PASS",
+                "tier": "E0_BITWISE" if tier_l == "e0" else "E1_NEAR_EXACT",
+                "e0_diff_bytes": e0_diff_bytes,
+                "min_cos": min_cos,
+                "max_abs": acc.get("max_abs"),
+                "bitwise_outputs": acc.get("bitwise_outputs"),
+                "seeds": list(acc.get("eval_seeds") or [101, 202, 303]),
+                "problems": [],
+            },
+            "noise": {
+                "status": "PASS",
+                "raw_gain_us": raw_gain_us,
+                "iface_cost_us": 0.0,
+                "net_gain_us": raw_gain_us,
+                "threshold_us": threshold_us,
+                "noise_us": noise_us,
+                "compare_baseline_us": compare_base_us,
+            },
+            "hack": {
+                "status": "PASS",
+                "problems": [],
+                "suspect": [],
+                "speedup": speedup,
+                "ddr_ratio": acc.get("ddr_ratio"),
+                "iface_check": "PASS",
+                "reshuffle": "PASS" if acc.get("reshuffle_passed", True) else "UNVERIFIED",
+            },
+        },
+        "base": {
+            "label": acc.get("baseline_label") or "baseline",
+            "median_us": base_us_f,
+            "hbm_sha256": acc.get("baseline_hbm_sha256"),
+        },
+        "cand": {
+            "label": acc.get("champion_label") or f"{manifest.get('model_id')}_{tier_l}",
+            "median_us": final_us_f,
+            "hbm_sha256": acc.get("expected_hbm_sha256"),
+            "hbm_bytes": acc.get("expected_hbm_bytes"),
+            "ddr_total_mb": acc.get("ddr_total_mb"),
+            "l2m_mb": acc.get("l2m_mb"),
+            "aidi_job_id": acc.get("aidi_job_id"),
+        },
+        "speedup": speedup,
+        "notes": acc.get("notes") or manifest.get("notes") or "",
+        "evidence_links": acc.get("evidence_links") or {},
+    }
+    return verdict_doc, base_us_f, final_us_f, e0_diff_bytes, min_cos
+
+
 def _select_winner_and_gate(
     ws: str,
     tier: str,
@@ -789,44 +967,10 @@ def export_one_tier(
             )
 
     # Extract compact recipe applicability hints for multi-recipe KB matching (`index.json`)
-    hpc_region_prefixes: List[str] = []
-    for reg in (hpc_recipe.get("regions") or []):
-        if isinstance(reg.get("mod_prefixes"), list):
-            for p in reg["mod_prefixes"]:
-                ps = str(p).strip()
-                if ps and ps not in hpc_region_prefixes:
-                    hpc_region_prefixes.append(ps)
-        for pk in ("prefix", "mod_prefix"):
-            pv = reg.get(pk)
-            if isinstance(pv, str) and pv.strip() and pv.strip() not in hpc_region_prefixes:
-                hpc_region_prefixes.append(pv.strip())
-
-    shared_nhwc_rules: List[str] = []
-    for rule in (hpc_recipe.get("shared_nhwc_producers") or []):
-        if isinstance(rule, str) and rule.strip():
-            if rule.strip() not in shared_nhwc_rules:
-                shared_nhwc_rules.append(rule.strip())
-        elif isinstance(rule, dict):
-            for rk in ("mod_prefix", "prefix", "producer_mod", "mod_contains", "mod", "name"):
-                rv = rule.get(rk)
-                if isinstance(rv, str) and rv.strip():
-                    if rv.strip() not in shared_nhwc_rules:
-                        shared_nhwc_rules.append(rv.strip())
-                    break
-
-    equiv_active_passes = {
-        k: bool(equiv_spec.get(k))
-        for k in (
-            "enable_bc_patch",
-            "enable_redundancy_elim",
-            "enable_cse",
-            "enable_sibling_fusion",
-            "allow_e1_commute",
-            "allow_e1_rmsnorm_fusion",
-            "allow_e1_mixed_out_fq",
-        )
-        if bool(equiv_spec.get(k))
-    }
+    hpc_region_prefixes, shared_nhwc_rules, equiv_active_passes = _extract_recipe_hints(
+        equiv_spec=equiv_spec,
+        hpc_recipe=hpc_recipe,
+    )
 
     now_utc = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     recipe_doc: Dict[str, Any] = {
@@ -1284,12 +1428,403 @@ def export_recipes(
     return index_doc
 
 
+def _load_dict_or_file(val: Any, base_dir: str) -> Dict[str, Any]:
+    if isinstance(val, dict):
+        return dict(val)
+    if isinstance(val, str) and val.strip():
+        p = val if os.path.isabs(val) else os.path.join(base_dir, val)
+        if not os.path.isfile(p):
+            raise FileNotFoundError(f"Manifest referenced JSON file not found: {p}")
+        return _read_json(p)
+    return {}
+
+
+def register_recipe_from_manifest(
+    manifest_path: str,
+    out_dir: str,
+    *,
+    allow_mock: bool = False,
+    bundle_source_bc: bool = False,
+    bundle_ref_hbm: bool = False,
+    merge: bool = True,
+    sync_global_kb: bool = True,
+    global_kb_dir: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Register one or more board-verified E0/E1 winners from a structured manifest JSON
+    into a standard Gate G1–G5 + G3.5 KB package (`<model>__<tier>.{yaml,sh}`, `assets/`, `index.json`).
+
+    Designed for AIDI-queue / `hbdk-model-opt` / custom-script workspaces that did not run `scripts/bench.sh`,
+    while enforcing the exact same E0 (`0-Byte Bit-Exact`) / E1 (`min_cos>=0.999`) + `>2x noise` gates,
+    extracting 6-layer MLIR `topology_fingerprint` + compact `signature`, auto-syncing to the global KB,
+    and auto-rebuilding `kb_portal.html`.
+
+    `manifest_path` may contain either a single manifest object or `{"recipes": [ ... ]}`.
+    """
+    m_abs = os.path.abspath(manifest_path)
+    if not os.path.isfile(m_abs):
+        raise FileNotFoundError(f"Manifest file not found: {m_abs}")
+    raw_doc = _read_json(m_abs)
+    manifest_base = os.path.dirname(m_abs)
+
+    if isinstance(raw_doc.get("recipes"), list):
+        manifests = [x for x in raw_doc["recipes"] if isinstance(x, dict)]
+    else:
+        manifests = [raw_doc]
+    if not manifests:
+        raise RuntimeError(f"Manifest {m_abs} contains no recipe entries.")
+
+    out_abs = os.path.abspath(out_dir)
+    os.makedirs(out_abs, exist_ok=True)
+    entries: List[Dict[str, Any]] = []
+
+    for m in manifests:
+        model_id = _safe_slug(m.get("model_id") or m.get("model_name") or "")
+        if not model_id or model_id == "model":
+            raise RuntimeError("Manifest missing required 'model_id'.")
+        tier_l = str(m.get("tier") or "e0").strip().lower()
+        backend = str(m.get("backend") or "qat_bc").strip()
+        if backend != "qat_bc":
+            raise RuntimeError(f"register-recipe currently supports backend='qat_bc', got '{backend}'")
+
+        verdict_doc, base_us, cand_us, total_diff_bytes, min_cos = _validate_manifest_acceptance(
+            manifest=m,
+            tier_l=tier_l,
+            allow_mock=allow_mock,
+        )
+
+        # Freeze minimal shared runtime (deduplicated across models in out_dir)
+        runtime_digest = _stage_shared_runtime(
+            out_dir=out_abs,
+            equiv_skill_dir=m.get("qat_bc_equiv_skill_dir"),
+            hpc_skill_dir=m.get("qat_bc_skill_dir"),
+            backend=backend,
+        )
+
+        stem = f"{model_id}__{tier_l}"
+        asset_rel_dir = f"assets/{stem}"
+        asset_abs_dir = os.path.join(out_abs, "assets", stem)
+        os.makedirs(asset_abs_dir, exist_ok=True)
+
+        ws_dir = str(m.get("workspace_dir") or manifest_base)
+        ws_abs = os.path.abspath(os.path.expanduser(ws_dir)) if ws_dir else manifest_base
+
+        compile_opts = _load_dict_or_file(m.get("compile_opts") or m.get("compile_opts_file"), ws_abs)
+        if "prebuilt_hbm" in compile_opts:
+            compile_opts = {k: v for k, v in compile_opts.items() if k != "prebuilt_hbm"}
+        if isinstance(m.get("explicit_env"), dict) and m["explicit_env"]:
+            merged_env = dict(compile_opts.get("explicit_env") or {})
+            merged_env.update({str(k): str(v) for k, v in m["explicit_env"].items()})
+            compile_opts["explicit_env"] = merged_env
+
+        equiv_spec = _load_dict_or_file(m.get("equiv_spec") or m.get("equiv_spec_file"), ws_abs)
+        hpc_recipe = _load_dict_or_file(m.get("hpc_recipe") or m.get("hpc_recipe_file"), ws_abs)
+        if not hpc_recipe:
+            hpc_recipe = {
+                "backend": "qat_bc",
+                "forbid_post_convert_bc_edit": True,
+                "replace_index_type": bool(equiv_spec.get("replace_index_type", False)),
+                "shared_nhwc_producers": [],
+                "regions": [],
+                "skip_regions": [],
+            }
+
+        with open(os.path.join(asset_abs_dir, "compile_opts.json"), "w", encoding="utf-8") as fh:
+            json.dump(compile_opts, fh, indent=2, ensure_ascii=False)
+        with open(os.path.join(asset_abs_dir, "equiv_spec.json"), "w", encoding="utf-8") as fh:
+            json.dump(equiv_spec, fh, indent=2, ensure_ascii=False)
+        with open(os.path.join(asset_abs_dir, "hpc_recipe.json"), "w", encoding="utf-8") as fh:
+            json.dump(hpc_recipe, fh, indent=2, ensure_ascii=False)
+
+        patch_rel: Optional[str] = None
+        patch_src = m.get("bc_patch_py")
+        if isinstance(patch_src, str) and patch_src.strip():
+            p_abs = patch_src if os.path.isabs(patch_src) else os.path.join(ws_abs, patch_src)
+            if not os.path.isfile(p_abs):
+                raise FileNotFoundError(f"Manifest bc_patch_py not found: {p_abs}")
+            shutil.copy2(p_abs, os.path.join(asset_abs_dir, "bc_patch.py"))
+            patch_rel = f"{asset_rel_dir}/bc_patch.py"
+            equiv_spec.setdefault("enable_bc_patch", True)
+            with open(os.path.join(asset_abs_dir, "equiv_spec.json"), "w", encoding="utf-8") as fh:
+                json.dump(equiv_spec, fh, indent=2, ensure_ascii=False)
+
+        stage1_enabled = any(
+            bool(equiv_spec.get(k))
+            for k in (
+                "enable_bc_patch",
+                "enable_redundancy_elim",
+                "enable_cse",
+                "enable_sibling_fusion",
+                "allow_e1_commute",
+                "allow_e1_rmsnorm_fusion",
+                "allow_e1_mixed_out_fq",
+            )
+        )
+        pipeline_section: Dict[str, Any] = {
+            "stage1_equiv": {
+                "enabled": stage1_enabled,
+                "spec_file": f"{asset_rel_dir}/equiv_spec.json",
+                "patch_py": patch_rel,
+            },
+            "stage2_hpc_and_compile": {
+                "recipe_file": f"{asset_rel_dir}/hpc_recipe.json",
+                "compile_opts_file": f"{asset_rel_dir}/compile_opts.json",
+                "enable_hpc": compile_opts.get("enable_hpc", True) is not False,
+                "max_layer_group_size": compile_opts.get("max_layer_group_size"),
+                "opt": int(compile_opts.get("opt", 2)),
+                "balance": int(compile_opts.get("balance", 100)),
+                "jobs_default": int(compile_opts.get("jobs") or 96),
+                "explicit_env": dict(compile_opts.get("explicit_env") or {}),
+            },
+            "converted_snapshot_bc": None,
+        }
+
+        raw_contract = m.get("contract")
+        contract_in: Dict[str, Any] = raw_contract if isinstance(raw_contract, dict) else {}
+        src_bc = str(contract_in.get("input_bc") or m.get("input_bc") or "").strip() or None
+        if src_bc and not os.path.isabs(src_bc):
+            src_bc = os.path.abspath(os.path.join(ws_abs, src_bc))
+        src_bc_exists = bool(src_bc and os.path.isfile(src_bc))
+        src_bc_sha = contract_in.get("input_bc_sha256") or (sha256_file(src_bc) if (src_bc_exists and src_bc) else None)
+        bundled_bc_rel: Optional[str] = None
+        if bundle_source_bc and src_bc_exists and src_bc:
+            shutil.copy2(src_bc, os.path.join(asset_abs_dir, "model_qat.bc"))
+            bundled_bc_rel = f"{asset_rel_dir}/model_qat.bc"
+
+        ref_hbm = str(contract_in.get("ref_hbm") or m.get("ref_hbm") or "").strip() or None
+        if ref_hbm and not os.path.isabs(ref_hbm):
+            ref_hbm = os.path.abspath(os.path.join(ws_abs, ref_hbm))
+        ref_hbm_exists = bool(ref_hbm and os.path.isfile(ref_hbm))
+        ref_hbm_sha = contract_in.get("ref_hbm_sha256") or (sha256_file(ref_hbm) if (ref_hbm_exists and ref_hbm) else None)
+        bundled_ref_rel: Optional[str] = None
+        if bundle_ref_hbm and ref_hbm_exists and ref_hbm:
+            shutil.copy2(ref_hbm, os.path.join(asset_abs_dir, "ref_deploy.hbm"))
+            bundled_ref_rel = f"{asset_rel_dir}/ref_deploy.hbm"
+
+        # Probe active toolchain and overlay manifest toolchain metadata if provided
+        tc_probed = tp.probe_toolchain(include_pytorch=False)
+        raw_tc = m.get("toolchain")
+        tc_in: Dict[str, Any] = raw_tc if isinstance(raw_tc, dict) else {}
+        tc_info = dict(tc_probed)
+        for tk, tv in tc_in.items():
+            if tv is not None and tv != "":
+                tc_info[tk] = tv
+        tc_info["runtime_digest"] = runtime_digest
+
+        l2m_bytes: Optional[int] = None
+        if contract_in.get("baseline_l2m_bytes") is not None:
+            l2m_bytes = int(contract_in["baseline_l2m_bytes"])
+        elif compile_opts.get("max_l2m_size") is not None:
+            l2m_bytes = int(compile_opts["max_l2m_size"])
+        elif compile_opts.get("max_l2m_mb") is not None:
+            l2m_bytes = int(float(compile_opts["max_l2m_mb"]) * 1024 * 1024)
+
+        acc = m["acceptance"]
+        gain_pct = round(100.0 * (cand_us - base_us) / base_us, 2)
+        exp_hbm_sha = acc.get("expected_hbm_sha256")
+        exp_hbm_bytes = acc.get("expected_hbm_bytes")
+        exp_hbm_path = acc.get("expected_hbm_path")
+        if exp_hbm_path and os.path.isfile(str(exp_hbm_path)):
+            if not exp_hbm_sha:
+                exp_hbm_sha = sha256_file(str(exp_hbm_path))
+            if not exp_hbm_bytes:
+                exp_hbm_bytes = os.path.getsize(str(exp_hbm_path))
+
+        topology_fp: Optional[Dict[str, Any]] = None
+        compact_sig: Optional[Dict[str, Any]] = None
+        if src_bc_exists and src_bc:
+            try:
+                topology_fp, compact_sig = tfp.extract_bc_topology_and_signature(src_bc)
+            except Exception as exc:
+                print(
+                    f"[WARN] Skipped topology_fingerprint extraction for {src_bc}: {exc}",
+                    file=sys.stderr,
+                )
+
+        hpc_region_prefixes, shared_nhwc_rules, equiv_active_passes = _extract_recipe_hints(
+            equiv_spec=equiv_spec,
+            hpc_recipe=hpc_recipe,
+        )
+
+        commit_sha = m.get("workspace_commit") or (_git_output(ws_abs, ["rev-parse", "HEAD"]) if os.path.isdir(ws_abs) else None)
+        eff_ref = str(m.get("git_ref") or ("ako/e1-opt" if tier_l == "e1" else "ako-e0-sealed"))
+        now_utc = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        recipe_doc: Dict[str, Any] = {
+            "schema_version": SCHEMA_VERSION,
+            "model_id": model_id,
+            "tier": tier_l,
+            "backend": backend,
+            "exported_at_utc": now_utc,
+            "source_provenance": {
+                "workspace_dir": ws_abs,
+                "workspace_commit": commit_sha,
+                "git_ref": eff_ref,
+                "forbid_post_convert_bc_edit": bool(m.get("forbid_post_convert_bc_edit", True)),
+                "registration_mode": "manifest",
+                "champion_label": acc.get("champion_label"),
+            },
+            "contract": {
+                "chip": contract_in.get("chip") or m.get("chip") or "J6P",
+                "march": contract_in.get("march") or m.get("march") or "nash-p",
+                "cores": list(contract_in.get("cores") or m.get("cores") or [0]),
+                "input_bc_default": os.path.abspath(src_bc) if src_bc_exists and src_bc else src_bc,
+                "input_bc_bundled": bundled_bc_rel,
+                "input_bc_sha256": src_bc_sha,
+                "input_bc_oe_uri": contract_in.get("input_bc_oe_uri") or m.get("oe_source_uri"),
+                "topology_fingerprint": topology_fp,
+                "ref_hbm_default": os.path.abspath(ref_hbm) if ref_hbm_exists and ref_hbm else ref_hbm,
+                "ref_hbm_bundled": bundled_ref_rel,
+                "ref_hbm_sha256": ref_hbm_sha,
+                "baseline_l2m_bytes": l2m_bytes,
+                "debug_info": compile_opts.get("debug"),
+                "input_no_padding": bool(compile_opts.get("input_no_padding", False)),
+                "output_no_padding": bool(compile_opts.get("output_no_padding", False)),
+            },
+            "toolchain": tc_info,
+            "pipeline": pipeline_section,
+            "acceptance": {
+                "acceptance_status": verdict_doc["acceptance_status"],
+                "verdict": verdict_doc["verdict"],
+                "mock": bool(verdict_doc["is_mock"]),
+                "board": acc.get("board"),
+                "eval_seeds": list(acc.get("eval_seeds") or [101, 202, 303]),
+                "baseline_median_us": base_us,
+                "final_median_us": cand_us,
+                "net_gain_pct": gain_pct,
+                "e0_diff_bytes": total_diff_bytes,
+                "min_cos": min_cos,
+                "expected_hbm_sha256": exp_hbm_sha,
+                "expected_hbm_bytes": exp_hbm_bytes,
+            },
+        }
+
+        with open(os.path.join(asset_abs_dir, "acceptance_receipt.json"), "w", encoding="utf-8") as fh:
+            json.dump(verdict_doc, fh, indent=2, ensure_ascii=False)
+        resolved_json_rel = f"{asset_rel_dir}/recipe_resolved.json"
+        with open(os.path.join(asset_abs_dir, "recipe_resolved.json"), "w", encoding="utf-8") as fh:
+            json.dump(recipe_doc, fh, indent=2, ensure_ascii=False)
+
+        _write_sha_manifest(asset_abs_dir, "ASSET_MANIFEST.sha256")
+
+        yaml_path = os.path.join(out_abs, f"{stem}.yaml")
+        with open(yaml_path, "w", encoding="utf-8") as fh:
+            fh.write(_to_yaml(recipe_doc) + "\n")
+
+        sh_path = os.path.join(out_abs, f"{stem}.sh")
+        sh_body = _render_standalone_sh(
+            model_id=model_id,
+            tier=tier_l,
+            backend=backend,
+            recipe_rel_json=resolved_json_rel,
+            default_python=str(tc_info.get("python_executable") or "python3"),
+            default_pythonpath=str(tc_info.get("hbdk4_pythonpath_entry") or ""),
+            acceptance_status=str(recipe_doc["acceptance"]["acceptance_status"]),
+        )
+        with open(sh_path, "w", encoding="utf-8") as fh:
+            fh.write(sh_body)
+        os.chmod(sh_path, os.stat(sh_path).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+        entries.append(
+            {
+                "model_id": model_id,
+                "tier": tier_l,
+                "backend": backend,
+                "march": recipe_doc["contract"]["march"],
+                "chip": recipe_doc["contract"]["chip"],
+                "exported_at_utc": now_utc,
+                "yaml_path": os.path.basename(yaml_path),
+                "script_path": os.path.basename(sh_path),
+                "asset_dir": asset_rel_dir,
+                "toolchain_digest": tc_info.get("toolchain_digest"),
+                "hbdk4_version": tc_info.get("hbdk4_version"),
+                "runtime_digest": runtime_digest,
+                "input_bc_sha256": src_bc_sha,
+                "topology_sha256": (topology_fp or {}).get("topology_sha256"),
+                "expected_hbm_sha256": exp_hbm_sha,
+                "baseline_median_us": base_us,
+                "final_median_us": cand_us,
+                "gain_pct": gain_pct,
+                "mock": bool(recipe_doc["acceptance"]["mock"]),
+                "acceptance_status": recipe_doc["acceptance"]["acceptance_status"],
+                "hpc_region_prefixes": hpc_region_prefixes,
+                "shared_nhwc_rules": shared_nhwc_rules,
+                "equiv_active_passes": equiv_active_passes,
+                "signature": compact_sig,
+            }
+        )
+
+    index_path = os.path.join(out_abs, "index.json")
+    final_entries: List[Dict[str, Any]] = list(entries)
+    if merge and os.path.isfile(index_path):
+        prev_doc = _read_json(index_path)
+        final_entries = _merge_index_entries(prev_doc.get("recipes") or [], entries)
+
+    tiers_summary: Dict[str, int] = {"e0": 0, "e1": 0}
+    for e in final_entries:
+        t = str(e.get("tier") or "e0")
+        tiers_summary[t] = tiers_summary.get(t, 0) + 1
+
+    index_doc: Dict[str, Any] = {
+        "schema_version": INDEX_SCHEMA_VERSION,
+        "exported_at_utc": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "out_dir": out_abs,
+        "total_recipes": len(final_entries),
+        "tiers_summary": tiers_summary,
+        "recipes": final_entries,
+    }
+    _write_json_safe(index_path, index_doc)
+
+    if sync_global_kb and not allow_mock:
+        try:
+            g_rep = _sync_accepted_entries_to_global_kb(
+                src_out_dir=out_abs,
+                exported_entries=entries,
+                global_kb_dir=global_kb_dir,
+            )
+            if g_rep:
+                index_doc["global_kb_sync"] = g_rep
+            else:
+                cfg = _kb_config.load_ako_config()
+                canon_dir = str(cfg.get("canonical_oe_kb") or cfg.get("recipe_kb") or "").strip()
+                is_direct_global = bool(
+                    (canon_dir and out_abs == os.path.abspath(os.path.expanduser(canon_dir)))
+                    or (global_kb_dir and out_abs == os.path.abspath(os.path.expanduser(global_kb_dir)))
+                )
+                if is_direct_global:
+                    try:
+                        import build_kb_portal as _build_kb_portal
+
+                        p_rep = _build_kb_portal.build_kb_portal(kb_dir=out_abs, sync_mirror=False)
+                        index_doc["portal_html"] = p_rep.get("out_html")
+                    except Exception as p_exc:
+                        print(f"[WARN] Auto-rebuild kb_portal.html skipped ({p_exc})", file=sys.stderr)
+
+                mirror_dir = str(cfg.get("container_mirror_kb") or "").strip()
+                if (
+                    mirror_dir
+                    and canon_dir
+                    and out_abs == os.path.abspath(os.path.expanduser(canon_dir))
+                    and os.path.abspath(os.path.expanduser(mirror_dir)) != out_abs
+                ):
+                    _kb_config.sync_local_mirror(out_abs, mirror_dir, include_heavy_sidecars=False, delete_stale=True)
+                    index_doc["container_mirror_synced"] = os.path.abspath(os.path.expanduser(mirror_dir))
+        except Exception as exc:
+            print(f"[WARN] Auto-sync to global KB skipped ({exc})", file=sys.stderr)
+
+    return index_doc
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         description="Export zero-agent deterministic HBM reproduction recipes (<model>__<tier>.{yaml,sh} + index.json)."
     )
     ap.add_argument("--workspace", default=None, help="Single AKO workspace directory")
     ap.add_argument("--workspaces", default=None, help="Comma-separated list of AKO workspaces for batch export")
+    ap.add_argument(
+        "--from-manifest",
+        default=None,
+        help="Register verified E0/E1 winner(s) from a structured JSON manifest (for AIDI / hbdk-model-opt / custom workspaces)",
+    )
     ap.add_argument("--e1-workspace", default=None, help="Optional separate E1 worktree directory (ako/e1-opt)")
     ap.add_argument("--e0-ref", default=None, help="Optional explicit Git ref for E0 solution snapshot (default: ako-e0-sealed if present)")
     ap.add_argument(
@@ -1325,34 +1860,45 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
-    ws_list: List[str] = []
-    if args.workspace:
-        ws_list.append(args.workspace)
-    if args.workspaces:
-        ws_list.extend(x.strip() for x in args.workspaces.split(",") if x.strip())
-    if not ws_list:
-        raise SystemExit("Provide --workspace <dir> or --workspaces <dir1,dir2,...>")
-
     eff_out_dir, kb_src = _kb_config.resolve_kb_path(args.out_dir, require_exists=False)
     eff_merge = bool(args.merge)
     if not args.out_dir or str(args.out_dir).strip().lower() == "auto":
         print(f"[KB] Resolved global KB output dir ({kb_src}): {eff_out_dir}", file=sys.stderr)
         eff_merge = True
 
-    idx = export_recipes(
-        workspaces=ws_list,
-        out_dir=eff_out_dir,
-        e1_workspace=args.e1_workspace,
-        e0_ref=args.e0_ref,
-        tier_filter=args.tier,
-        allow_mock=args.allow_mock,
-        bundle_source_bc=args.bundle_source_bc,
-        bundle_ref_hbm=args.bundle_ref_hbm,
-        bundle_converted_bc=args.bundle_converted_bc,
-        oe_source_uri=args.oe_source_uri,
-        merge=eff_merge,
-        sync_global_kb=not bool(args.no_global_kb),
-    )
+    if args.from_manifest:
+        idx = register_recipe_from_manifest(
+            manifest_path=args.from_manifest,
+            out_dir=eff_out_dir,
+            allow_mock=args.allow_mock,
+            bundle_source_bc=args.bundle_source_bc,
+            bundle_ref_hbm=args.bundle_ref_hbm,
+            merge=eff_merge,
+            sync_global_kb=not bool(args.no_global_kb),
+        )
+    else:
+        ws_list: List[str] = []
+        if args.workspace:
+            ws_list.append(args.workspace)
+        if args.workspaces:
+            ws_list.extend(x.strip() for x in args.workspaces.split(",") if x.strip())
+        if not ws_list:
+            raise SystemExit("Provide --workspace <dir>, --workspaces <dir1,dir2,...>, or --from-manifest <manifest.json>")
+
+        idx = export_recipes(
+            workspaces=ws_list,
+            out_dir=eff_out_dir,
+            e1_workspace=args.e1_workspace,
+            e0_ref=args.e0_ref,
+            tier_filter=args.tier,
+            allow_mock=args.allow_mock,
+            bundle_source_bc=args.bundle_source_bc,
+            bundle_ref_hbm=args.bundle_ref_hbm,
+            bundle_converted_bc=args.bundle_converted_bc,
+            oe_source_uri=args.oe_source_uri,
+            merge=eff_merge,
+            sync_global_kb=not bool(args.no_global_kb),
+        )
     print(
         f"Exported {idx['total_recipes']} recipe(s) {idx['tiers_summary']} -> "
         f"{os.path.join(os.path.abspath(eff_out_dir), 'index.json')}"

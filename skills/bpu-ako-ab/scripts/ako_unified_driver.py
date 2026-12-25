@@ -999,6 +999,30 @@ def cmd_report(args: argparse.Namespace) -> None:
                 cmd_sum.extend(["--oe-prefix-uri", f"dmpv2://{args.oe_bucket_dir[len('/horizon-bucket/'):]}"])
         subprocess.run(cmd_sum, check=True)
 
+    # Auto-export accepted E0 (and optional E1) winner(s) into the shared global KB + rebuild kb_portal.html
+    if not getattr(args, "no_export_recipes", False):
+        export_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "export_recipes.py")
+        cmd_exp = [
+            sys.executable,
+            export_py,
+            "--workspace", ws,
+            "--tier", "accepted",
+            "--merge",
+        ]
+        if getattr(args, "e1_workspace", None):
+            cmd_exp.extend(["--e1-workspace", os.path.abspath(args.e1_workspace)])
+        res_exp = subprocess.run(cmd_exp, check=False, capture_output=True, text=True)
+        if res_exp.returncode == 0:
+            if res_exp.stdout.strip():
+                print(res_exp.stdout.strip())
+        else:
+            print(
+                f"[WARN] Auto export-recipes after report did not complete (rc={res_exp.returncode}); "
+                f"if this workspace uses custom AIDI/hbdk-model-opt scripts, register via `ako_unified_driver.py register-recipe --manifest <m.json>`.\n"
+                f"  detail: {(res_exp.stderr or res_exp.stdout).strip()[:400]}",
+                file=sys.stderr,
+            )
+
 
 def cmd_triage(args: argparse.Namespace) -> None:
     """Outer-loop Opportunity Identification: invoke summarize_opportunities.py on workspace."""
@@ -1118,6 +1142,31 @@ def cmd_sync_kb(args: argparse.Namespace) -> None:
         include_heavy_sidecars=bool(args.include_heavy),
     )
     print(json.dumps(res, indent=2, ensure_ascii=False))
+
+
+def cmd_register_recipe(args: argparse.Namespace) -> None:
+    """Register board-verified E0/E1 winner(s) from a structured JSON manifest into the shared KB."""
+    export_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "export_recipes.py")
+    is_auto_global = not args.out_dir or str(args.out_dir).strip().lower() == "auto"
+    eff_out_dir, kb_src = _kb_config.resolve_kb_path(args.out_dir, require_exists=False)
+    if is_auto_global:
+        print(f"[KB] Registering manifest into global KB ({kb_src}): {eff_out_dir}", file=sys.stderr)
+    cmd = [
+        sys.executable,
+        export_py,
+        "--from-manifest", os.path.abspath(args.manifest),
+        "--out-dir", eff_out_dir,
+        "--merge",
+    ]
+    if args.allow_mock:
+        cmd.append("--allow-mock")
+    if args.bundle_source_bc:
+        cmd.append("--bundle-source-bc")
+    if args.bundle_ref_hbm:
+        cmd.append("--bundle-ref-hbm")
+    if getattr(args, "no_global_kb", False):
+        cmd.append("--no-global-kb")
+    subprocess.run(cmd, check=True)
 
 
 def cmd_kb_portal(args: argparse.Namespace) -> None:
@@ -1302,6 +1351,12 @@ def main() -> None:
     p_rep.add_argument("--out-html", default=None)
     p_rep.add_argument("--out-summary-html", default=None, help="Output path for Deliverable B 8-section summary HTML")
     p_rep.add_argument("--no-summary-html", action="store_true", default=False, help="Skip generating Deliverable B summary HTML")
+    p_rep.add_argument(
+        "--no-export-recipes",
+        action="store_true",
+        default=False,
+        help="Skip automatic export-recipes --tier accepted --merge into the shared global KB",
+    )
     p_rep.add_argument("--oe-bucket-dir", default=None)
     p_rep.add_argument("--verify-playwright", action="store_true")
     p_rep.set_defaults(func=cmd_report)
@@ -1338,6 +1393,22 @@ def main() -> None:
         help="Skip automatic mirror-merge of ACCEPTED non-mock recipes into the shared global KB",
     )
     p_exp.set_defaults(func=cmd_export_recipes)
+
+    p_reg = sub.add_parser(
+        "register-recipe",
+        help="Register verified E0/E1 winner(s) from a JSON manifest into the shared KB (for AIDI / hbdk-model-opt / custom workspaces)",
+    )
+    p_reg.add_argument("--manifest", required=True, help="Path to single recipe manifest JSON or {\"recipes\": [...]} batch manifest")
+    p_reg.add_argument(
+        "--out-dir",
+        default=None,
+        help="Target KB directory (default: auto-resolved global KB via AKO_RECIPE_KB / ~/.ako/config.json)",
+    )
+    p_reg.add_argument("--allow-mock", action="store_true", default=False, help="Offline test only: allow mock=True manifest")
+    p_reg.add_argument("--bundle-source-bc", action="store_true", default=False)
+    p_reg.add_argument("--bundle-ref-hbm", action="store_true", default=False)
+    p_reg.add_argument("--no-global-kb", action="store_true", default=False)
+    p_reg.set_defaults(func=cmd_register_recipe)
 
     p_match = sub.add_parser(
         "match-recipe",

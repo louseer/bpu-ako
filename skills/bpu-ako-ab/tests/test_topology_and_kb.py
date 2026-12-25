@@ -700,6 +700,204 @@ class TestGateG35AndKbRoutingAndWarmStart(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(global_kb, "kb_portal.html")))
         self.assertEqual(idx["global_kb_sync"].get("portal_html"), os.path.join(global_kb, "kb_portal.html"))
 
+    def test_register_recipe_from_manifest_e0_and_e1_gates_and_portal(self) -> None:
+        import repro_runner as rr
+
+        # Prepare a mock pre-convert QAT .bc, patch script, and target KB dir
+        bc_path = _write_mock_bc(os.path.join(self.tmp, "manifest_model_qat.bc"), _make_mock_bc_ir())
+        patch_path = os.path.join(self.tmp, "custom_bc_patch.py")
+        with open(patch_path, "w", encoding="utf-8") as fh:
+            fh.write("def apply_patch(m, spec=None):\n    return {'patched': True}\n")
+
+        kb_dir = os.path.join(self.tmp, "manifest_kb")
+        os.makedirs(kb_dir, exist_ok=True)
+        _write_json(
+            os.path.join(kb_dir, "index.json"),
+            {"schema_version": er.INDEX_SCHEMA_VERSION, "total_recipes": 0, "recipes": []},
+        )
+
+        # 1. Batch manifest registering BOTH E0 and E1 for the same model with explicit_env
+        batch_manifest = os.path.join(self.tmp, "batch_manifest.json")
+        _write_json(
+            batch_manifest,
+            {
+                "recipes": [
+                    {
+                        "model_id": "ota22_demo",
+                        "tier": "e0",
+                        "workspace_dir": self.tmp,
+                        "qat_bc_equiv_skill_dir": self.eq_dir,
+                        "qat_bc_skill_dir": self.hpc_dir,
+                        "bc_patch_py": patch_path,
+                        "contract": {
+                            "chip": "J6P",
+                            "march": "nash-p",
+                            "cores": [0],
+                            "input_bc": bc_path,
+                            "baseline_l2m_bytes": 12582912,
+                        },
+                        "equiv_spec": {
+                            "enable_bc_patch": True,
+                            "enable_cse": True,
+                            "enable_redundancy_elim": True,
+                        },
+                        "compile_opts": {
+                            "opt": 2,
+                            "balance": 100,
+                            "jobs": 96,
+                            "enable_hpc": True,
+                            "max_layer_group_size": 60,
+                            "max_l2m_size": 12582912,
+                            "debug": False,
+                            "input_no_padding": True,
+                            "output_no_padding": True,
+                        },
+                        "explicit_env": {"HBDK_POST_DP_LG_COALESCE": "1"},
+                        "acceptance": {
+                            "board": "10.64.61.147",
+                            "baseline_median_us": 59307.0,
+                            "final_median_us": 53646.2,
+                            "noise_us": 50.0,
+                            "e0_diff_bytes": 0,
+                            "expected_hbm_sha256": "a" * 64,
+                            "expected_hbm_bytes": 123456,
+                            "champion_label": "hdk2_tracka_r05_stack",
+                        },
+                    },
+                    {
+                        "model_id": "ota22_demo",
+                        "tier": "e1",
+                        "workspace_dir": self.tmp,
+                        "qat_bc_equiv_skill_dir": self.eq_dir,
+                        "qat_bc_skill_dir": self.hpc_dir,
+                        "bc_patch_py": patch_path,
+                        "contract": {
+                            "chip": "J6P",
+                            "march": "nash-p",
+                            "cores": [0],
+                            "input_bc": bc_path,
+                            "baseline_l2m_bytes": 12582912,
+                        },
+                        "equiv_spec": {
+                            "enable_bc_patch": True,
+                            "enable_cse": True,
+                            "allow_e1_commute": True,
+                        },
+                        "compile_opts": {
+                            "opt": 2,
+                            "balance": 100,
+                            "jobs": 96,
+                            "enable_hpc": True,
+                            "max_layer_group_size": 60,
+                            "max_l2m_size": 12582912,
+                            "debug": False,
+                        },
+                        "explicit_env": {"HBDK_VPU_SAFE_SOFTMAX_SI8_SPLIT": "1"},
+                        "acceptance": {
+                            "board": "10.64.61.147",
+                            "baseline_median_us": 59307.0,
+                            "e0_sealed_median_us": 53646.2,
+                            "final_median_us": 48690.4,
+                            "noise_us": 103.2,
+                            "min_cos": 0.999408,
+                            "max_abs": 0.289,
+                            "expected_hbm_sha256": "b" * 64,
+                            "expected_hbm_bytes": 123000,
+                            "champion_label": "e1_hdk_r11_preset",
+                        },
+                    },
+                ]
+            },
+        )
+
+        idx = er.register_recipe_from_manifest(
+            manifest_path=batch_manifest,
+            out_dir=kb_dir,
+            merge=True,
+            sync_global_kb=True,
+            global_kb_dir=kb_dir,
+        )
+        self.assertEqual(idx["total_recipes"], 2)
+        self.assertEqual(idx["tiers_summary"], {"e0": 1, "e1": 1})
+        self.assertTrue(os.path.isfile(os.path.join(kb_dir, "ota22_demo__e0.yaml")))
+        self.assertTrue(os.path.isfile(os.path.join(kb_dir, "ota22_demo__e1.yaml")))
+        self.assertTrue(os.path.isfile(os.path.join(kb_dir, "kb_portal.html")))
+
+        # Verify Gate G2 asset manifests & topology extraction on both E0 and E1
+        for tier in ("e0", "e1"):
+            ad = os.path.join(kb_dir, "assets", f"ota22_demo__{tier}")
+            ok_g2, errs_g2 = rr._verify_manifest(os.path.join(ad, "ASSET_MANIFEST.sha256"), ad)
+            self.assertTrue(ok_g2, f"{tier} Gate G2 failed: {errs_g2}")
+            rj = _read_json(os.path.join(ad, "recipe_resolved.json"))
+            self.assertTrue((rj["contract"].get("topology_fingerprint") or {}).get("topology_sha256"))
+            self.assertTrue(rj["pipeline"]["stage2_hpc_and_compile"]["explicit_env"])
+
+        # Portal HTML should embed both E0 and E1 with min_cos
+        portal_txt = open(os.path.join(kb_dir, "kb_portal.html"), encoding="utf-8").read()
+        self.assertIn("ota22_demo__e0", portal_txt)
+        self.assertIn("ota22_demo__e1", portal_txt)
+        self.assertIn("0.999408", portal_txt)
+
+        # 2. Gate enforcement: E1 with min_cos < 0.999 must be rejected!
+        bad_e1 = os.path.join(self.tmp, "bad_e1_manifest.json")
+        _write_json(
+            bad_e1,
+            {
+                "model_id": "bad_e1_demo",
+                "tier": "e1",
+                "contract": {"input_bc": bc_path},
+                "acceptance": {
+                    "baseline_median_us": 50000.0,
+                    "final_median_us": 45000.0,
+                    "noise_us": 50.0,
+                    "min_cos": 0.986,
+                },
+            },
+        )
+        with self.assertRaises(RuntimeError) as ctx_e1:
+            er.register_recipe_from_manifest(bad_e1, out_dir=kb_dir, sync_global_kb=False)
+        self.assertIn("min_cos >= 0.999", str(ctx_e1.exception))
+
+        # 3. Gate enforcement: E0 with non-zero diff bytes must be rejected!
+        bad_e0 = os.path.join(self.tmp, "bad_e0_manifest.json")
+        _write_json(
+            bad_e0,
+            {
+                "model_id": "bad_e0_demo",
+                "tier": "e0",
+                "contract": {"input_bc": bc_path},
+                "acceptance": {
+                    "baseline_median_us": 50000.0,
+                    "final_median_us": 45000.0,
+                    "noise_us": 50.0,
+                    "e0_diff_bytes": 12,
+                },
+            },
+        )
+        with self.assertRaises(RuntimeError) as ctx_e0:
+            er.register_recipe_from_manifest(bad_e0, out_dir=kb_dir, sync_global_kb=False)
+        self.assertIn("e0_diff_bytes==0", str(ctx_e0.exception))
+
+        # 4. Gate enforcement: gain <= 2x noise must be rejected!
+        bad_noise = os.path.join(self.tmp, "bad_noise_manifest.json")
+        _write_json(
+            bad_noise,
+            {
+                "model_id": "bad_noise_demo",
+                "tier": "e0",
+                "contract": {"input_bc": bc_path},
+                "acceptance": {
+                    "baseline_median_us": 50000.0,
+                    "final_median_us": 49950.0,
+                    "noise_us": 40.0,
+                    "e0_diff_bytes": 0,
+                },
+            },
+        )
+        with self.assertRaises(RuntimeError) as ctx_n:
+            er.register_recipe_from_manifest(bad_noise, out_dir=kb_dir, sync_global_kb=False)
+        self.assertIn("NOISE gate FAIL", str(ctx_n.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

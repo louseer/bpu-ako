@@ -1,9 +1,9 @@
 ---
 name: bpu-ako-ab
-description: 'BPU 性能分析与优化总入口（AKO，v3.1 两层循环 + 四组件解耦 + 全局多模型配方 KB / Gate G3.5）：拿到模型（PyTorch 源码或 pre-convert QAT `.bc` / `.hbm`）要做性能分析并优化时从本 skill 启动。按「阶段 0 准备与方法先行（支持全局共享配方 KB 4 层路由 `match-recipe` 与 `--recipe-kb auto` 热启动）→ 阶段 1 建立基线 → 外层循环（R 轮）四类瓶颈识别机会（TAE-idle / TAE-efficiency / memory-occupancy / pipeline）→ 内层循环按 a(PyTorch 等价)/b(编译选项)/c(HpcContext)/d(pre-convert BC 等价)/e(切片先验→整图回填) 单变量逐层尝试 → 轮末汇报总收益并询问是否开启 R+1 轮 → 阶段 4 零 Agent 配方导出与全局 KB 自动合并（Gate G1–G5 + G3.5 6 层 MLIR 拓扑指纹）」推进；坚持 Phase-1 高优 E0 主干封板（0-byte Bit-Exact，3-Seed 101/202/303）→ Phase-2 独立 `ako/e1-opt` 分支 E1（`min_cos>=0.999` 且不低于基线）、严禁碰 post-convert `.bc`、默认锁死 Baseline L2M 与单点 `lg=60`、以及开工即建飞书进度文档的阶段汇报纪律。正交编排 `bpu-qat-bc-equiv-opt`（d 层）、`bpu-qat-bc-hpc-opt`（c/b 层）与 `bpu-hwperf-analyzer`（4 板测速/ACU 水位/All-in-One HTML）。触发词：AKO、AKO4ALL、深度优化循环、BPU 性能分析与优化、瓶颈分析、优化机会、TAE 闲置、有效 TOPS、L1M/L2M 占用、E0/E1 分级优化、QAT bc 等价变换、HpcContext、切片优化、上板延迟迭代、配方知识库、match-recipe、export-recipes、sync-kb。只做快速初筛走 `hb-analyzer-performance`；只做上板测速与剖析走 `bpu-hwperf-analyzer`。'
+description: 'BPU 性能分析与优化总入口（AKO，v3.3 两层循环 + 四组件解耦 + 全局多模型配方 KB 自动入库 / Gate G3.5 / hviz Portal）：拿到模型（PyTorch 源码或 pre-convert QAT `.bc` / `.hbm`）要做性能分析并优化时从本 skill 启动。按「阶段 0 准备与方法先行（支持全局共享配方 KB 4 层路由 `match-recipe` 与 `--recipe-kb auto` 热启动）→ 阶段 1 建立基线 → 外层循环（R 轮）四类瓶颈识别机会（TAE-idle / TAE-efficiency / memory-occupancy / pipeline）→ 内层循环按 a(PyTorch 等价)/b(编译选项)/c(HpcContext)/d(pre-convert BC 等价)/e(切片先验→整图回填) 单变量逐层尝试 → 轮末汇报总收益并询问是否开启 R+1 轮 → 阶段 4 强制零 Agent 配方入库（标准工作区 `export-recipes` / AIDI 与 `hbdk-model-opt` 自定义工作区 `register-recipe`，支持 E0+E1 自动合并进全局 KB 并自动重建 `kb_portal.html`）」推进；坚持 Phase-1 高优 E0 主干封板（0-byte Bit-Exact，3-Seed 101/202/303）→ Phase-2 独立 `ako/e1-opt` 分支 E1（`min_cos>=0.999` 且不低于基线）、严禁碰 post-convert `.bc`、默认锁死 Baseline L2M 与单点 `lg=60`、以及开工即建飞书进度文档的阶段汇报纪律。正交编排 `bpu-qat-bc-equiv-opt`（d 层）、`bpu-qat-bc-hpc-opt`（c/b 层）与 `bpu-hwperf-analyzer`（4 板测速/ACU 水位/All-in-One HTML）。触发词：AKO、AKO4ALL、深度优化循环、BPU 性能分析与优化、瓶颈分析、优化机会、TAE 闲置、有效 TOPS、L1M/L2M 占用、E0/E1 分级优化、QAT bc 等价变换、HpcContext、切片优化、上板延迟迭代、配方知识库、match-recipe、export-recipes、register-recipe、kb-portal、sync-kb。只做快速初筛走 `hb-analyzer-performance`；只做上板测速与剖析走 `bpu-hwperf-analyzer`。'
 ---
 
-# bpu-ako-ab（AKO v3.1）：BPU 性能分析与优化入口（两层循环 × 四组件解耦 × 全局配方 KB）
+# bpu-ako-ab（AKO v3.3）：BPU 性能分析与优化入口（两层循环 × 四组件解耦 × 全局配方 KB）
 
 本 Skill 是地平线 BPU（J6P `nash-p` / S6P `nash-starry-p`）模型**性能分析与迭代优化的总入口**：融合 AKO4ALL 门禁纪律、**「外层四类机会识别 × 内层 `a/b/c/d/e` 逐层单变量尝试」两层循环**、**「Phase-1 高优 E0 主干封板 → Phase-2 独立 `ako/e1-opt` 分支 E1」** 四组件正交解耦架构，以及 **Gate G3.5 6 层 MLIR 拓扑防呆 × 全局共享多模型配方知识库（`export-recipes` / `match-recipe` / `sync-kb` / `--recipe-kb auto` 热启动）**。
 
@@ -139,12 +139,16 @@ python3 -I ~/.claude/skills/bpu-ako-ab/scripts/check_gates.py --workspace . --re
 # 2. 立刻记账（Candidate Register / Negative Results）并 commit；无增益立刻回退：
 #    git checkout <best_e0_sha> -- solution/
 
-# 3. 批末复核与主干 E0 封板（reshuffle 新 seed + final +10 次纯计时）
+# 3. 批末复核、主干 E0 封板与强制写入全局 KB（reshuffle 新 seed + final +10 次纯计时）
 git checkout <best_e0_sha> -- solution/
 bash scripts/bench.sh reshuffle
 bash scripts/bench.sh final
 python3 -I ~/.claude/skills/bpu-ako-ab/scripts/check_gates.py --workspace . --require-e0-bitwise
 git add -A && git commit -m "feat: seal E0 0-byte winner"
+git tag -f ako-e0-sealed
+# [硬门禁] E0 实板验收通过后必须立即合入全局共享 KB 并自动重建 kb_portal.html：
+# - 标准工作区：python3 "$D" export-recipes --workspace . --tier accepted --merge
+# - AIDI 队列 / hbdk-model-opt 自定义工作区：python3 "$D" register-recipe --manifest ./state/e0_recipe_manifest.json
 ```
 
 - **停止与切换规则**：每轮只改一个变量、只动一个层级；**连续 3 次无 `CANDIDATE`** 或 **同一机制连续 2 次门禁失败** 或达到 **24 h 预算** 立即停止该轴，重读 `prof.txt` / `shared/floor.json` 换层级或换机会（目标指标四象限 `moved/flat/wrong way` 见 [`references/loop-and-gates.md`](references/loop-and-gates.md)）。
@@ -162,6 +166,9 @@ python3 "$D" apply-step --workspace . --step 1
 bash scripts/bench.sh e1-iter-1
 # E1 硬门禁：min_cos >= 0.999 且不低于基线、0 CPU hbtl、且相对 E0 封板最优净收益 > 2×noise
 python3 -I ~/.claude/skills/bpu-ako-ab/scripts/check_gates.py --workspace . --tier E1
+# [硬门禁] E1 实板验收通过后同样必须合入全局共享 KB（生成独立 <model>__e1.{yaml,sh}，绝不覆盖 E0）：
+# - 标准 worktree：python3 "$D" export-recipes --workspace <e0_ws> --e1-workspace <e1_ws> --tier accepted --merge
+# - AIDI 队列 / hbdk-model-opt 自定义工作区：python3 "$D" register-recipe --manifest ./state/e1_recipe_manifest.json
 ```
 
 ### 阶段 4：轮末决策门、终验与双 HTML 交互报告交付
@@ -172,13 +179,17 @@ python3 -I ~/.claude/skills/bpu-ako-ab/scripts/check_gates.py --workspace . --ti
 ```bash
 D=~/.claude/skills/bpu-ako-ab/scripts/ako_unified_driver.py
 
-# 导出已过门禁（accepted）的 E0（及可选 E1）自包含复现包：
-# - 省略 --out-dir 时默认增量合并进全局共享 KB（AKO_RECIPE_KB -> ~/.ako/config.json -> OE-bucket）
+# 导出已过门禁（accepted）的 E0（及可选 E1）自包含复现包（`ako_unified_driver.py report` 默认也会自动触发）：
+# - 省略 --out-dir 时默认增量合并进全局共享 KB（AKO_RECIPE_KB -> ~/.ako/config.json -> OE-bucket）并自动重建 kb_portal.html
 # - 即使显式指定项目目录 --out-dir ./deliverables/recipes，也会自动将通过门禁的非 mock 配方轻量合并反哺至全局 KB（除非传 --no-global-kb），并自动选择最新轮次封板 tag（ako-e0-sealed / ako-e0-r2-sealed / ako-e0-sealed-r2）
 python3 "$D" export-recipes \
   --workspace . \
   --e1-workspace ../<exp>_e1 \
   --tier accepted --merge
+
+# AIDI 队列 / hbdk-model-opt / 自定义脚本工作区（未跑 scripts/bench.sh）的 E0 / E1 优胜配方标准入库：
+# 自动校验 E0(0-Byte) / E1(min_cos>=0.999) + >2×noise 门禁、提取 6 层 MLIR 拓扑指纹、生成标准 G1-G5 包并自动重建 kb_portal.html
+python3 "$D" register-recipe --manifest ./state/recipe_manifest.json
 
 # 面对任意新 .bc，自动匹配全局共享多模型配方知识库（省略 --kb 自动解析全局 KB）：
 #   Tier 0 STRICT_REPRO (input_bc_sha256 命中)   -> 零 Agent 单编字节级复现
@@ -232,6 +243,7 @@ python3 ~/.claude/skills/bpu-ako-ab/scripts/ako_unified_driver.py report \
 | **默认编译搜索收敛策略** | ① **默认取消 L2M 搜索**，L2M 参数严格锁定与 Baseline 等同（仅 `--allow-l2m-search` 显式 opt-in）；② **`max_layer_group_size` 仅测 `lg=60` 单值**（必作 `compile()` 顶层 kwarg，禁放 `extra_params`）；③ 已移除 `.hbo` 分段；④ 全图必开 `--cache-dir`，SHA-256 相同 HBM 不重复上板 |
 | **切片先验与不无限循环** | 内层先在 L0/L1 切片验证过门禁再回填整图（L3）；外层每轮结束后必须汇报收益并征得用户同意才开 `R+1` 轮 |
 | **多核决策门与共用板红线** | 多核按新场景显式询问用户；一律真板实测，严禁 `RemoteBPU`；共用板（`10.64.61.25` / `10.103.122.120`）强制 120s 空闲守卫且一板一工单、不擅换板；`--mock-board` 仅限离线单测 |
+| **封板必入全局 KB（E0 & E1 硬门禁）** | 任何通过实板验收的 E0（`0-Byte Bit-Exact`）或 E1（`min_cos >= 0.999` 且净收益 `> 2×noise`）优胜配方，**交付报告前必须入库全局共享 KB 并刷新 `kb_portal.html`**；标准工作区由 `ako_unified_driver.py report` 自动触发 `export-recipes --tier accepted --merge`，AIDI 队列 / `hbdk-model-opt` 自定义工作区必须运行 `ako_unified_driver.py register-recipe --manifest <m.json>`；未入库不得宣告封板完成 |
 | **写范围与单变量纪律** | 只写 `solution/`、`ITERATIONS.md`、`trajectory/`、`state/`；`shared/` 与 `scripts/bench.sh` 只读锁定；每次迭代只改 1 个变量，bench 后立刻记账并 commit；负结果永不删除 |
 
 ## 参考文档与脚本索引
@@ -245,7 +257,7 @@ python3 ~/.claude/skills/bpu-ako-ab/scripts/ako_unified_driver.py report \
 | `references/report-writing-guide.md` | 撰写最终交付物 B（8 章节总报告）、跨版本双口径拆账、负向复盘与 Playwright/HTTP 200 验收时 |
 | `references/aidi-setup.md` | 配置 AIDI 开发机 venv、4 板公钥与 `aidi-inf-cli` 远程批量编译时 |
 | `scripts/summarize_opportunities.py` | 外层循环自动识别 4 类瓶颈机会（含 TAE gap ≥30 us 聚类）并生成 `state/opportunities_r<N>.json` 与 Markdown 表 |
-| `scripts/ako_unified_driver.py` | 统一驱动：`triage`（外层机会识别）、`plan-qat-bc`（生成 E0/E1 队列，支持 `--seed-recipe` 热启动）、`apply-step`、`init-e1-branch`、`match-recipe`（多模型 KB 4 层路由）、`export-recipes`（零 Agent 导出与 `--merge`）、`sync-kb`（多端共享状态与同步）、`kb-portal`（生成/刷新 `kb_portal.html` 与 `--apply-actions` 回写）、`report`（双 HTML 报告） |
+| `scripts/ako_unified_driver.py` | 统一驱动：`triage`（外层机会识别）、`plan-qat-bc`（生成 E0/E1 队列，支持 `--seed-recipe` 热启动）、`apply-step`、`init-e1-branch`、`match-recipe`（多模型 KB 4 层路由）、`export-recipes`（零 Agent 导出与 `--merge`）、`register-recipe`（AIDI/`hbdk-model-opt` 自定义工作区 E0/E1 清单入库）、`sync-kb`（多端共享状态与同步）、`kb-portal`（生成/刷新 `kb_portal.html` 与 `--apply-actions` 回写）、`report`（双 HTML 报告 + 自动触发 `export-recipes`） |
 | `scripts/kb_config.py` | 全局共享知识库解析器与多端同步引擎：按 `CLI > AKO_RECIPE_KB > ~/.ako/config.json > OE-bucket > /workspace/ako_recipes_kb > ~/.ako/recipes_kb` 自动定位，支持本地镜像与 `ssh tar` 拉推同步 |
 | `scripts/build_kb_portal.py` | 共享知识库交互式 `hviz` 管理门户生成器（配合 `scripts/kb_portal_template.py`）：整合 Layer 1 已验证配方 + Layer 2 `knowledge_cards`，内嵌 YAML/SH/JSON/bc_patch（规避 `hviz` 452）、6 大视图与零后端变更闭环；`export-recipes` 自动触发重建 |
 | `scripts/export_recipes.py` | 零 Agent 确定性配方导出器：门禁准入校验（`accepted`）、写入 6 层 `topology_fingerprint` 与紧凑 KB `signature`、支持 `--merge` 增量建库、冻结 `_shared_runtime/` |

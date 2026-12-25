@@ -1400,9 +1400,9 @@ PORTAL_JS = r"""
     const box = document.getElementById("chartRecipeGain");
     if (!recipes.length) { box.innerHTML = "<div class='panel-sub'>暂无配方数据</div>"; return; }
 
-    const rowH = 40;
-    const padL = 228, padR = 86, padT = 14, padB = 26;
-    const W = 680;
+    const rowH = 38;
+    const padL = 258, padR = 86, padT = 14, padB = 26;
+    const W = 700;
     const H = padT + recipes.length * rowH + padB;
     const maxAbs = Math.max(25, ...recipes.map(r => Math.abs(r.gain_pct || 0)));
     const scaleMax = Math.ceil(maxAbs / 5) * 5;
@@ -1420,7 +1420,8 @@ PORTAL_JS = r"""
       const absG = Math.abs(r.gain_pct || 0);
       const bw = Math.max(4, (absG / scaleMax) * plotW);
       const fill = r.tier === "e1" ? "var(--series-2)" : "var(--series-1)";
-      const label = r.model_id.length > 30 ? r.model_id.slice(0, 29) + "…" : r.model_id;
+      const baseLbl = r.model_id.length > 26 ? r.model_id.slice(0, 25) + "…" : r.model_id;
+      const label = hasE1 ? `${baseLbl} [${r.tier.toUpperCase()}]` : baseLbl;
       const barH = 22;
       svg += `<text class="svg-label-text" x="${padL - 10}" y="${y + 15}" text-anchor="end">${esc(label)}</text>`;
       svg += `<path class="svg-bar" data-rid="${esc(r.id)}" fill="${fill}" d="M${padL},${y} h${Math.max(0, bw - 4)} a4,4 0 0 1 4,4 v${barH - 8} a4,4 0 0 1 -4,4 h-${Math.max(0, bw - 4)} z"/>`;
@@ -1433,7 +1434,10 @@ PORTAL_JS = r"""
       const rec = recipes.find(x => x.id === el.dataset.rid);
       el.addEventListener("mouseenter", e => {
         if (!rec) return;
-        showTip(e, `<b>${esc(rec.model_id)} (${esc(rec.tier.toUpperCase())})</b><br>Baseline: ${fmtUs(rec.baseline_median_us)}<br>Final: ${fmtUs(rec.final_median_us)}<br>Gain: <b>${(rec.gain_pct || 0).toFixed(2)}%</b> · HBDK4: ${esc(rec.hbdk4_version)}`);
+        const accLine = rec.tier === "e1"
+          ? `<br>精度门禁: <b>min_cos=${typeof rec.min_cos === "number" ? rec.min_cos.toFixed(6) : "-"}</b>`
+          : `<br>精度门禁: <b>0-Byte Bit-Exact</b>`;
+        showTip(e, `<b>${esc(rec.model_id)} (${esc(rec.tier.toUpperCase())})</b><br>Baseline: ${fmtUs(rec.baseline_median_us)}<br>Final: ${fmtUs(rec.final_median_us)}<br>Gain: <b>${(rec.gain_pct || 0).toFixed(2)}%</b>${accLine}<br>HBDK4: ${esc(rec.hbdk4_version)}`);
       });
       el.addEventListener("mousemove", moveTip);
       el.addEventListener("mouseleave", hideTip);
@@ -1656,7 +1660,7 @@ PORTAL_JS = r"""
       return `
         <tr data-rid="${esc(r.id)}">
           <td onclick="event.stopPropagation()"><input type="checkbox" class="diff-chk" data-rid="${esc(r.id)}" ${checked} /></td>
-          <td><b>${esc(r.model_id)}</b><div style="margin-top:3px;display:flex;gap:5px;flex-wrap:wrap"><span class="chip"><span class="chip-dot" style="background:${r.tier === 'e1' ? 'var(--series-2)' : 'var(--series-1)'}"></span>${esc(r.tier.toUpperCase())}</span>${revHtml}</div></td>
+          <td><b>${esc(r.model_id)}</b><div style="margin-top:3px;display:flex;gap:5px;flex-wrap:wrap"><span class="chip"><span class="chip-dot" style="background:${r.tier === 'e1' ? 'var(--series-2)' : 'var(--series-1)'}"></span>${esc(r.tier.toUpperCase())}</span>${r.tier === 'e1' && typeof r.min_cos === 'number' ? `<span class="chip">cos ${r.min_cos.toFixed(4)}</span>` : ''}${revHtml}</div></td>
           <td><span class="st-badge"><span class="chip-dot st-dot-good"></span>✓ ${esc(r.acceptance_status)}</span><div class="panel-sub">${esc(r.chip)} · ${esc(r.march)}</div></td>
           <td class="mono" style="font-size:11.5px;max-width:170px;word-break:break-all">${esc(r.hbdk4_version)}</td>
           <td class="mono">${fmtUsShort(r.baseline_median_us)} → <b>${fmtUsShort(r.final_median_us)}</b></td>
