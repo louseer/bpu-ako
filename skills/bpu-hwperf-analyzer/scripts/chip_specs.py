@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Chip specifications, 4-board inventory, and dynamic BPU frequency scaling.
+"""Chip specifications, multi-board inventory (J6P x6 + S6P x1), and dynamic BPU frequency scaling.
 
 J6P (nash-p) and S6P (nash-starry-p) share the homogeneous B30 64-bit ACU ISA.
 Their hardware differences are parameterized here:
@@ -64,7 +64,68 @@ BASE_CHIP_SPECS: Dict[str, Dict[str, Any]] = {
 }
 
 DEFAULT_BOARDS: Dict[str, Dict[str, Any]] = {
+    "10.64.32.229": {
+        "name": "j6p-32-229",
+        "board_ip": "10.64.32.229",
+        "ssh_user": "root",
+        "chip_key": "j6p",
+        "is_shared": False,
+        "idle_span_s": 10,
+        "workdir": "/map/oe-skill-test",
+        "ion_carveout_gb": 2.0,
+        "nic_speed_mbps": 1000,
+        "priority": 10,
+        "bpulib_version": "2.2.20",
+        "bpu_fw_version": "1.1.35",
+        "role": "Dedicated J6P Matrix B (1G NIC, <2 GiB models, 25G /map)",
+    },
+    "10.64.32.115": {
+        "name": "j6p-32-115",
+        "board_ip": "10.64.32.115",
+        "ssh_user": "root",
+        "chip_key": "j6p",
+        "is_shared": False,
+        "idle_span_s": 10,
+        "workdir": "/map/oe-skill-test",
+        "ion_carveout_gb": 16.0,
+        "nic_speed_mbps": 100,
+        "priority": 20,
+        "bpulib_version": "2.2.20",
+        "bpu_fw_version": "1.1.35",
+        "role": "Dedicated XLarge-ION J6P Matrix B (16 GiB ION, >2 GiB HBM, 25G /map)",
+    },
+    "10.64.32.232": {
+        "name": "j6p-32-232",
+        "board_ip": "10.64.32.232",
+        "ssh_user": "root",
+        "chip_key": "j6p",
+        "is_shared": False,
+        "idle_span_s": 10,
+        "workdir": "/map/oe-skill-test",
+        "ion_carveout_gb": 2.0,
+        "nic_speed_mbps": 100,
+        "priority": 30,
+        "bpulib_version": "2.2.20",
+        "bpu_fw_version": "1.1.35",
+        "role": "Dedicated J6P Matrix B (<2 GiB models, 25G /map)",
+    },
+    "10.68.6.101": {
+        "name": "j6p-6-101",
+        "board_ip": "10.68.6.101",
+        "ssh_user": "root",
+        "chip_key": "j6p",
+        "is_shared": False,
+        "idle_span_s": 10,
+        "workdir": "/userdata/oe-skill-test",
+        "ion_carveout_gb": 5.79,
+        "nic_speed_mbps": 5000,
+        "priority": 40,
+        "bpulib_version": "2.2.14",
+        "bpu_fw_version": "1.1.26",
+        "role": "Dedicated Large-ION J6P (5G NIC, 5.79 GiB ION, >2 GiB HBM)",
+    },
     "10.64.61.147": {
+        "name": "j6p-61-147",
         "board_ip": "10.64.61.147",
         "ssh_user": "root",
         "chip_key": "j6p",
@@ -72,19 +133,14 @@ DEFAULT_BOARDS: Dict[str, Dict[str, Any]] = {
         "idle_span_s": 10,
         "workdir": "/map/oe-skill-test",
         "ion_carveout_gb": 2.0,
+        "nic_speed_mbps": 1000,
+        "priority": 50,
+        "bpulib_version": "2.2.11",
+        "bpu_fw_version": "",
         "role": "Dedicated J6P (<2 GiB models)",
     },
-    "10.68.6.101": {
-        "board_ip": "10.68.6.101",
-        "ssh_user": "root",
-        "chip_key": "j6p",
-        "is_shared": False,
-        "idle_span_s": 10,
-        "workdir": "/userdata/oe-skill-test",
-        "ion_carveout_gb": 6.21,
-        "role": "Dedicated Large-ION J6P (>2 GiB HBM)",
-    },
     "10.64.61.25": {
+        "name": "j6p-61-25",
         "board_ip": "10.64.61.25",
         "ssh_user": "root",
         "chip_key": "j6p",
@@ -92,9 +148,14 @@ DEFAULT_BOARDS: Dict[str, Dict[str, Any]] = {
         "idle_span_s": 120,
         "workdir": "/tmp",
         "ion_carveout_gb": 8.0,
+        "nic_speed_mbps": 1000,
+        "priority": 80,
+        "bpulib_version": "2.2.20",
+        "bpu_fw_version": "",
         "role": "Shared Office J6P (120s idle guard)",
     },
     "10.103.122.120": {
+        "name": "s6p-122-120",
         "board_ip": "10.103.122.120",
         "ssh_user": "root",
         "chip_key": "s6p",
@@ -102,9 +163,16 @@ DEFAULT_BOARDS: Dict[str, Dict[str, Any]] = {
         "idle_span_s": 120,
         "workdir": "/tmp",
         "ion_carveout_gb": 45.0,
+        "nic_speed_mbps": 2500,
+        "priority": 80,
+        "bpulib_version": "2.2.19",
+        "bpu_fw_version": "",
         "role": "Shared Office S6P (120s idle guard)",
     },
 }
+
+# Backward-compatible alias used by older callers (e.g. init_workspace.py fallback)
+CHIP_BASE_SPECS = BASE_CHIP_SPECS
 
 MARCH_TO_CHIP = {
     "j6p": "j6p",
@@ -128,46 +196,150 @@ def normalize_chip_key(chip_or_march: str) -> str:
     raise ValueError(f"Unsupported chip/march {chip_or_march!r}; expected J6P (nash-p) or S6P (nash-starry-p)")
 
 
+def _merge_boards_json(boards: Dict[str, Dict[str, Any]], json_path: str) -> None:
+    if not os.path.isfile(json_path):
+        return
+    try:
+        with open(json_path, encoding="utf-8", errors="replace") as fh:
+            doc = json.load(fh)
+    except (OSError, ValueError):
+        return
+    raw_list = doc.get("boards") if isinstance(doc, dict) else None
+    if not isinstance(raw_list, list):
+        return
+    for item in raw_list:
+        if not isinstance(item, dict):
+            continue
+        ip = str(item.get("ip") or item.get("board_ip") or "").strip()
+        if not ip:
+            continue
+        arch = item.get("chip_key") or item.get("march_perf") or item.get("platform") or "j6p"
+        try:
+            chip_key = normalize_chip_key(str(arch))
+        except ValueError:
+            continue
+        prev = boards.get(ip, {})
+        is_shared = bool(item.get("is_shared", prev.get("is_shared", False)))
+        idle_span = int(item.get("idle_span_s") or (120 if is_shared else prev.get("idle_span_s", 10)))
+        ion_gb = item.get("ion_carveout_gb")
+        if ion_gb is None and item.get("ion_carveout_bytes"):
+            ion_gb = round(float(item["ion_carveout_bytes"]) / (1024 ** 3), 2)
+        boards[ip] = {
+            **prev,
+            "name": str(item.get("name") or prev.get("name") or f"{chip_key}-{ip.split('.')[-1]}"),
+            "board_ip": ip,
+            "ssh_user": str(item.get("ssh_user") or prev.get("ssh_user") or "root"),
+            "chip_key": chip_key,
+            "is_shared": is_shared,
+            "idle_span_s": idle_span,
+            "workdir": str(item.get("workdir") or prev.get("workdir") or "/tmp"),
+            "ion_carveout_gb": float(ion_gb) if ion_gb is not None else float(prev.get("ion_carveout_gb", 2.0)),
+            "nic_speed_mbps": int(item.get("nic_speed_mbps") or prev.get("nic_speed_mbps") or 1000),
+            "priority": int(item["priority"]) if item.get("priority") is not None else int(prev.get("priority", 50)),
+            "bpulib_version": str(item.get("bpulib_version") or prev.get("bpulib_version") or ""),
+            "bpu_fw_version": str(item.get("bpu_fw_version") or prev.get("bpu_fw_version") or ""),
+            "role": str(item.get("note") or prev.get("role") or f"{chip_key.upper()} board"),
+        }
+
+
 def parse_env_board_file(env_path: str = "~/.horizon/.env.board") -> Dict[str, Dict[str, Any]]:
     expanded = os.path.expanduser(env_path)
     boards = {ip: dict(cfg) for ip, cfg in DEFAULT_BOARDS.items()}
-    if not os.path.isfile(expanded):
-        return boards
 
-    kv: Dict[str, str] = {}
-    with open(expanded, encoding="utf-8", errors="replace") as fh:
-        for raw in fh:
-            line = raw.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            kv[k.strip()] = v.strip()
+    # Layer 1: sibling / OE-workspace boards.json (if present)
+    env_dir = os.path.dirname(expanded)
+    for jpath in (
+        os.path.expanduser("~/.dsh/oe-skills/workspace/.horizon/boards.json"),
+        os.path.join(env_dir, "boards.json"),
+    ):
+        _merge_boards_json(boards, jpath)
 
-    suffixes = [
-        ("", False),
-        ("_NASH_P_LARGE", False),
-        ("_NASH_P_SHARED", True),
-        ("_STARRY_P_SHARED", True),
+    # Layer 2: .env.board (supports ANY BOARD_IP<SUFFIX>=<ip> key dynamically!)
+    candidate_env_paths = [
+        os.path.expanduser("~/.dsh/oe-skills/workspace/.horizon/.env.board"),
+        expanded,
     ]
-    for sfx, shared_default in suffixes:
-        ip = kv.get(f"BOARD_IP{sfx}")
-        if not ip:
+    seen_paths = set()
+    for p in candidate_env_paths:
+        ap = os.path.abspath(p)
+        if ap in seen_paths or not os.path.isfile(ap):
             continue
-        arch = kv.get(f"BPU_ARCH{sfx}") or kv.get(f"PLATFORM{sfx}") or "j6p"
-        chip_key = normalize_chip_key(arch)
-        prev = boards.get(ip, {})
-        is_shared = prev.get("is_shared", shared_default or ("SHARED" in sfx))
-        workdir = kv.get(f"BOARD_WORKDIR{sfx}") or prev.get("workdir") or "/tmp"
-        boards[ip] = {
-            **prev,
-            "board_ip": ip,
-            "ssh_user": kv.get(f"BOARD_USR{sfx}") or prev.get("ssh_user", "root"),
-            "chip_key": chip_key,
-            "is_shared": is_shared,
-            "idle_span_s": 120 if is_shared else prev.get("idle_span_s", 10),
-            "workdir": workdir,
-        }
+        seen_paths.add(ap)
+        kv: Dict[str, str] = {}
+        with open(ap, encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                kv[k.strip()] = v.strip()
+
+        discovered_suffixes = []
+        for k in kv:
+            if k == "BOARD_IP":
+                discovered_suffixes.append("")
+            elif k.startswith("BOARD_IP_"):
+                discovered_suffixes.append(k[len("BOARD_IP"):])
+
+        for sfx in discovered_suffixes:
+            ip = kv.get(f"BOARD_IP{sfx}", "").strip()
+            if not ip:
+                continue
+            arch = (
+                kv.get(f"BPU_ARCH{sfx}")
+                or kv.get(f"BOARD_TYPE{sfx}")
+                or kv.get(f"PLATFORM{sfx}")
+                or "j6p"
+            )
+            try:
+                chip_key = normalize_chip_key(arch)
+            except ValueError:
+                continue
+            prev = boards.get(ip, {})
+            is_shared = prev.get("is_shared", ("SHARED" in sfx))
+            workdir = kv.get(f"BOARD_WORKDIR{sfx}") or prev.get("workdir") or "/tmp"
+            ion_bytes_raw = kv.get(f"ION_CARVEOUT{sfx}")
+            ion_gb = prev.get("ion_carveout_gb", 2.0)
+            if ion_bytes_raw and ion_bytes_raw.isdigit():
+                ion_gb = round(int(ion_bytes_raw) / (1024 ** 3), 2)
+            boards[ip] = {
+                **prev,
+                "name": prev.get("name") or f"{chip_key}-{ip.split('.')[-2]}-{ip.split('.')[-1]}",
+                "board_ip": ip,
+                "ssh_user": kv.get(f"BOARD_USR{sfx}") or prev.get("ssh_user", "root"),
+                "chip_key": chip_key,
+                "is_shared": is_shared,
+                "idle_span_s": 120 if is_shared else prev.get("idle_span_s", 10),
+                "workdir": workdir,
+                "ion_carveout_gb": ion_gb,
+                "priority": int(prev.get("priority", 80 if is_shared else 50)),
+                "bpulib_version": kv.get(f"BPULIB_VERSION{sfx}") or prev.get("bpulib_version", ""),
+                "bpu_fw_version": prev.get("bpu_fw_version", ""),
+            }
+
+        # Layer 2b: Honor explicit BOARD_POOL_<CHIP> ordering if declared in .env.board
+        for pool_key, chip_name in (
+            ("BOARD_POOL_NASH_P", "j6p"),
+            ("BOARD_POOL_STARRY_P", "s6p"),
+        ):
+            raw_pool = kv.get(pool_key, "").strip()
+            if not raw_pool:
+                continue
+            for idx, item_ip in enumerate(x.strip() for x in raw_pool.split(",") if x.strip()):
+                if item_ip in boards and boards[item_ip].get("chip_key") == chip_name:
+                    boards[item_ip]["pool_rank"] = idx
     return boards
+
+
+def list_boards(chip: Optional[str] = None, env_path: str = "~/.horizon/.env.board") -> list[Dict[str, Any]]:
+    boards = parse_env_board_file(env_path)
+    target_chip = normalize_chip_key(chip) if chip else None
+    result = [
+        dict(cfg)
+        for cfg in boards.values()
+        if target_chip is None or cfg.get("chip_key") == target_chip
+    ]
+    return result
 
 
 def resolve_board_config(board_ip: str, env_path: str = "~/.horizon/.env.board") -> Dict[str, Any]:
@@ -344,14 +516,19 @@ def resolve_chip_spec(
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Inspect BPU chip specs and board configs")
-    ap.add_argument("--board", default=None, help="Resolve a board IP from .env.board")
-    ap.add_argument("--chip", default="j6p", help="j6p / nash-p / s6p / nash-starry-p")
+    ap.add_argument("--board", default=None, help="Resolve a board IP from .env.board / boards.json")
+    ap.add_argument("--list-boards", action="store_true", help="List all configured boards (optionally filtered by --chip)")
+    ap.add_argument("--chip", default=None, help="j6p / nash-p / s6p / nash-starry-p")
     ap.add_argument("--freq-hz", type=int, default=None)
     ap.add_argument("--freq-ghz", type=float, default=None)
     ap.add_argument("--search-dir", default=None)
     ap.add_argument("--probe-live", action="store_true")
     ap.add_argument("--shell-exports", action="store_true", help="Print KEY=VALUE lines for board_bench.sh")
     args = ap.parse_args()
+
+    if args.list_boards:
+        print(json.dumps(list_boards(chip=args.chip), indent=2, ensure_ascii=False))
+        return
 
     if args.board:
         bcfg = resolve_board_config(args.board)
@@ -375,7 +552,7 @@ def main() -> None:
         return
 
     spec = resolve_chip_spec(
-        args.chip,
+        args.chip or "j6p",
         freq_hz=args.freq_hz,
         freq_ghz=args.freq_ghz,
         search_dir=args.search_dir,

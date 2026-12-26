@@ -11,13 +11,13 @@ bpu-ako/
 │   │                            #          零 Agent 配方导出、Gate G3.5 拓扑指纹、多模型 KB 路由与全局同步
 │   ├── bpu-qat-bc-equiv-opt/    # d 层：免 Export pre-convert QAT .bc 代数等价图变换（E0 + E1）
 │   ├── bpu-qat-bc-hpc-opt/      # c/b 层：L1M/L2M 片上驻留 HpcContext、Pure-NHWC、基线 L2M 锁死与单点 lg=60
-│   └── bpu-hwperf-analyzer/     # 底座：4 板安全测速、动态主频、1:1 ACU 1us L1M/L2M 活区水位与四账合一 HTML
+│   └── bpu-hwperf-analyzer/     # 底座：7 板池安全调度、动态主频、三档正交 MAC 瀑布、1:1 ACU L1M/L2M 水位与四账合一 HTML
 ├── docs/
 │   └── diagrams/
 │       ├── arch_overview.svg    # 四组件解耦与两层循环架构图
 │       └── kb_routing_gates.svg # 多模型配方 KB 4 层路由与 Gate G1-G5/G3.5 防呆图
 ├── scripts/
-│   └── sync_skills.sh           # 仓库 <-> ~/.claude/skills/ <-> 远端宿主机（dev5090-034 / rtx5090）同步与测试脚本
+│   └── sync_skills.sh           # 仓库 <-> ~/.claude/skills/ <-> 远端宿主机（dev5090-034 / bd4090 / rtx5090）同步与测试脚本
 ├── .gitignore
 └── README.md
 ```
@@ -34,6 +34,7 @@ bpu-ako/
 | `v3.2.0` | 2026-12-25 | 双层 KB 交互式管理门户 `kb_portal.html`（recipes + 119 张 L2 `knowledge_cards`）及自动重建 |
 | `v3.3.0` | 2026-12-25 | `register-recipe` 自定义/AIDI 配方零 Agent 自动入库（E0+E1 自动合并）、`kb_portal_latest.html` 防缓存跳转页与全局实时搜索 |
 | `v3.4.0` | 2026-12-25 | AKO v3.4 四大策略升级：(1) 编译器 `explicit_env` 分层 Preset（B1/B2/B3_gated）+ 宿主机 Env 清洗 + `d→b→c` 重排与 Spill 门控 `HpcContext`；(2) `lg×balance` 2D 微网格（`local`/`aidi` Wave A + 条件 Wave B `plan-balance-refine`）；(3) 外层 `triage` 6 核 `AAE` 偏斜与精确 `exposed_us`（`unit \ TAE`）+ Layer-2 119 张知识卡片检索与可执行负向守卫（`advise-kb`/`blocked_by_guards`）；(4) 5 个纯结构内置 QAT `.bc` Pass（`E-HOMOG-1D`/`E-SAT-CLIP`/`E-LN-PRE-TR`/`E-CAT-FLATTEN`/`E-ZERO-KEEPALIVE` + opt-in `E-POSTNORM-F16`）与编译前 3-Seed CPU E1 分支敏感度探针（`probe-e1`） |
+| `v3.5.0` | 2026-12-26 | AKO v3.5r2 MAC 极限压榨与长时深度寻优升级：(1) Phase 1 三档硬件 MAC 峰值分母（`int8` 32.768 / `i16f` 16.384 / `i16fw` 8.192 TOPS/GHz/core）+ Shapley `1/k` 守恒正交损耗瀑布（`mac_efficiency_waterfall.py`）+ `KNOWN_BARE_COMPILER_ENVS` 裸变量清洗与缓存哈希 + `PAIRWISE_MUTEX_RULES` 成对互斥锁 + `.so` 二进制旋钮探测；(2) Phase 2 `deep-explore` 长时自主寻优引擎（SQLite WAL 断点续跑、Stage-Locked Base、`hbm_sha256` 0s 去重 + 4D 帕累托非支配集 + 分族保底、专属 5 板池 + 灰区同板 `C-X-C` 配对复测、瀑布加权 UCB1、正交 Crossover + 并行 LOO 消融、L2 负向经验草稿自动沉淀与交互式 `hviz` Dashboard）；(3) Phase 3A 安全 MAC 几何塑形（`E-TOKEN-2D-BALANCE` + 带 `sumin`/配对零填充守卫的 `E-CHANNEL-PAD-ALIGN` + `mac_shaped_prefixes.json` 豁免）+ 单区增量热缓存验证 `hotspot-slice-loop` + Phase 3B 编译器 Gap 自动打包器 `package-compiler-gaps` |
 
 ## 全局共享配方知识库（`ako_recipes_kb`）
 
@@ -61,7 +62,7 @@ git diff && git add -A && git commit -m "feat: <description>"
 # 3. 若在本仓库内开发，测试通过后部署到本机与远端开发机（带 SHA-256 校验）
 ./scripts/sync_skills.sh test
 ./scripts/sync_skills.sh deploy-local
-./scripts/sync_skills.sh deploy-remote dev5090-034 rtx5090
+./scripts/sync_skills.sh deploy-remote dev5090-034 bd4090 rtx5090
 ```
 
 ## 相关文档

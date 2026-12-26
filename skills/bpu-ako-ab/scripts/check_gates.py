@@ -55,7 +55,7 @@ DDR_RATIO_FLOOR = 0.9
 def parse_result(path):
     """Parse one result.txt block into a dict; missing fields stay None."""
     out = {
-        "path": path, "label": None, "commit": None, "seed": None, "mock": False,
+        "path": path, "label": None, "commit": None, "seed": None, "build": None, "mock": False,
         "compiled": None, "correct": None,
         "median_us": None, "min_us": None, "max_us": None, "runs": None, "noise_us": None,
         "corr": {}, "ddr_ratio": None, "iface_check": None,
@@ -70,7 +70,7 @@ def parse_result(path):
             out["bench"] = line
             for m in re.finditer(r"(\w+)=(\S+)", line):
                 k, v = m.group(1), m.group(2)
-                if k in ("label", "commit", "seed"):
+                if k in ("label", "commit", "seed", "build"):
                     out[k] = v
             out["mock"] = bool(re.search(r"\bMOCK=True\b", line)) or bool(
                 re.search(r"\bMOCK=True\b", "\n".join(lines)))

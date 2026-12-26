@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""Phase 3B Compiler Gap Packager (`compiler_gap_packager.py`) for `hbdk_repo` `feature-flow`.
+
+Consumes `detected_compiler_gaps` emitted by `mac_efficiency_waterfall.py` and scaffolds
+ready-to-review `.harness/changes/<date>-<slug>/spec.md` documents grounded in exact
+HBDK4 C++ source anchors (`R-08` & `R-09`) while keeping `## 人类工程师确认 (Human sign-off)`
+strictly unticked (`[ ]`) for `harness-hviz-sync` interactive human approval.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as _dt
+import json
+import os
+import re
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+GAP_TEMPLATES: Dict[str, Dict[str, Any]] = {
+    "gap-seed-i16f-hilo-weight-reuse": {
+        "slug": "i16f-hilo-weight-l1m-reuse",
+        "title": "B30P I16F Hi/Lo ConvAdd Weight L1M Residency & K-Tile Co-Scheduling",
+        "cpp_anchors": [
+            "hbdk/lib/Dialect/B30/Transforms/Int16ConvPatterns.cpp:218-236",
+            "hbdk/lib/Dialect/B30/IR/B30ConvConfig.cpp:314",
+        ],
+        "design_constraints": [
+            "Hi/Lo 累加依赖链：`Int16ConvPatterns.cpp:218-236` 将 `si16×si8` 拆为 `HiConv = Conv2dOp(X_hi, W)` 与 `LoConv = ConvAddOp(X_lo, W, sumin=HiConv << 8)`，二者存在严格数据依赖，必须在同一 `hbdk.fusion` / LayerGroup 内紧邻调度，共享同一块 L1M 权重 buffer。",
+            "严禁调用 `reorderByTile` 做 K 维重排对齐：依据 KB 负向卡片 `neg-b5977d1f35fb`（曾造成 `+5.346 ms` 灾难性回退），Hi/Lo 必须直接复用原始共享 `qnt.const_fake_quant` 权重 SSA 值。",
+            "L1M 驻留门控：仅当单 `K_tile <= 512`（单 tile 权重 `<= 256 KiB`）且受显式开关 `HBDK_I16F_KEEP_KTILE_FUSED=1` 控制时锁定 Hi/Lo 同驻 L1M，防止挤占激活双缓冲。",
+        ],
+    },
+    "gap-codegen-snapshot-warm-replay": {
+        "slug": "codegen-snapshot-contract-replay",
+        "title": "CodegenSnapshot Contract-Verified Subgraph Warm Replay for Micro-Arch Sweeps",
+        "cpp_anchors": [
+            "hbdk/lib/Conversion/HBDKToBackend/CodegenDriver.cpp",
+            "hbdk/include/hbdk/Support/EnvVarSetup.h",
+        ],
+        "design_constraints": [
+            "显式重放契约头校验（防御 `neg-0dc7e98d157f`）：序列化快照必须写入 `replay_contract = sha256(hbdk_git_sha, march, core_num, max_l2m_size, subgraph_io_layouts, subgraph_io_memory_spaces)`，任意字段不匹配立即 Fail-Closed 回退常规 DP 编译。",
+            "环境变量分桶隔离：`KNOWN_BARE_COMPILER_ENVS`（含 `CODEGEN_MAX_TILING_NUM`、`MAX_SYNC_LAYERS` 等）与 `HBDK_*`/`DEV_B30_*` 共同计入缓存键，杜绝跨实验串桶。",
+        ],
+    },
+    "gap-seed-generic-fusion-multicore-tiling": {
+        "slug": "generic-fusion-multicore-sync-legalize",
+        "title": "B30Fusion Multi-Core Generic Fusion Tiling & Barrier Narrowing",
+        "cpp_anchors": [
+            "hbdk/lib/Dialect/B30Fusion/Transforms/B30FusionMultiCoreLegalizePass.cpp:41",
+        ],
+        "design_constraints": [
+            "多核 Generic Fusion 防爆（`neg-seed-multicore-auto-generic-and-probe-explosion`）：限制跨核切分时仅对无 AllToAll 重排依赖的独立空间维/Batch 维融合组放行，默认通过显式开关启用。",
+            "保持 `E0 0-Byte Bit-Exact` 多核同步屏障语义一致。",
+        ],
+    },
+}
+
+
+def _render_feature_flow_spec_md(
+    *,
+    gap: Mapping[str, Any],
+    model_name: str,
+    date_str: str,
+) -> Tuple[str, str]:
+    gap_id = str(gap.get("gap_id") or "gap-custom")
+    ev_text = str(gap.get("evidence") or gap.get("evidence_metric") or "measured_in_mac_waterfall")
+    cpp_hint = str(gap.get("target_cpp") or gap.get("hbdk_source_anchor") or "hbdk/lib/")
+    tpl = GAP_TEMPLATES.get(gap_id, {
+        "slug": re.sub(r"[^a-z0-9-]+", "-", gap_id.lower()).strip("-"),
+        "title": f"HBDK4 Compiler Optimization for {gap_id}",
+        "cpp_anchors": [cpp_hint],
+        "design_constraints": [str(gap.get("recommendation") or "Follow E0 0-Byte Bit-Exact gate.")],
+    })
+    slug = str(tpl["slug"])
+    anchors_md = "\n".join(f"- `{a}`" for a in tpl["cpp_anchors"])
+    constraints_md = "\n".join(f"{i}. {c}" for i, c in enumerate(tpl["design_constraints"], start=1))
+
+    md = f"""# Spec: {tpl['title']}
+
+- **Change ID**: `{date_str}-{slug}`
+- **Source AKO Gap ID**: `{gap_id}`
+- **Trigger Model**: `{model_name}`
+- **Measured Evidence**: {ev_text}
+- **Target Repository**: `~/hbdk_repo` (isolated worktree required per `feature-flow`)
+
+## 1. 背景与实测瓶颈 (Motivation & Measured Evidence)
+
+AKO v3.5r2 四账合一 `mac_efficiency_waterfall` 在模型 `{model_name}` 上定位到编译器层根因瓶颈 `{gap_id}`（严重度：`{gap.get('severity', 'HIGH')}`）：
+- 实测证据：`{ev_text}`
+- 仅靠图级等价变换或环境变量无法消除该硬件级损耗，需在独立 worktree 中按 `feature-flow` 修改编译器 Pass。
+
+## 2. C++ 源码锚点与硬性工程约束 (C++ Source Anchors & Safety Constraints)
+
+### 源码锚点
+{anchors_md}
+
+### 硬性安全约束（源自全局 KB 负向卡片审计）
+{constraints_md}
+
+## 3. 验证与门禁计划 (Verification & Gate Plan)
+
+1. 在 `rtx5090` 独立 worktree 构建单元测试（GoogleTest / FileCheck IR 测试，覆盖率 `>= 80%`）。
+2. 在 `{model_name}` 上使用显式开关开启编译，验证 **E0 0-Byte Bit-Exact**（3-Seed `101, 202, 303` `diff_bytes == 0`）。
+3. 在专属 J6P 板池执行同板 `Champ -> Cand -> Champ` 实测与 `bpu-hwperf-analyzer` 四账复核，确认 DDR 权重重读比或编译耗时按预期下降。
+4. 通过 `~/.local/bin/hbdk-pack-mr` 生成跨网补丁包走 `gitlab.hochip.cc/hbdk/hbdk4` MR 流程。
+
+## 人类工程师确认 (Human sign-off)
+
+- [ ] 确认上述 C++ 源码定位与硬件依赖约束（含 `sumin` / `replay_contract` 防御规则）准确无误
+- [ ] 确认显式环境变量门控命名与默认关闭（Opt-In）策略符合主仓规范
+- [ ] 批准在独立 `hbdk_repo` worktree 启动 `feature-flow` 编码实现
+"""
+    return slug, md
+
+
+def package_compiler_gaps(
+    *,
+    mac_waterfall: Mapping[str, Any],
+    out_dir: str,
+    model_name: str = "model",
+    date_str: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Emit `.harness/changes/<date>-<slug>/spec.md` drafts for all detected compiler gaps."""
+    d_str = date_str or _dt.date.today().strftime("%Y%m%d")
+    gaps = list(mac_waterfall.get("detected_compiler_gaps") or [])
+    os.makedirs(out_dir, exist_ok=True)
+    emitted: List[Dict[str, Any]] = []
+
+    for g in gaps:
+        slug, md_txt = _render_feature_flow_spec_md(gap=g, model_name=model_name, date_str=d_str)
+        change_dir = os.path.join(out_dir, f"{d_str}-{slug}")
+        os.makedirs(change_dir, exist_ok=True)
+        spec_path = os.path.join(change_dir, "spec.md")
+        with open(spec_path, "w", encoding="utf-8") as fh:
+            fh.write(md_txt)
+        emitted.append({
+            "gap_id": g.get("gap_id"),
+            "change_id": f"{d_str}-{slug}",
+            "spec_md_path": os.path.abspath(spec_path),
+            "hviz_render_hint": (
+                f"python3 ~/.claude/skills/harness-hviz-sync/scripts/harness_hviz_sync.py render --md {os.path.abspath(spec_path)}"
+            ),
+        })
+
+    manifest_path = os.path.join(out_dir, "compiler_gaps_manifest.json")
+    manifest = {
+        "schema_version": "ako-compiler-gap-package-v1",
+        "model_name": model_name,
+        "specs": emitted,
+    }
+    with open(manifest_path, "w", encoding="utf-8") as fh:
+        json.dump(manifest, fh, indent=2, ensure_ascii=False)
+    return manifest
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="Package detected compiler gaps into unticked feature-flow spec.md drafts")
+    ap.add_argument("--mac-waterfall", required=True, help="Path to mac_waterfall_<label>.json")
+    ap.add_argument("--out-dir", required=True, help="Output directory for .harness/changes/<date>-<slug>/spec.md")
+    ap.add_argument("--model-name", default="model")
+    args = ap.parse_args(argv)
+
+    with open(args.mac_waterfall, encoding="utf-8") as fh:
+        wf = json.load(fh)
+    res = package_compiler_gaps(mac_waterfall=wf, out_dir=args.out_dir, model_name=args.model_name)
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

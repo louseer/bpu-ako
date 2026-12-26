@@ -1,20 +1,24 @@
 ---
 name: bpu-hwperf-analyzer
-description: 'Unified Horizon BPU (J6P nash-p & S6P nash-starry-p) on-board benchmarking, multi-core HWPERF timeline & effective bandwidth / dual-denominator TOPS profiling, and 1:1 B30 ACU instruction disassembly for 1-us L1M (8 MiB/core) & L2M (24 MiB J6P / 12 MiB S6P) live-range occupancy + 5-way DDR spill classification, producing a single-file zero-dependency All-in-One interactive HTML report (published via OE-bucket + hviz). Dynamically queries live BPU clock frequency from board sysfs devfreq to support S6P and higher-frequency J6P variants. Trigger on: 上板测速, hwperf, BPU 性能剖析, 有效带宽, 定义字节, 双分母 TOPS, L1M/L2M occupancy, 片上活区水位, HBM 反汇编联动, 激活写 DDR / spill 分析, 四账合一报告, Tile 窗口下钻, 框选区间统计, 10.64.61.147, 10.68.6.101, 10.64.61.25, 10.103.122.120.'
+description: 'Unified Horizon BPU (J6P nash-p & S6P nash-starry-p) on-board benchmarking, multi-board pool scheduling (`board_pool.py`), multi-core HWPERF timeline & effective bandwidth / dual-denominator TOPS profiling, and 1:1 B30 ACU instruction disassembly for 1-us L1M (8 MiB/core) & L2M (24 MiB J6P / 12 MiB S6P) live-range occupancy + 5-way DDR spill classification, producing a single-file zero-dependency All-in-One interactive HTML report (published via OE-bucket + hviz). Dynamically queries live BPU clock frequency from board sysfs devfreq to support S6P and higher-frequency J6P variants. Trigger on: 上板测速, hwperf, BPU 性能剖析, 有效带宽, 定义字节, 双分母 TOPS, L1M/L2M occupancy, 片上活区水位, HBM 反汇编联动, 激活写 DDR / spill 分析, 四账合一报告, Tile 窗口下钻, 框选区间统计, 10.64.32.229, 10.64.32.115, 10.64.32.232, 10.64.61.147, 10.68.6.101, 10.64.61.25, 10.103.122.120.'
 ---
 
 # bpu-hwperf-analyzer：BPU 整芯片与片上微架构四账合一性能剖析器
 
-合并统一原 `bpu-offchip-perf`（板端安全实测 + 多核整芯片有效带宽 + 双分母 TOPS + Tile 窗口下钻）与 `bpu-onchip-mem-occupancy`（B30 64-bit ACU 反汇编 1:1 对齐 + 1μs L1M/L2M 精确活区占用率 + DDR 五分类流量与 Spill 诊断），原生覆盖 **J6P (`nash-p`)** 与 **S6P (`nash-starry-p`)** 全部 4 块开发板，并支持从板端实时读取 BPU 运行频率自动换算峰值（兼容未来 J6P 提频版本）。
+合并统一原 `bpu-offchip-perf`（板端安全实测 + 多核整芯片有效带宽 + 双分母 TOPS + Tile 窗口下钻）与 `bpu-onchip-mem-occupancy`（B30 64-bit ACU 反汇编 1:1 对齐 + 1μs L1M/L2M 精确活区占用率 + DDR 五分类流量与 Spill 诊断），原生覆盖 **J6P (`nash-p`)** 与 **S6P (`nash-starry-p`)** 全部 7 块开发板（6 J6P + 1 S6P），并支持从板端实时读取 BPU 运行频率自动换算峰值（兼容未来 J6P 提频版本）。
 
 ## 核心能力速览
 
-1. **四板统一安全上板 + 实时频率采集（`scripts/board_bench.sh`）**：
-   - 自动解析 `~/.horizon/.env.board` 纳管全部 4 块开发板：
-     - 专属 J6P：`10.64.61.147`（`/map/oe-skill-test`）
-     - 大内存专属 J6P：`10.68.6.101`（`/userdata/oe-skill-test`，适用 `>2 GiB` 大模型）
-     - 办公室共用 J6P：`10.64.61.25`（`/tmp`，强制连续 `>=120s` 全核空闲守卫 + `0.5s` 异己进程监控）
-     - 办公室共用 S6P：`10.103.122.120`（`/tmp`，强制连续 `>=120s` 全核空闲守卫 + `0.5s` 异己进程监控）
+1. **多板统一安全上板、动态选板调度 + 实时频率采集（`scripts/board_bench.sh` + `scripts/board_pool.py`）**：
+   - 自动解析 `~/.horizon/.env.board` 与 `boards.json` 纳管全部 7 块开发板（6 块 J6P + 1 块 S6P）：
+     - 专属 J6P Matrix B（千兆 / 常规首选）：`10.64.32.229`（`/map/oe-skill-test`，2 GiB ION，25G `/map`，`BPULib 2.2.20`）
+     - 超大内存 J6P Matrix B（大模型首选）：`10.64.32.115`（`/map/oe-skill-test`，**16 GiB ION**，25G `/map`，`BPULib 2.2.20`）
+     - 专属 J6P Matrix B（常规并行池）：`10.64.32.232`（`/map/oe-skill-test`，2 GiB ION，25G `/map`，`BPULib 2.2.20`）
+     - 大内存 J6P（5G 网口）：`10.68.6.101`（`/userdata/oe-skill-test`，5.79 GiB ION）
+     - 专属 J6P：`10.64.61.147`（`/map/oe-skill-test`，2 GiB ION）
+     - 办公室共用 J6P：`10.64.61.25`（`/tmp`，8 GiB ION，强制连续 `>=120s` 全核空闲守卫 + `0.5s` 异己进程监控）
+     - 办公室共用 S6P：`10.103.122.120`（`/tmp`，45 GiB ION，强制连续 `>=120s` 全核空闲守卫 + `0.5s` 异己进程监控）
+   - 支持 `--board auto`（调用 `scripts/board_pool.py pick` 按池优先级/空闲/ION/磁盘/根分区/温度/网口自动选板，并自动加本地+板端双层软租约防并发抢板，退出/中断 `trap` 自动清理并释放租约；同一实验的 A/B 验收仍须锁定同板）以及 `board_pool.py status` / `release` / `export-agent-opt`（导出 `hbdk-agent-opt` `boards:` YAML）。
    - 自动读取板端 `/sys/devices/system/bpu/bpu0/devfreq/*/{cur_freq,max_freq,governor,available_frequencies}` 写出 `$OUT/board_meta.json`（当 `governor` 为 `performance`/`ondemand`/`simple_ondemand` 时自动取 `max(cur_freq, max_freq)` 防止闲时降频误判），下游无需手工传频率即可精准适配 1.50 GHz J6P、提频版 J6P 与 1.80 GHz S6P。
    - **红线约束**：严禁使用 `RemoteBPU`、`Hbm.feed(remote_ip=...)`、`Graph.perf(remote_ip=...)`。
 2. **J6P + S6P 同构双层剖析（`scripts/run_hwperf_analyzer.py`）**：
@@ -79,7 +83,8 @@ python3 "$S/scripts/run_hwperf_analyzer.py" \
 
 | 文件 | 作用 |
 |---|---|
-| `scripts/board_bench.sh` | 4 块 J6P/S6P 开发板统一安全上板、120s 空闲守卫、实时 `devfreq` 采集写 `board_meta.json` |
+| `scripts/board_bench.sh` | 7 块 J6P/S6P 开发板统一安全上板（含 `--board auto`）、120s 空闲守卫、实时 `devfreq` 采集写 `board_meta.json` |
+| `scripts/board_pool.py` | 多板并发探活看板（`status`）、按空闲/ION/磁盘/网口自动选板（`pick`）与 `hbdk-agent-opt` `boards:` YAML 导出（`export-agent-opt`） |
 | `scripts/run_hwperf_analyzer.py` | 一键总编排（解码 → L1 → L2/自动降级 → 单文件多变体 HTML → Playwright → `OE-bucket`/`hviz`） |
 | `scripts/chip_specs.py` | J6P/S6P 物理参数、`~/.horizon/.env.board` 解析、四级动态频率读取与双分母 TOPS 线性换算 |
 | `scripts/phase_classifier.py` / `phase_rules.py` | L1 与 L2 共用的语义阶段分类器（JSON 规则 / MoE 预设 / `#hbdk.debug_info` `Mod` 零配置自动聚类） |
@@ -89,6 +94,6 @@ python3 "$S/scripts/run_hwperf_analyzer.py" \
 | `scripts/l2m_whatif_simulator.py` | 离线任意 L2M 配额（0–24M J6P / 0–12M S6P）2D First-Fit 占用率与 DDR Spill 曲线推演引擎 |
 | `html/build_unified_html.py` / `unified_template.py` | 零外部依赖单文件 All-in-One 融合 HTML 构建器 |
 | `html/verify_html.py` | Playwright 无头浏览器渲染、视图切换与框选冒烟测试 |
-| `references/boards-and-peaks.md` | 4 块板卡配置、J6P/S6P 同构与差异、动态频率换算表 |
+| `references/boards-and-peaks.md` | 7 块板卡配置、多板调度与租约规则、J6P/S6P 同构与差异、动态频率换算表 |
 | `references/metrics-and-methodology.md` | 四账合一指标定义与算法方法学 |
 | `references/b30_acu_isa_and_memory.md` | B30 64-bit ACU 指令位域与 24-bit 时间戳校准细节 |

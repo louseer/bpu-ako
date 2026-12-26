@@ -6,7 +6,8 @@ Supports BOTH optimization backends under the same CORR / NOISE / HACK gates:
   - `--backend qat_bc`: Export-free QAT `.bc` optimization orchestrated via `bpu-qat-bc-equiv-opt` + `bpu-qat-bc-hpc-opt`
     (pre-convert algebraic equivalence passes, L1M/L2M block-level HpcContext, baseline L2M lock, and single-point `lg=60` compile options)
 
-Supports all 4 J6P & S6P development boards in `~/.horizon/.env.board` and dynamically scales
+Supports all 7 J6P & S6P development boards in `~/.horizon/.env.board` / `boards.json`
+(including `--board auto` live pool selection via `board_pool.py`) and dynamically scales
 compute peak TOPS from live on-board BPU clock frequency (`--freq-hz` / `--probe-live-freq`).
 """
 import argparse
@@ -39,7 +40,42 @@ try:
 except ImportError:
     _chip_specs = None
 
+try:
+    import board_pool as _board_pool  # type: ignore
+except ImportError:
+    _board_pool = None
+
 BOARDS = {
+    "10.64.32.229": {
+        "chip": "J6P",
+        "march_perf": "nash-p",
+        "march_compile": "nash_p",
+        "clock_ghz": 1.5,
+        "ddr_peak_gbps": 204.0,
+        "whole_chip_l2m_mb": 24.0,
+        "is_shared": False,
+        "workdir": "/map/oe-skill-test",
+    },
+    "10.64.32.115": {
+        "chip": "J6P",
+        "march_perf": "nash-p",
+        "march_compile": "nash_p",
+        "clock_ghz": 1.5,
+        "ddr_peak_gbps": 204.0,
+        "whole_chip_l2m_mb": 24.0,
+        "is_shared": False,
+        "workdir": "/map/oe-skill-test",
+    },
+    "10.64.32.232": {
+        "chip": "J6P",
+        "march_perf": "nash-p",
+        "march_compile": "nash_p",
+        "clock_ghz": 1.5,
+        "ddr_peak_gbps": 204.0,
+        "whole_chip_l2m_mb": 24.0,
+        "is_shared": False,
+        "workdir": "/map/oe-skill-test",
+    },
     "10.64.61.147": {
         "chip": "J6P",
         "march_perf": "nash-p",
@@ -96,11 +132,21 @@ def compute_tops_from_ghz(clock_ghz: float):
 
 
 def resolve_board_and_clock(board_ip: str, chip_arg: str, freq_hz: Optional[int] = None, probe_live: bool = False):
+    if board_ip == "auto":
+        if _board_pool is None:
+            die("--board auto requires companion bpu-hwperf-analyzer/scripts/board_pool.py")
+        statuses = _board_pool.probe_pool(chip=chip_arg.lower())
+        picked = _board_pool.rank_and_select(statuses, count=1, min_disk_gb=1.0)
+        if not picked:
+            die(f"--board auto could not find an idle healthy {chip_arg} board in the pool")
+        board_ip = picked[0]["board_ip"]
+        print(f"[board_pool] auto-selected {chip_arg} board: {board_ip} ({picked[0]['name']})")
+
     info = dict(BOARDS[board_ip]) if board_ip in BOARDS else None
     if info is None and _chip_specs is not None:
         bcfg = _chip_specs.resolve_board_config(board_ip)
         ck = bcfg["chip_key"].upper()
-        base = _chip_specs.CHIP_BASE_SPECS[bcfg["chip_key"]]
+        base = _chip_specs.BASE_CHIP_SPECS[bcfg["chip_key"]]
         info = {
             "chip": ck,
             "march_perf": base["march_perf"],
@@ -112,7 +158,8 @@ def resolve_board_and_clock(board_ip: str, chip_arg: str, freq_hz: Optional[int]
             "workdir": bcfg["workdir"],
         }
     if info is None:
-        die(f"--board must be one of {', '.join(sorted(BOARDS))} (or configured in ~/.horizon/.env.board)")
+        die(f"--board must be one of {', '.join(sorted(BOARDS))} (or 'auto' / configured in ~/.horizon/.env.board)")
+    info["board_ip"] = board_ip
     if chip_arg.upper() != info["chip"]:
         die(f"board {board_ip} is a {info['chip']}, not {chip_arg}")
 
@@ -233,6 +280,7 @@ def create(args):
     info = resolve_board_and_clock(
         args.board, args.chip, freq_hz=args.freq_hz, probe_live=args.probe_live_freq
     )
+    args.board = info["board_ip"]
 
     cores = parse_cores(args.cores)
     runner = os.path.abspath(os.path.expanduser(args.runner_dir))
@@ -542,7 +590,10 @@ def main():
                     help="allow selecting/loading an E1 recipe as warm-start seed (default: E0 only)")
     ap.add_argument("--allow-mock-seed", action="store_true", default=False,
                     help="offline test only: allow matching mock recipes inside --recipe-kb")
-    ap.add_argument("--board", help="10.64.61.147 / 10.68.6.101 / 10.64.61.25 (J6P) or 10.103.122.120 (S6P)")
+    ap.add_argument(
+        "--board",
+        help="10.64.32.229 / 10.64.32.115 / 10.64.32.232 / 10.64.61.147 / 10.68.6.101 / 10.64.61.25 (J6P), 10.103.122.120 (S6P), or 'auto'",
+    )
     ap.add_argument("--chip", help="J6P or S6P")
     ap.add_argument("--freq-hz", type=int, default=None, help="explicit BPU clock in Hz (e.g. 1650000000 for boosted J6P)")
     ap.add_argument("--probe-live-freq", action="store_true", help="query live BPU devfreq from --board over SSH")

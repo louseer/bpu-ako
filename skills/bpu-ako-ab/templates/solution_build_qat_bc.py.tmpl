@@ -81,6 +81,8 @@ def _has_active_equiv_stage(equiv_spec):
             "enable_concat_flatten",
             "enable_zero_keepalive_reassoc",
             "enable_f16_mul_roundtrip_elim",
+            "enable_token_2d_balance",
+            "enable_channel_pad_align",
             "allow_e1_commute",
             "allow_e1_rmsnorm_fusion",
             "allow_e1_mixed_out_fq",
@@ -89,13 +91,38 @@ def _has_active_equiv_stage(equiv_spec):
 
 
 def _build_clean_compile_env(opts):
-    """Scrub ambient HBDK_*/DEV_B30_*/DEV_ENABLE_*/DEV_DISABLE_*/MAX_LAYER_GROUP_SIZE from host
-    environment and inject ONLY whitelisted `opts['explicit_env']` (AKO v3.4 deterministic env)."""
-    scrub_prefixes = ("HBDK_", "DEV_B30_", "DEV_ENABLE_", "DEV_DISABLE_")
-    scrub_exact = {"MAX_LAYER_GROUP_SIZE"}
+    """Scrub ambient prefixed (`HBDK_*`/`DEV_B30_*`/`DEV_ENABLE_*`) AND bare compiler knobs
+    (`CODEGEN_*`, `MAX_SYNC_LAYERS`, `MIX_SOFTMAX_*`, etc. — AKO v3.5r2 R-04) from host
+    environment and inject ONLY whitelisted `opts['explicit_env']`."""
+    scrub_prefixes = ("HBDK_", "DEV_B30_", "DEV_B30P_", "DEV_B30G_", "DEV_ENABLE_", "DEV_DISABLE_")
+    scrub_exact = {
+        "ALLOW_ANY_TRANS_LAYOUT",
+        "CODEGEN_DP_LOG_DUMP",
+        "CODEGEN_ENABLE",
+        "CODEGEN_INFO_DUMP",
+        "CODEGEN_INFO_PATH",
+        "CODEGEN_KEEP_PARTIAL_SIZE",
+        "CODEGEN_MAX_TILING_NUM",
+        "COMPRESS_ENABLE",
+        "CORE_NUM",
+        "DEV_HBM_MERGE_BPU_ENTRY_CALLS",
+        "DEV_PRINT_UTIL",
+        "DEV_SPLITINFO_DUMP",
+        "DEV_SPLITINFO_PATH",
+        "ESTIMATION_ENABLE",
+        "MAX_LAYER_GROUP_SIZE",
+        "MAX_SYNC_LAYERS",
+        "MIX_SOFTMAX_DETECT",
+        "MIX_SOFTMAX_VAE_RATIO",
+        "MIX_SOFTMAX_VPU_RATIO",
+    }
+    preserved_exact = {"HBDK_PYTHON", "HBDK_PYTHONPATH"}
     child_env = {}
     scrubbed = []
     for k, v in os.environ.items():
+        if k in preserved_exact:
+            child_env[k] = v
+            continue
         if k in scrub_exact or any(k.startswith(p) for p in scrub_prefixes):
             scrubbed.append(k)
             continue

@@ -1,9 +1,14 @@
 #!/usr/bin/env bash
-# board_bench.sh: run one HBM safely on any of the 4 BPU boards in ~/.horizon/.env.board:
-#   - Dedicated J6P:      10.64.61.147 (/map/oe-skill-test)
-#   - Large-ION J6P:      10.68.6.101  (/userdata/oe-skill-test, >2 GiB models)
-#   - Shared Office J6P:  10.64.61.25  (/tmp, mandatory 120s idle guard)
-#   - Shared Office S6P:  10.103.122.120 (/tmp, mandatory 120s idle guard)
+# board_bench.sh: run one HBM safely on any of the BPU boards in ~/.horizon/.env.board & boards.json:
+#   - Dedicated J6P Matrix B (1G):  10.64.32.229 (/map/oe-skill-test, 2 GiB ION, 25G /map)
+#   - Dedicated J6P Matrix B (16G): 10.64.32.115 (/map/oe-skill-test, 16 GiB ION, >2 GiB HBM)
+#   - Dedicated J6P Matrix B:       10.64.32.232 (/map/oe-skill-test, 2 GiB ION, 25G /map)
+#   - Dedicated J6P:                10.64.61.147 (/map/oe-skill-test, 2 GiB ION)
+#   - Large-ION J6P (5G NIC):       10.68.6.101  (/userdata/oe-skill-test, 5.79 GiB ION)
+#   - Shared Office J6P:            10.64.61.25  (/tmp, 8 GiB ION, mandatory 120s idle guard)
+#   - Shared Office S6P:            10.103.122.120 (/tmp, 45 GiB ION, mandatory 120s idle guard)
+# Supports `--board auto` (with optional `--chip j6p|s6p` and `--min-ion-gb <G>`) to auto-select
+# an idle healthy board from the pool via `board_pool.py` (for new runs; keep same board for A/B!).
 #
 # Also queries live BPU clock frequency from /sys/devices/system/bpu/bpu*/devfreq/*/cur_freq
 # and writes structured `board_meta.json` into `--out` so higher-clock J6P variants and S6P
@@ -14,6 +19,9 @@ SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 BOARD=""; HBM=""; MODEL=""; CORES=""; INPUTS=""; RUNNER=""; OUT=""
 RUNS=5; HWPERF=1; TAG="bench"; SSH_USER=""; IDLE_WAIT=1800; IDLE_SPAN=""
 REMOTE_ROOT=""; KEEP_REMOTE=0; TIMING_N=22; FETCH_HWPERF=1
+AUTO_CHIP="j6p"; MIN_ION_GB="0"; LEASE_TTL=1800; LEASE_TOKEN=""
+CLAIMED_LOCAL_LEASE=0; REMOTE_LEASE_FILE="/tmp/.bpu_board_pool.lease"
+REMOTE_LEASE_CLAIMED=0; BOARD_DIR_CREATED=0; D=""
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 need() { [ -n "${!1:-}" ] || die "missing --$2"; }
@@ -21,6 +29,8 @@ need() { [ -n "${!1:-}" ] || die "missing --$2"; }
 while [ $# -gt 0 ]; do
   case "$1" in
     --board) BOARD=$2; shift 2;;
+    --chip) AUTO_CHIP=$2; shift 2;;
+    --min-ion-gb) MIN_ION_GB=$2; shift 2;;
     --hbm) HBM=$2; shift 2;;
     --model) MODEL=$2; shift 2;;
     --cores) CORES=$2; shift 2;;
@@ -37,7 +47,8 @@ while [ $# -gt 0 ]; do
     --timing-n) TIMING_N=$2; shift 2;;
     --keep-remote) KEEP_REMOTE=$2; shift 2;;
     --fetch-hwperf) FETCH_HWPERF=$2; shift 2;;
-    -h|--help) sed -n '2,12p' "$0"; exit 0;;
+    --lease-ttl) LEASE_TTL=$2; shift 2;;
+    -h|--help) sed -n '2,16p' "$0"; exit 0;;
     *) die "unknown argument $1";;
   esac
 done
@@ -50,6 +61,48 @@ need INPUTS inputs; need RUNNER runner-dir; need OUT out
 case "$MODEL$CORES" in *[!A-Za-z0-9_,.-]*) die "model/cores contain unexpected characters";; esac
 mkdir -p "$OUT"
 
+SSH_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=15 -o ConnectTimeout=10)
+rssh() { ssh "${SSH_OPTS[@]}" "$SSH_USER@$BOARD" "$@"; }
+rscp() { scp "${SSH_OPTS[@]}" "$@"; }
+
+cleanup_on_exit() {
+  local rc=$?
+  set +e
+  if [ "$BOARD_DIR_CREATED" = "1" ] && [ -n "${D:-}" ] && [ -n "${BOARD:-}" ] && [ -n "${SSH_USER:-}" ]; then
+    ssh "${SSH_OPTS[@]}" "$SSH_USER@$BOARD" "touch '$D/.stopmon'" >/dev/null 2>&1 || true
+    if [ "$KEEP_REMOTE" = "0" ]; then
+      ssh "${SSH_OPTS[@]}" "$SSH_USER@$BOARD" "case '$D' in /tmp/*_bpu_*_*|/map/*/*_bpu_*_*|/userdata/*/*_bpu_*_*) [ -d '$D' ] && find '$D' -mindepth 1 -delete && rmdir '$D';; esac" >/dev/null 2>&1 || true
+    fi
+  fi
+  if [ "$REMOTE_LEASE_CLAIMED" = "1" ] && [ -n "${LEASE_TOKEN:-}" ] && [ -n "${BOARD:-}" ] && [ -n "${SSH_USER:-}" ]; then
+    ssh "${SSH_OPTS[@]}" "$SSH_USER@$BOARD" "if [ -f '$REMOTE_LEASE_FILE' ] && grep -qx 'token=$LEASE_TOKEN' '$REMOTE_LEASE_FILE' 2>/dev/null; then rm -f '$REMOTE_LEASE_FILE'; fi" >/dev/null 2>&1 || true
+  fi
+  if [ "$CLAIMED_LOCAL_LEASE" = "1" ] && [ -n "${BOARD:-}" ]; then
+    python3 -I "$SCRIPT_DIR/board_pool.py" release --board "$BOARD" --token "$LEASE_TOKEN" >/dev/null 2>&1 || true
+  fi
+  exit "$rc"
+}
+trap cleanup_on_exit EXIT INT TERM
+
+if [ "$BOARD" = "auto" ]; then
+  if [ "$MIN_ION_GB" = "0" ]; then
+    # Estimate required ION carveout conservatively (~2.5x HBM file size, floored at 0.5 GiB)
+    MIN_ION_GB=$(python3 -I - "$HBM" <<'PY'
+import os, sys
+sz_gb = os.path.getsize(sys.argv[1]) / float(1024 ** 3)
+print(f"{max(0.5, round(sz_gb * 2.5, 2))}")
+PY
+)
+  fi
+  LEASE_TOKEN="bench_$$_$(date +%s)"
+  BOARD=$(python3 -I "$SCRIPT_DIR/board_pool.py" pick \
+    --chip "$AUTO_CHIP" --min-ion-gb "$MIN_ION_GB" --min-disk-gb 2.0 \
+    --claim-ttl "$LEASE_TTL" --lease-token "$LEASE_TOKEN" --holder "${USER:-user}@${HOSTNAME:-host}:$$") \
+    || die "board_pool.py auto-pick failed for chip=$AUTO_CHIP min_ion_gb=$MIN_ION_GB"
+  CLAIMED_LOCAL_LEASE=1
+  echo "auto-selected board=$BOARD (chip=$AUTO_CHIP min_ion_gb=$MIN_ION_GB lease_token=$LEASE_TOKEN ttl=${LEASE_TTL}s)"
+fi
+
 # Resolve board defaults from ~/.horizon/.env.board via chip_specs.py
 CHIP_KEY="j6p"; BOARD_SSH_USER="root"; BOARD_IS_SHARED="1"; BOARD_IDLE_SPAN="120"; BOARD_BASE_WORKDIR="/tmp"; MARCH_PERF="nash-p"
 if EXPORTS=$(python3 -I "$SCRIPT_DIR/chip_specs.py" --board "$BOARD" --shell-exports 2>/dev/null); then
@@ -58,10 +111,6 @@ fi
 [ -n "$SSH_USER" ] || SSH_USER="$BOARD_SSH_USER"
 [ -n "$IDLE_SPAN" ] || IDLE_SPAN="$BOARD_IDLE_SPAN"
 [ -n "$REMOTE_ROOT" ] || REMOTE_ROOT="$BOARD_BASE_WORKDIR"
-
-SSH_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=15 -o ConnectTimeout=10)
-rssh() { ssh "${SSH_OPTS[@]}" "$SSH_USER@$BOARD" "$@"; }
-rscp() { scp "${SSH_OPTS[@]}" "$@"; }
 
 rssh true || die "cannot ssh to $SSH_USER@$BOARD (key auth required)"
 
@@ -101,8 +150,10 @@ FREE_KB=$(rssh "df -k '$REMOTE_ROOT' | awk 'NR==2{print \$4}'")
 echo "board $REMOTE_ROOT free ${FREE_KB} KB, required ${NEED_KB} KB"
 
 rssh "mkdir -p '$D/rt' '$D/model/in' '$D/logs'" || die "mkdir $D on board failed"
+BOARD_DIR_CREATED=1
 
 # ---------------------------------------------------------------- remote helper scripts
+# Unified BPU-active process detection regex (matches board_pool.py; excludes zombie & non-BPU python daemons)
 rssh "cat > '$D/idle_once.sh'" <<'EOS'
 #!/bin/sh
 busy=""; us=""
@@ -112,8 +163,12 @@ for i in 0 1 2 3; do b=/sys/devices/system/bpu/bpu$i
   us="$us bpu$i[${u% }]"
   for pr in $u; do [ "${pr#*:}" = "0" ] || busy="$busy bpu$i.pid${pr%%:*}.ratio=${pr#*:}"; done
 done
-p=$(ps -eo pid,args 2>/dev/null | grep -E 'hbrt4|hrt_model|run-model|model_exec|ucp|dnn_|python' \
-    | grep -v -E 'grep|hobot-log|hrut_remoteproc|unattended-upgrade|fail2ban|networkd-dispatcher|^ *[0-9]+ \[' | head -3 | cut -c1-120 | tr '\n' ';')
+p=$(ps -eo pid,stat,args 2>/dev/null \
+    | awk '$2 !~ /^Z/' \
+    | sed -E 's/^ *([0-9]+) +[^ ]+ +/\1 /' \
+    | grep -E 'hbrt4|hrt_model|run-model|model_exec|hbm_rpc_service|hbm_infer|simple_demo_request|ucp|dnn_|hbdk4\.|bpu_bench' \
+    | grep -v -E 'grep|hobot-log|hrut_remoteproc|unattended-upgrade|fail2ban|networkd-dispatcher|j6p_openai_server|^ *[0-9]+ \[[A-Za-z0-9_./:-]+\]' \
+    | head -3 | cut -c1-120 | tr '\n' ';')
 [ -n "$p" ] && busy="$busy procs=[$p]"
 if [ -z "$busy" ]; then echo "IDLE $(date +%T) users=$us"; else echo "BUSY $(date +%T)$busy users=$us"; fi
 EOS
@@ -137,8 +192,11 @@ while [ -d "$D" ] && [ ! -f "$D/.stopmon" ]; do
     done
     echo "$t $ph bpu$i $(cat $b/ratio 2>/dev/null) [$tags ]"
   done
-  ps -eo pid,args 2>/dev/null | grep -E 'hbrt4|hrt_model|run-model|model_exec|ucp|dnn_|python' \
-    | grep -v -E 'grep|hobot-log|hrut_remoteproc|unattended-upgrade|fail2ban|networkd-dispatcher|^ *[0-9]+ \[' \
+  ps -eo pid,stat,args 2>/dev/null \
+    | awk '$2 !~ /^Z/' \
+    | sed -E 's/^ *([0-9]+) +[^ ]+ +/\1 /' \
+    | grep -E 'hbrt4|hrt_model|run-model|model_exec|hbm_rpc_service|hbm_infer|simple_demo_request|ucp|dnn_|hbdk4\.|bpu_bench' \
+    | grep -v -E 'grep|hobot-log|hrut_remoteproc|unattended-upgrade|fail2ban|networkd-dispatcher|j6p_openai_server|^ *[0-9]+ \[[A-Za-z0-9_./:-]+\]' \
     | grep -v "$D" | head -2 | sed "s/^/$t $ph FOREIGN_PROC /"
   sleep 0.5
 done >> "$D/logs/mon.txt" 2>&1
@@ -215,6 +273,11 @@ while :; do
   sleep 9
 done
 
+# ---------------------------------------------------------------- claim cross-host board soft-lease after idle confirmed
+[ -n "$LEASE_TOKEN" ] || LEASE_TOKEN="bench_$$_$(date +%s)"
+LEASE_HOLDER="${USER:-user}@$(hostname -s 2>/dev/null || echo host):$$"
+rssh "now=\$(date +%s); exp=\$((now + ${LEASE_TTL})); printf 'token=%s\nholder=%s\ncreated_at=%s\nexpires_at=%s\nworkdir=%s\n' '$LEASE_TOKEN' '$LEASE_HOLDER' \"\$now\" \"\$exp\" '$D' > '$REMOTE_LEASE_FILE'" >/dev/null 2>&1 && REMOTE_LEASE_CLAIMED=1 || true
+
 # ---------------------------------------------------------------- capture live board_meta.json (dynamic BPU clock)
 FREQ_RAW=$(rssh '
   f0=$(cat /sys/devices/system/bpu/bpu0/devfreq/*/cur_freq 2>/dev/null | head -1)
@@ -262,7 +325,6 @@ rssh "chmod +x '$D'/*.sh '$D/rt/hbrt4-run-model-nash'"
 
 rssh "nohup sh '$D/mon.sh' '$D' </dev/null >/dev/null 2>&1 & echo \$! > '$D/.monpid'"
 sleep 1
-trap 'rssh "touch \"$D/.stopmon\"" 2>/dev/null || true' EXIT
 
 SUMMARY="$OUT/runs.tsv"
 printf "mode\trc\twall_ms\tverdict\tforeign_active\tforeign_proc\tkw4\n" > "$SUMMARY"

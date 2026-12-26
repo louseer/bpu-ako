@@ -1,13 +1,26 @@
 # BPU 开发板清单、物理规格与板端动态频率口径
 
-## 1. 四块开发板纳管清单（`~/.horizon/.env.board`）
+## 1. 七块开发板纳管清单（`~/.horizon/.env.board` + `~/.horizon/boards.json`）
 
-| 板卡角色 | IP | 芯片 / March | 工作目录 | 空闲检查 (`IDLE_SPAN`) | 适用场景与 ION 限制 |
+| 板卡角色 / 名称 | IP | 芯片 / March | 工作目录 | 空闲检查 (`IDLE_SPAN`) | ION carveout / 网口 / 适用场景 |
 |---|---|---|---|---|---|
-| 专属 J6P 开发板 | `10.64.61.147` | J6P (`nash-p`) | `/map/oe-skill-test` | `10 s` | 日常快速评测，单次 ION 约 2 GiB 上限 |
-| 大内存专属 J6P 板 | `10.68.6.101` | J6P (`nash-p`) | `/userdata/oe-skill-test` | `10 s` | `> 2 GiB` 大模型（LLM / VLM / 42 GB 可用磁盘） |
-| 办公室共用 J6P 板 | `10.64.61.25` | J6P (`nash-p`) | `/tmp` | **强制 `120 s`** | 多人共用，跑前 120s 全核 0 占用检查 + 跑中 `0.5s` 异己进程守卫 |
-| 办公室共用 S6P 板 | `10.103.122.120` | S6P (`nash-starry-p`) | `/tmp` | **强制 `120 s`** | 多人共用，S6P 1.8 GHz / 12 MiB L2M / 273 GB/s DDR 评测 |
+| 专属 J6P Matrix B（`j6p-32-229`） | `10.64.32.229` | J6P (`nash-p`) | `/map/oe-skill-test` | `10 s` | **常规模型（`<2 GiB`）首选**；2 GiB ION、千兆网口、25G `/map`、`BPULib 2.2.20` / FW `1.1.35` / UCP `3.18.2` |
+| 超大内存 J6P Matrix B（`j6p-32-115`） | `10.64.32.115` | J6P (`nash-p`) | `/map/oe-skill-test` | `10 s` | **超大模型（`>2 GiB` HBM）首选**；**16 GiB ION**、25G `/map`、`BPULib 2.2.20` / FW `1.1.35` / UCP `3.18.1`（100M 网口） |
+| 专属 J6P Matrix B（`j6p-32-232`） | `10.64.32.232` | J6P (`nash-p`) | `/map/oe-skill-test` | `10 s` | 常规模型并行池成员；2 GiB ION、25G `/map`、`BPULib 2.2.20` / FW `1.1.35`（100M 网口，走 `board_bench.sh` 上传同源 runner） |
+| 大内存 J6P（`j6p-6-101`） | `10.68.6.101` | J6P (`nash-p`) | `/userdata/oe-skill-test` | `10 s` | `5.79 GiB` ION、**5000 Mb/s 网口**；`BPULib 2.2.14` / FW `1.1.26`（当前常驻多人 `hbm_rpc_service`、`/userdata` 较满） |
+| 专属 J6P（`j6p-61-147`） | `10.64.61.147` | J6P (`nash-p`) | `/map/oe-skill-test` | `10 s` | 2 GiB ION、千兆网口、`BPULib 2.2.11`（旧镜像，历史同板对照） |
+| 办公室共用 J6P（`j6p-61-25`） | `10.64.61.25` | J6P (`nash-p`) | `/tmp` | **强制 `120 s`** | 8 GiB ION、多人共用，跑前 120s 全核 0 占用检查 + 跑中 `0.5s` 异己进程守卫 |
+| 办公室共用 S6P（`s6p-122-120`） | `10.103.122.120` | S6P (`nash-starry-p`) | `/tmp` | **强制 `120 s`** | 45 GiB ION、2.5G 网口，S6P 1.8 GHz / 12 MiB L2M / 273 GB/s DDR 评测 |
+
+### 多板动态调度与加固机制（`scripts/board_pool.py` + `scripts/board_bench.sh`）
+- **同板 A/B 红线**：同一模型/优化实验的 Baseline 与 Candidate 必须锁定在同一块板上做 A/B 验收（不同载板与 `BPULib`/FW 不可跨板直接比绝对时延）。
+- **排序优先级与健康门禁**：
+  - 自动淘汰不可达、忙碌/已被租约占用、ION 不足、workdir 剩余空间不足、`/` 根分区剩余 `<0.5 GiB`（防止内存盘打满）或最高温度 `>85°C` 的节点；
+  - 常规模型（`--min-ion-gb <= 2.0`）严格按 `BOARD_POOL_*` / `priority` 优先新 Matrix B（`10.64.32.229` → `.115` → `.232` → `.101` → `.147` → 共享板）；大模型（`>2.0 GiB`）优先剩余 ION 最大（`10.64.32.115` 16G → `10.68.6.101` 5.79G）；
+  - 可用 `--prefer <ip>` 临时覆写默认偏好。
+- **双层软租约防并发抢板**：`board_bench.sh --board auto` 启动时自动通过 `board_pool.py pick --claim-ttl <sec>` 原子写入本机租约（`~/.horizon/board_leases/<ip>.lease.json`），并在空闲守卫通过后于板端写带 TTL 的 `/tmp/.bpu_board_pool.lease` 跨宿主机防撞；脚本通过 `trap EXIT INT TERM` 自动停 `mon.sh`、清理本次隔离目录并释放双层租约。
+- **统一空闲检测口径**：`board_pool.py` 与 `board_bench.sh`（`idle_once.sh` / `mon.sh`）共享同一套 BPU 进程匹配正则并过滤僵尸进程（`stat ~ ^Z`），不再因无关常驻 `python` HTTP 脚本（如 `10.64.61.147` 上的 `j6p_openai_server.py`）误判 BUSY。
+- **常用命令**：`board_pool.py status --chip j6p`（含 `ROOT_FREE` 与 `LEASED` 状态）、`board_pool.py pick --chip j6p [--min-ion-gb G] [--count N] [--claim-ttl 1800]`、`board_pool.py release --board <ip>`、`board_pool.py export-agent-opt --chip j6p --only-healthy`。
 
 ### 共用板红线规则
 1. **严禁使用** `RemoteBPU`、`Hbm.feed(remote_ip=...)`、`Graph.perf(remote_ip=...)`，这些接口会抢全局锁并误删 `/tmp/verifier_*`。

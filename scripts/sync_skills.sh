@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # sync_skills.sh — Bidirectional sync & SHA-256 verification between this Git repo,
-# local ~/.claude/skills/, and remote development hosts (dev5090-034, rtx5090).
+# local ~/.claude/skills/, and remote development hosts (dev5090-034, bd4090, rtx5090).
 #
 # Usage:
 #   scripts/sync_skills.sh status                  # Compare repo vs ~/.claude/skills/ (tree SHA-256)
 #   scripts/sync_skills.sh pull                    # Pull ~/.claude/skills/<ako> -> repo/skills/
 #   scripts/sync_skills.sh deploy-local            # Deploy repo/skills/ -> ~/.claude/skills/
 #   scripts/sync_skills.sh deploy-remote [hosts..] # Deploy repo/skills/ -> remote ~/.claude/skills/
-#                                                  # (default hosts: dev5090-034 rtx5090)
+#                                                  # (default hosts: dev5090-034 bd4090 rtx5090)
 #   scripts/sync_skills.sh test                    # Run all offline unit tests inside repo/skills/
 
 set -euo pipefail
@@ -20,7 +20,7 @@ AKO_SKILLS=(
   "bpu-qat-bc-hpc-opt"
   "bpu-hwperf-analyzer"
 )
-DEFAULT_REMOTE_HOSTS=("dev5090-034" "rtx5090")
+DEFAULT_REMOTE_HOSTS=("dev5090-034" "bd4090" "rtx5090")
 
 tree_sha() {
   local dir="$1"
@@ -113,17 +113,28 @@ cmd_deploy_remote() {
       local src="$REPO_ROOT/skills/$s"
       local expected_sha
       expected_sha="$(tree_sha "$src")"
-      local remote_sha
+      local remote_sha=""
+      local attempt
       # Use pure base64+tarfile via `python3 -c` over `ssh -T` (no `&&` or `>` in remote cmd)
       # so Jumpserver/bastion gateways like blj.horizon.cc never drop binary streams or chained commands.
-      remote_sha="$(
-        COPYFILE_DISABLE=1 tar -C "$REPO_ROOT/skills" \
-          --exclude='__pycache__' --exclude='*.pyc' --exclude='.DS_Store' --exclude='*.bak*' --exclude='._*' \
-          -czf - "$s" \
-        | base64 \
-        | ssh -T "$host" "python3 -c 'import base64, hashlib, io, os, shutil, sys, tarfile; raw = base64.b64decode(sys.stdin.read()); base = os.path.expanduser(\"~/.claude/skills\"); target = os.path.join(base, \"$s\"); os.makedirs(base, exist_ok=True); shutil.rmtree(target, ignore_errors=True); tf = tarfile.open(fileobj=io.BytesIO(raw), mode=\"r:gz\"); tf.extractall(base); h = hashlib.sha256(); [h.update(f\"{os.path.relpath(os.path.join(dp, fn), target).replace(os.sep, chr(47))}:{hashlib.sha256(open(os.path.join(dp, fn), chr(114)+chr(98)).read()).hexdigest()}\\n\".encode()) for dp, dns, fns in os.walk(target) for _ in [dns.__setitem__(slice(None), sorted(d for d in dns if d != \"__pycache__\"))] for fn in sorted(fns) if not (fn.endswith(\".pyc\") or fn == \".DS_Store\" or \".bak\" in fn or fn.startswith(\"._\"))]; print(h.hexdigest())'"
-      )"
-      remote_sha="$(printf '%s' "$remote_sha" | tr -d '\r\n' | tail -n 1)"
+      # Retry up to 3 times with short backoff to absorb transient bastion handshake throttling.
+      for attempt in 1 2 3; do
+        if remote_sha="$(
+          COPYFILE_DISABLE=1 tar -C "$REPO_ROOT/skills" \
+            --exclude='__pycache__' --exclude='*.pyc' --exclude='.DS_Store' --exclude='*.bak*' --exclude='._*' \
+            -czf - "$s" \
+          | base64 \
+          | ssh -T "$host" "python3 -c 'import base64, hashlib, io, os, shutil, sys, tarfile; raw = base64.b64decode(sys.stdin.read()); base = os.path.expanduser(\"~/.claude/skills\"); target = os.path.join(base, \"$s\"); os.makedirs(base, exist_ok=True); shutil.rmtree(target, ignore_errors=True); tf = tarfile.open(fileobj=io.BytesIO(raw), mode=\"r:gz\"); tf.extractall(base); h = hashlib.sha256(); [h.update(f\"{os.path.relpath(os.path.join(dp, fn), target).replace(os.sep, chr(47))}:{hashlib.sha256(open(os.path.join(dp, fn), chr(114)+chr(98)).read()).hexdigest()}\\n\".encode()) for dp, dns, fns in os.walk(target) for _ in [dns.__setitem__(slice(None), sorted(d for d in dns if d != \"__pycache__\"))] for fn in sorted(fns) if not (fn.endswith(\".pyc\") or fn == \".DS_Store\" or \".bak\" in fn or fn.startswith(\"._\"))]; print(h.hexdigest())'"
+        )"; then
+          remote_sha="$(printf '%s' "$remote_sha" | tr -d '\r\n' | tail -n 1)"
+          if [ "$expected_sha" = "$remote_sha" ]; then
+            break
+          fi
+        fi
+        if [ "$attempt" -lt 3 ]; then
+          echo "  [retry $attempt/3] transient SSH/SHA issue on $host/$s, retrying..." >&2
+        fi
+      done
       if [ "$expected_sha" != "$remote_sha" ]; then
         echo "ERROR: SHA mismatch on $host/$s (expected ${expected_sha:0:12}, got ${remote_sha:0:12})" >&2
         exit 1

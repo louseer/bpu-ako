@@ -31,6 +31,7 @@ for _p in (HERE, HTML_DIR):
 import build_unified_html  # noqa: E402
 import chip_specs  # noqa: E402
 import extract_mem_occupancy as emo  # noqa: E402
+import mac_efficiency_waterfall as mew  # noqa: E402
 import parse_hwperf_inputs as phi  # noqa: E402
 
 
@@ -182,11 +183,17 @@ def analyze_one_variant(
             degrade_reason = f"条件分支/MoE 动态指令非 1:1 对齐，已自动降级 L1 ({exc})"
             print(f"[{label}] [AUTO-DEGRADE -> L1] {degrade_reason}", file=sys.stderr)
 
+    mac_wf = mew.analyze_mac_waterfall(l1_payload, l2_payload)
+    wf_out = os.path.join(out_dir, f"mac_waterfall_{label}.json")
+    with open(wf_out, "w", encoding="utf-8") as fh:
+        json.dump(mac_wf, fh, separators=(",", ":"), ensure_ascii=False)
+
     bundle = {
         "key": label,
         "display": display,
         "l1": l1_payload,
         "l2": l2_payload,
+        "mac_waterfall": mac_wf,
         "degrade_reason": degrade_reason,
     }
     bundle_out = os.path.join(out_dir, f"bundle_{label}.json")

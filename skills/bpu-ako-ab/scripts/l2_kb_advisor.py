@@ -485,6 +485,12 @@ def filter_steps_with_l2_guards(
                     "card_id": "tier_gate",
                     "message": f"[E0 Tier Gate] {tv['env']}={tv['value']}: {tv['reason']}",
                 })
+            elif tv["severity"] == "HARD_BLOCK":
+                hard_hits.append({
+                    "rule_id": f"preset_block_{tv['env'].lower()}",
+                    "card_id": "static_preset",
+                    "message": f"[Preset Hard Block] {tv['env']}={tv['value']}: {tv['reason']}",
+                })
 
         for rule in guard_rules:
             rkind = rule.get("kind")

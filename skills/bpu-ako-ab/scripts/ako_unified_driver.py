@@ -1548,6 +1548,8 @@ def cmd_triage(args: argparse.Namespace) -> None:
         cmd.extend(["--decoded-json", args.decoded_json])
     if args.occ_json:
         cmd.extend(["--occ-json", args.occ_json])
+    if getattr(args, "mac_waterfall", None):
+        cmd.extend(["--mac-waterfall", args.mac_waterfall])
     if getattr(args, "kb", None):
         cmd.extend(["--kb", args.kb])
     if getattr(args, "family", None):
@@ -1913,6 +1915,7 @@ def main() -> None:
     p_tri.add_argument("--prof-json", default=None)
     p_tri.add_argument("--decoded-json", default=None)
     p_tri.add_argument("--occ-json", default=None)
+    p_tri.add_argument("--mac-waterfall", default=None, help="Optional mac_waterfall_<label>.json from bpu-hwperf-analyzer")
     p_tri.add_argument("--round", type=int, default=1)
     p_tri.add_argument("--kb", default=None, help="Optional global KB path for Layer-2 knowledge card retrieval")
     p_tri.add_argument("--family", default=None, help="Optional explicit KB family (e.g. dt_family, transformer_sdpa, bev_warp)")
@@ -1950,7 +1953,7 @@ def main() -> None:
     )
     p_plan.add_argument(
         "--compiler-presets",
-        choices=("auto", "b1", "b1+b2", "b1+b2+b3", "none"),
+        choices=("auto", "b1", "b1+b2", "b1+b2+b3", "large-lg", "multicore", "none"),
         default="auto",
         help="Compiler explicit_env preset tier (default: 'auto' = B1 + B2 + signal-gated B3)",
     )
@@ -2161,6 +2164,81 @@ def main() -> None:
     p_portal.add_argument("--apply-actions", default=None, help="Apply exported kb_review_actions_*.json (reviews & draft cards) before rebuilding")
     p_portal.add_argument("--no-mirror", action="store_true", default=False, help="Skip refreshing configured container mirror")
     p_portal.set_defaults(func=cmd_kb_portal)
+
+    def _cmd_deep_explore(a: argparse.Namespace) -> None:
+        from deep_explore.runner import DeepExploreConfig, DeepExploreRunner
+        import build_deep_explore_report as _bder
+
+        cfg = DeepExploreConfig(
+            workspace=a.workspace,
+            budget_hours=float(a.budget_hours),
+            max_trials=int(a.max_trials),
+            target_mac_pct=float(a.target_mac_pct),
+            plateau_waves=int(a.plateau_waves),
+            chip=str(a.chip),
+            core_num=int(a.core_num),
+            allow_shared_boards=bool(a.allow_shared_boards),
+            enable_e1_stage=bool(a.enable_e1_stage),
+            compile_jobs=int(a.jobs),
+        )
+        summary = DeepExploreRunner(config=cfg).run()
+        out_html = a.out_html or os.path.join(os.path.abspath(a.workspace), "reports", "deep_explore_dashboard.html")
+        _bder.generate_deep_explore_html(
+            db_path=summary["db_path"],
+            out_html=out_html,
+            title=f"{os.path.basename(os.path.abspath(a.workspace))} · AKO v3.5 Deep-Explore",
+            oe_bucket_dir=a.oe_bucket_dir,
+        )
+
+    p_deep = sub.add_parser(
+        "deep-explore",
+        help="AKO v3.5r2: Long-running autonomous multi-stage optimization engine (SQLite WAL + 4D Pareto + UCB1 + LOO)",
+    )
+    p_deep.add_argument("--workspace", default=".")
+    p_deep.add_argument("--budget-hours", type=float, default=2.0)
+    p_deep.add_argument("--max-trials", type=int, default=40)
+    p_deep.add_argument("--target-mac-pct", type=float, default=55.0)
+    p_deep.add_argument("--plateau-waves", type=int, default=3)
+    p_deep.add_argument("--chip", default="j6p")
+    p_deep.add_argument("--core-num", type=int, default=1)
+    p_deep.add_argument("--allow-shared-boards", action="store_true", default=False)
+    p_deep.add_argument("--enable-e1-stage", action="store_true", default=False)
+    p_deep.add_argument("--jobs", type=int, default=16)
+    p_deep.add_argument("--out-html", default=None)
+    p_deep.add_argument("--oe-bucket-dir", default=None)
+    p_deep.set_defaults(func=_cmd_deep_explore)
+
+    def _cmd_hotspot_slice(a: argparse.Namespace) -> None:
+        import hotspot_slice_loop as _hsl
+
+        argv_s = ["--mac-waterfall", a.mac_waterfall, "--out-json", a.out_json, "--top-k", str(a.top_k)]
+        if a.mac_shaped_prefixes:
+            argv_s.extend(["--mac-shaped-prefixes", a.mac_shaped_prefixes])
+        _hsl.main(argv_s)
+
+    p_hsl = sub.add_parser(
+        "hotspot-slice-loop",
+        help="AKO v3.5r2 Phase 3A: Plan/verify hotspot subgraph slices with R-11 single-region warm-cache gate",
+    )
+    p_hsl.add_argument("--mac-waterfall", required=True)
+    p_hsl.add_argument("--out-json", required=True)
+    p_hsl.add_argument("--mac-shaped-prefixes", default=None)
+    p_hsl.add_argument("--top-k", type=int, default=5)
+    p_hsl.set_defaults(func=_cmd_hotspot_slice)
+
+    def _cmd_pkg_gaps(a: argparse.Namespace) -> None:
+        import compiler_gap_packager as _cgp
+
+        _cgp.main(["--mac-waterfall", a.mac_waterfall, "--out-dir", a.out_dir, "--model-name", a.model_name])
+
+    p_gap = sub.add_parser(
+        "package-compiler-gaps",
+        help="AKO v3.5r2 Phase 3B: Generate unticked feature-flow spec.md drafts from detected compiler gaps",
+    )
+    p_gap.add_argument("--mac-waterfall", required=True)
+    p_gap.add_argument("--out-dir", required=True)
+    p_gap.add_argument("--model-name", default="model")
+    p_gap.set_defaults(func=_cmd_pkg_gaps)
 
     args = ap.parse_args()
     args.func(args)

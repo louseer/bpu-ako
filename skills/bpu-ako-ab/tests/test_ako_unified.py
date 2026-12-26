@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit and integration tests for unified bpu-ako-ab (4 boards, dynamic clock, qat_bc + pytorch)."""
+"""Unit and integration tests for unified bpu-ako-ab (7 boards, dynamic clock, qat_bc + pytorch)."""
 import json
 import os
 import subprocess
@@ -23,6 +23,9 @@ class TestAkoUnifiedBackends(unittest.TestCase):
         import init_workspace as iw
 
         for ip, expected_chip in (
+            ("10.64.32.229", "J6P"),
+            ("10.64.32.115", "J6P"),
+            ("10.64.32.232", "J6P"),
             ("10.64.61.147", "J6P"),
             ("10.68.6.101", "J6P"),
             ("10.64.61.25", "J6P"),
@@ -30,6 +33,7 @@ class TestAkoUnifiedBackends(unittest.TestCase):
         ):
             info = iw.resolve_board_and_clock(ip, expected_chip)
             self.assertEqual(info["chip"], expected_chip)
+            self.assertEqual(info["board_ip"], ip)
 
         # Boosted J6P @ 1.65 GHz -> 54.1 TOPS per core
         boost = iw.resolve_board_and_clock("10.64.61.147", "J6P", freq_hz=1_650_000_000)

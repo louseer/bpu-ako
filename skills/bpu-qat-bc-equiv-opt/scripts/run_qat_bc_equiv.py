@@ -92,12 +92,14 @@ def cmd_scan(args: argparse.Namespace) -> None:
         scan_global_cse,
     )
     from equiv_passes_fusion import scan_fusion_and_commutation
+    from equiv_passes_mac_shaping import scan_mac_shaping_opportunities
 
     mod = load(args.bc)
     assert_pre_convert_qat_bc(mod)
     ops_before = _count_live_ops(mod)
     cse_info = scan_global_cse(mod)
     bev_raw = scan_bev_patterns(mod)
+    mac_shape_raw = scan_mac_shaping_opportunities(mod)
     fuse_raw = scan_fusion_and_commutation(
         mod,
         max_conv_out_channels=args.max_conv_out_channels,
@@ -132,6 +134,7 @@ def cmd_scan(args: argparse.Namespace) -> None:
         "e_redund": redund_sim,
         "e_bev_patterns": bev_raw,
         "e_bev_patterns_sim": bev_sim,
+        "e_mac_shaping": mac_shape_raw,
         "e_fuse_before_cse": fuse_raw,
         "e_fuse_unlocked_after_cse": fuse_after_cse,
         "e_fuse_unlocked_if_qkv_norm_isolated": {
@@ -194,7 +197,9 @@ def cmd_apply(args: argparse.Namespace) -> None:
     )
 
     spec: Dict[str, Any] = {}
-    if args.spec and os.path.isfile(args.spec):
+    if args.spec:
+        if not os.path.isfile(args.spec):
+            raise FileNotFoundError(f"Equivalence spec file not found: {args.spec}")
         with open(args.spec, "r", encoding="utf-8") as fh:
             spec = json.load(fh)
 
@@ -207,6 +212,8 @@ def cmd_apply(args: argparse.Namespace) -> None:
     enable_cat_flat = bool(getattr(args, "enable_concat_flatten", False) or spec.get("enable_concat_flatten", False))
     enable_keepalive = bool(getattr(args, "enable_zero_keepalive_reassoc", False) or spec.get("enable_zero_keepalive_reassoc", False))
     enable_f16_mul_rt = bool(getattr(args, "enable_f16_mul_roundtrip_elim", False) or spec.get("enable_f16_mul_roundtrip_elim", False))
+    enable_tok_2d = bool(getattr(args, "enable_token_2d_balance", False) or spec.get("enable_token_2d_balance", False))
+    enable_ch_pad = bool(getattr(args, "enable_channel_pad_align", False) or spec.get("enable_channel_pad_align", False))
     allow_e1_commute = bool(args.allow_e1 or args.allow_e1_commute or spec.get("allow_e1_commute", False))
     allow_e1_rmsnorm = bool(args.allow_e1_rmsnorm or spec.get("allow_e1_rmsnorm_fusion", False))
     allow_e1_mixed_fq = bool(args.allow_e1_mixed_out_fq or spec.get("allow_e1_mixed_out_fq", False))
@@ -232,7 +239,10 @@ def cmd_apply(args: argparse.Namespace) -> None:
 
     # 1. Optional model-specific pre-convert QAT `.bc` hook (`solution/bc_patch.py`)
     patch_py = args.patch_py or spec.get("patch_py")
-    if patch_py and os.path.isfile(patch_py) and bool(spec.get("enable_bc_patch", True)):
+    enable_patch = bool(spec.get("enable_bc_patch", True))
+    if patch_py and enable_patch and not os.path.isfile(patch_py):
+        raise FileNotFoundError(f"Configured bc_patch hook file not found: {patch_py}")
+    if patch_py and os.path.isfile(patch_py) and enable_patch:
         patch_fn = _load_patch_callable(patch_py)
         patch_stats = patch_fn(mod, spec)
         assert_pre_convert_qat_bc(mod)
@@ -250,6 +260,27 @@ def cmd_apply(args: argparse.Namespace) -> None:
             enable_zero_keepalive_reassoc=enable_keepalive,
             enable_f16_mul_roundtrip_elim=False,
         )
+
+    # 1.6. Optional Phase 3A MAC Geometry Shaping (`E-TOKEN-2D-BALANCE` & `E-CHANNEL-PAD-ALIGN`, R-05/R-06)
+    if enable_tok_2d or enable_ch_pad:
+        from equiv_passes_mac_shaping import apply_mac_shaping, write_mac_shaped_prefixes
+
+        ms_allow, ms_deny = _resolve_pass_prefix_filters(spec, "e_mac_shaping")
+        ms_res = apply_mac_shaping(
+            mod,
+            enable_token_2d_balance=enable_tok_2d,
+            enable_channel_pad_align=enable_ch_pad,
+            allow_mod_prefixes=ms_allow,
+            deny_mod_prefixes=ms_deny,
+        )
+        # R-06 Integrity: ONLY persist `mac_shaped_prefixes.json` from verified IR rewrites!
+        applied_tok_pfxs: List[str] = list(ms_res["applied_token_prefixes"])
+        handoff_json: Optional[str] = None
+        if applied_tok_pfxs:
+            handoff_json = os.path.join(os.path.dirname(os.path.abspath(args.out_bc)), "mac_shaped_prefixes.json")
+            write_mac_shaped_prefixes(handoff_json, applied_tok_pfxs)
+        ms_res["mac_shaped_prefixes_json"] = handoff_json
+        report["passes_applied"]["e_mac_shaping"] = ms_res
 
     # 2. Pass E-REDUND (pre-CSE algebraic cleanup + tile hoist + concat const fold)
     if enable_redund:
@@ -313,7 +344,9 @@ def cmd_apply(args: argparse.Namespace) -> None:
         )
 
     # 7. Optional pre-convert `replace_index_tensor_type()` (eliminates si64 index CPU ops pre-convert!)
-    if do_replace_idx and hasattr(mod, "replace_index_tensor_type"):
+    if do_replace_idx:
+        if not hasattr(mod, "replace_index_tensor_type"):
+            raise RuntimeError("replace_index_type requested, but loaded HBIR module lacks replace_index_tensor_type()")
         mod.replace_index_tensor_type()
         report["passes_applied"]["replace_index_tensor_type"] = True
 
@@ -385,6 +418,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_app.add_argument("--enable-concat-flatten", action="store_true", default=False, help="Enable E0 Pass E-CAT-FLATTEN (flatten single-use same-axis nested concats)")
     sp_app.add_argument("--enable-zero-keepalive-reassoc", action="store_true", default=False, help="Enable E0 Pass E-ZERO-KEEPALIVE (reassociate *0.0 keepalive add chains)")
     sp_app.add_argument("--enable-f16-mul-roundtrip-elim", action="store_true", default=False, help="Enable opt-in Pass E-POSTNORM-F16 (fold f16->f32->mul->f16 -> native f16 mul)")
+    sp_app.add_argument("--enable-token-2d-balance", action="store_true", default=False, help="Enable E0 Pass E-TOKEN-2D-BALANCE (2D spatial factorization for [B,1,N,C] token convs)")
+    sp_app.add_argument("--enable-channel-pad-align", action="store_true", default=False, help="Enable E0 Pass E-CHANNEL-PAD-ALIGN (K32 zero-slice paired channel alignment)")
     sp_app.add_argument("--allow-norm-isolated-qkv-fusion", action="store_true", default=False)
     sp_app.add_argument("--allow-e1", action="store_true", default=False, help="Alias for --allow-e1-commute")
     sp_app.add_argument("--allow-e1-commute", action="store_true", default=False, help="Enable E1 Pass E1-COMMUTE (Resize2d <-> 1x1 Conv)")

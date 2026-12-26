@@ -72,13 +72,17 @@ class TestChipSpecsAndDynamicFrequency(unittest.TestCase):
             self.assertAlmostEqual(spec2["freq_ghz"], 1.62)
             self.assertEqual(spec2["freq_source"], "session_txt")
 
-    def test_four_boards_inventory_resolution(self):
+    def test_seven_boards_inventory_and_pool_ranking(self):
+        import board_pool
         import chip_specs
 
         b_ded = chip_specs.resolve_board_config("10.64.61.147")
         b_lrg = chip_specs.resolve_board_config("10.68.6.101")
         b_sh_j = chip_specs.resolve_board_config("10.64.61.25")
         b_sh_s = chip_specs.resolve_board_config("10.103.122.120")
+        b_m1 = chip_specs.resolve_board_config("10.64.32.229")
+        b_xl = chip_specs.resolve_board_config("10.64.32.115")
+        b_m2 = chip_specs.resolve_board_config("10.64.32.232")
 
         self.assertFalse(b_ded["is_shared"])
         self.assertTrue(b_ded["workdir"].startswith("/map"))
@@ -88,6 +92,80 @@ class TestChipSpecsAndDynamicFrequency(unittest.TestCase):
         self.assertEqual(b_sh_j["idle_span_s"], 120)
         self.assertTrue(b_sh_s["is_shared"])
         self.assertEqual(b_sh_s["chip_key"], "s6p")
+
+        for nb in (b_m1, b_xl, b_m2):
+            self.assertEqual(nb["chip_key"], "j6p")
+            self.assertFalse(nb["is_shared"])
+            self.assertEqual(nb["workdir"], "/map/oe-skill-test")
+        self.assertAlmostEqual(b_xl["ion_carveout_gb"], 16.0)
+
+        # Verify pure ranking honors pool priority:
+        #   - Even when legacy 5G-NIC 10.68.6.101 is IDLE with ample disk, regular models (<2G)
+        #     still prefer new Matrix B 10.64.32.229 -> .115 -> .232 before .101 -> .147.
+        #   - Large models (>2G) prefer highest ION free: .115 (16G) -> .101 (5.79G).
+        #   - Boards with low root_free_gb (<0.5G) or overheating (>85C) are excluded automatically.
+        mock_statuses = [
+            {"name": "j6p-32-229", "board_ip": "10.64.32.229", "chip_key": "j6p", "is_shared": False, "reachable": True, "idle": True, "ion_free_gb": 2.0, "disk_free_gb": 23.0, "root_free_gb": 8.8, "nic_speed_mbps": 1000, "priority": 10, "pool_rank": 0, "max_temp_c": 30.0, "workdir": "/map/oe-skill-test"},
+            {"name": "j6p-32-115", "board_ip": "10.64.32.115", "chip_key": "j6p", "is_shared": False, "reachable": True, "idle": True, "ion_free_gb": 16.0, "disk_free_gb": 20.0, "root_free_gb": 4.9, "nic_speed_mbps": 100, "priority": 20, "pool_rank": 1, "max_temp_c": 33.0, "workdir": "/map/oe-skill-test"},
+            {"name": "j6p-32-232", "board_ip": "10.64.32.232", "chip_key": "j6p", "is_shared": False, "reachable": True, "idle": True, "ion_free_gb": 2.0, "disk_free_gb": 23.0, "root_free_gb": 9.2, "nic_speed_mbps": 100, "priority": 30, "pool_rank": 2, "max_temp_c": 30.0, "workdir": "/map/oe-skill-test"},
+            {"name": "j6p-6-101", "board_ip": "10.68.6.101", "chip_key": "j6p", "is_shared": False, "reachable": True, "idle": True, "ion_free_gb": 5.79, "disk_free_gb": 30.0, "root_free_gb": 2.3, "nic_speed_mbps": 5000, "priority": 40, "pool_rank": 3, "max_temp_c": 30.0, "workdir": "/userdata/oe-skill-test"},
+            {"name": "j6p-61-147", "board_ip": "10.64.61.147", "chip_key": "j6p", "is_shared": False, "reachable": True, "idle": True, "ion_free_gb": 2.0, "disk_free_gb": 10.3, "root_free_gb": 0.2, "nic_speed_mbps": 1000, "priority": 50, "pool_rank": 4, "max_temp_c": 33.0, "workdir": "/map/oe-skill-test"},
+            {"name": "j6p-hot", "board_ip": "10.64.32.250", "chip_key": "j6p", "is_shared": False, "reachable": True, "idle": True, "ion_free_gb": 16.0, "disk_free_gb": 25.0, "root_free_gb": 9.0, "nic_speed_mbps": 1000, "priority": 5, "pool_rank": 0, "max_temp_c": 92.0, "workdir": "/map/oe-skill-test"},
+            {"name": "j6p-61-25", "board_ip": "10.64.61.25", "chip_key": "j6p", "is_shared": True, "reachable": False, "idle": False, "ion_free_gb": 0.0, "disk_free_gb": 0.0, "root_free_gb": 0.0, "nic_speed_mbps": 1000, "priority": 80, "pool_rank": 5, "max_temp_c": None, "workdir": "/tmp"},
+        ]
+        pick_reg = board_pool.rank_and_select(mock_statuses, count=1, min_ion_gb=1.0, min_disk_gb=2.0)
+        self.assertEqual(pick_reg[0]["board_ip"], "10.64.32.229")
+
+        pick_big = board_pool.rank_and_select(mock_statuses, count=2, min_ion_gb=3.5, min_disk_gb=2.0)
+        self.assertEqual([x["board_ip"] for x in pick_big], ["10.64.32.115", "10.68.6.101"])
+
+        pick_all = board_pool.rank_and_select(mock_statuses, count=10, min_ion_gb=1.0, min_disk_gb=2.0)
+        # .147 filtered out by root_free_gb=0.2 < 0.5; j6p-hot filtered out by temp=92C > 85C
+        self.assertEqual(
+            [x["board_ip"] for x in pick_all],
+            ["10.64.32.229", "10.64.32.115", "10.64.32.232", "10.68.6.101"],
+        )
+
+        # Explicit --prefer overrides default pool priority
+        pick_pref = board_pool.rank_and_select(
+            mock_statuses, count=1, min_ion_gb=1.0, min_disk_gb=2.0, prefer=("10.68.6.101",)
+        )
+        self.assertEqual(pick_pref[0]["board_ip"], "10.68.6.101")
+
+        ao_entries = board_pool.build_agent_opt_boards(pick_all[:3])
+        self.assertEqual(ao_entries[0]["role"], "primary")
+        self.assertEqual(ao_entries[1]["role"], "secondary")
+        self.assertEqual(ao_entries[0]["host"], "10.64.32.229")
+
+    def test_board_pool_local_soft_lease_and_regex_parity(self):
+        import board_pool
+
+        # 1. Verify local soft-lease prevents double-claiming and releases cleanly with token guard
+        with tempfile.TemporaryDirectory() as ldir:
+            lease = board_pool.write_local_lease(
+                "10.64.32.229", ttl_s=300, holder="test@host:1", token="tok_abc", lease_dir=ldir
+            )
+            self.assertEqual(lease["token"], "tok_abc")
+            active = board_pool.read_local_lease("10.64.32.229", lease_dir=ldir)
+            self.assertIsNotNone(active)
+            with self.assertRaises(RuntimeError):
+                board_pool.write_local_lease(
+                    "10.64.32.229", ttl_s=300, holder="other@host:2", token="tok_xyz", lease_dir=ldir
+                )
+            # Wrong token must not release
+            self.assertFalse(board_pool.release_local_lease("10.64.32.229", token="wrong", lease_dir=ldir))
+            self.assertIsNotNone(board_pool.read_local_lease("10.64.32.229", lease_dir=ldir))
+            # Correct token releases
+            self.assertTrue(board_pool.release_local_lease("10.64.32.229", token="tok_abc", lease_dir=ldir))
+            self.assertIsNone(board_pool.read_local_lease("10.64.32.229", lease_dir=ldir))
+
+        # 2. Verify board_bench.sh and board_pool.py share the exact unified BPU process regex
+        bench_path = os.path.join(SCRIPTS_DIR, "board_bench.sh")
+        with open(bench_path, encoding="utf-8") as fh:
+            bench_txt = fh.read()
+        self.assertIn(board_pool.BPU_PROC_MATCH_RE, bench_txt)
+        self.assertIn(board_pool.BPU_PROC_EXCLUDE_RE, bench_txt)
+        self.assertNotIn("dnn_|python", bench_txt)
 
 
 class TestPhaseClassifier(unittest.TestCase):

@@ -98,6 +98,8 @@ def _has_active_equiv_stage(equiv_spec: Dict[str, Any]) -> bool:
             "enable_concat_flatten",
             "enable_zero_keepalive_reassoc",
             "enable_f16_mul_roundtrip_elim",
+            "enable_token_2d_balance",
+            "enable_channel_pad_align",
             "allow_e1_commute",
             "allow_e1_rmsnorm_fusion",
             "allow_e1_mixed_out_fq",
@@ -519,7 +521,19 @@ def main(argv: Optional[List[str]] = None) -> int:
             file=sys.stderr,
         )
 
-    # Inject explicit whitelisted env vars declared in recipe (after shell scrub)
+    # Scrub bare & prefixed compiler knobs in-process before injecting recipe `explicit_env` (R-04)
+    _bare_scrub = {
+        "ALLOW_ANY_TRANS_LAYOUT", "CODEGEN_DP_LOG_DUMP", "CODEGEN_ENABLE", "CODEGEN_INFO_DUMP",
+        "CODEGEN_INFO_PATH", "CODEGEN_KEEP_PARTIAL_SIZE", "CODEGEN_MAX_TILING_NUM", "COMPRESS_ENABLE",
+        "CORE_NUM", "DEV_HBM_MERGE_BPU_ENTRY_CALLS", "DEV_PRINT_UTIL", "DEV_SPLITINFO_DUMP",
+        "DEV_SPLITINFO_PATH", "ESTIMATION_ENABLE", "MAX_LAYER_GROUP_SIZE", "MAX_SYNC_LAYERS",
+        "MIX_SOFTMAX_DETECT", "MIX_SOFTMAX_VAE_RATIO", "MIX_SOFTMAX_VPU_RATIO",
+    }
+    for _ek in list(os.environ.keys()):
+        if _ek in ("HBDK_PYTHON", "HBDK_PYTHONPATH"):
+            continue
+        if _ek in _bare_scrub or _ek.startswith(("HBDK_", "DEV_B30_", "DEV_B30P_", "DEV_B30G_", "DEV_ENABLE_", "DEV_DISABLE_")):
+            os.environ.pop(_ek, None)
     explicit_env = stage2.get("explicit_env") or {}
     for k, v in explicit_env.items():
         os.environ[str(k)] = str(v)

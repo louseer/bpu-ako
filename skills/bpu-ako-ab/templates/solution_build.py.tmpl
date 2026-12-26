@@ -107,6 +107,32 @@ def main():
         iface = json.load(fh)
 
     os.makedirs(args.out, exist_ok=True)
+    prebuilt_hbm = opts.get("prebuilt_hbm") or os.environ.get("AKO_PREBUILT_HBM")
+    if prebuilt_hbm:
+        import shutil
+
+        prebuilt_hbm = os.path.expanduser(str(prebuilt_hbm))
+        if not os.path.isabs(prebuilt_hbm):
+            prebuilt_hbm = os.path.join(HERE, prebuilt_hbm)
+        if not os.path.isfile(prebuilt_hbm):
+            raise SystemExit(f"Configured prebuilt_hbm does not exist: {prebuilt_hbm}")
+        out_hbm = os.path.join(args.out, "model.hbm")
+        shutil.copy2(prebuilt_hbm, out_hbm)
+        manifest = interface_manifest(None, iface)
+        with open(os.path.join(args.out, "manifest.json"), "w", encoding="utf-8") as fh:
+            json.dump(manifest, fh, indent=2)
+        record = {
+            "label": args.label, "seed": args.seed, "backend": "pytorch", "chip": plan.get("chip"),
+            "march": plan.get("march_compile"), "compile_jobs": plan.get("compile_jobs"),
+            "prebuilt_hbm": prebuilt_hbm, "options": opts,
+            "toolchain": _probe_toolchain_safe(os.environ.get("AKO_SKILL_DIR") or plan.get("ako_skill_dir")),
+            "hbm": out_hbm, "hbm_sha256": sha256_file(out_hbm), "bc": None, "bc_sha256": None,
+        }
+        with open(os.path.join(args.out, "build.json"), "w", encoding="utf-8") as fh:
+            json.dump(record, fh, indent=2)
+        print(f"staged prebuilt HBM {out_hbm} ({record['hbm_sha256'][:16]})")
+        return
+
     sys.path.insert(0, os.path.join(HERE, "solution"))
     import model_patch  # noqa: E402  (workspace-local module)
 

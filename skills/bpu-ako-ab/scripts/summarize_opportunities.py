@@ -238,6 +238,7 @@ def identify_opportunities(
     backend: str = "qat_bc",
     evidence_paths: Optional[Dict[str, str]] = None,
     l2_advice: Optional[Dict[str, Any]] = None,
+    mac_waterfall: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """Derive ranked Opportunity Register entries from measured prof / occ / decoded artifacts."""
     ev = evidence_paths or {}
@@ -285,6 +286,64 @@ def identify_opportunities(
     is_qat = backend == "qat_bc"
 
     raw_opps: List[Dict[str, Any]] = []
+
+    # 0a. MAC Waterfall Orthogonal Opportunities (`TAE-geom-pad` & `multicore-sync`, AKO v3.5r2)
+    wf_wc = (mac_waterfall or {}).get("whole_chip") or {}
+    wf_fac = wf_wc.get("factors_us") or {}
+    wf_hotspots = (mac_waterfall or {}).get("top_hotspots") or []
+    geom_loss_us = float(wf_fac.get("L_tae_geom_pad") or 0.0)
+    mc_loss_us = float(wf_fac.get("L_multicore_sync_skew") or 0.0)
+    eff_mac_pct = float(wf_wc.get("effective_mac_util_pct") or 0.0)
+
+    if geom_loss_us >= max(200.0, span_us * 0.08):
+        geom_hs = next((h for h in wf_hotspots if h.get("dominant_factor") == "L_tae_geom_pad"), None)
+        loc_geom = str((geom_hs or {}).get("mod_prefix") or (geom_hs or {}).get("seg") or "tae_geom_hotspots")
+        est_geom = round(min(span_us * 0.25, geom_loss_us * 0.35), 1)
+        raw_opps.append({
+            "type": "TAE-geom-pad",
+            "location": loc_geom,
+            "metric_before": (
+                f"L_tae_geom_pad={geom_loss_us:.1f}us, effective_MAC_util={eff_mac_pct:.1f}% [measured]"
+            ),
+            "evidence": ", ".join(f"{k}={v}" for k, v in ev.items() if v) or "mac_waterfall.json",
+            "hypothesis": (
+                "TAE geometry/padding waste (4Hx16Wx8C/32K lane underfill or unaligned token shapes) "
+                "reduces effective MAC utilization; apply E-TOKEN-2D-BALANCE / E-CHANNEL-PAD-ALIGN (d) "
+                "and B4 CODEGEN_MAX_TILING_NUM / HBDK_I16F_CONV_WEIGHT_REUSE (b)."
+            ),
+            "candidate_layers": [
+                "d (BC_EQUIV E-TOKEN-2D-BALANCE / E-CHANNEL-PAD-ALIGN / E-FUSE)",
+                "b (Compiler Presets B1 + B4_MICROARCH_SPACE)",
+                "c (Hotspot Slice Loop)",
+            ],
+            "estimated_gain_us": est_geom,
+            "confidence": 0.84,
+            "cost": 1.0,
+            "exposed_us": geom_loss_us,
+        })
+
+    wf_n_cores = int((mac_waterfall or {}).get("n_cores") or 1)
+    if wf_n_cores > 1 and mc_loss_us >= max(150.0, span_us * 0.05):
+        est_mc = round(min(span_us * 0.22, mc_loss_us * 0.40), 1)
+        raw_opps.append({
+            "type": "multicore-sync",
+            "location": "whole_chip_multicore_sync",
+            "metric_before": f"L_multicore_sync_skew={mc_loss_us:.1f}us (n_cores={wf_n_cores}) [measured]",
+            "evidence": ", ".join(f"{k}={v}" for k, v in ev.items() if v) or "mac_waterfall.json",
+            "hypothesis": (
+                "Multi-core barrier synchronization and tail skew stall non-bottleneck cores; "
+                "apply B2_MULTICORE_SYNC_FA (HBDK_GENERAL_SYNC_ELIDE=1, HBDK_SYNC_ALLTOALL_NARROW=2, "
+                "MAX_SYNC_LAYERS=120) while keeping HBDK_POST_SPLIT_GENERIC_FUSION off."
+            ),
+            "candidate_layers": [
+                "b (Compiler Preset B2_MULTICORE_SYNC_FA + lg/balance)",
+                "d (BC_EQUIV E-CSE / E-FUSE)",
+            ],
+            "estimated_gain_us": est_mc,
+            "confidence": 0.86,
+            "cost": 0.8,
+            "exposed_us": mc_loss_us,
+        })
 
     # 0. AAE-skew (AKO v3.4 high-confidence critical-path opportunity: 6-core AAE warp imbalance)
     aae_max_us = max((float(v) for v in aae_sub_us.values()), default=0.0)
@@ -509,6 +568,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     ap.add_argument("--prof-json", default=None, help="Path to prof_summary.json (auto-detects latest baseline/best if omitted)")
     ap.add_argument("--decoded-json", default=None, help="Optional median decoded hwperf JSON for TAE gap cluster scan")
     ap.add_argument("--occ-json", default=None, help="Optional occ.json from bpu-hwperf-analyzer")
+    ap.add_argument("--mac-waterfall", default=None, help="Optional mac_waterfall_<label>.json from bpu-hwperf-analyzer")
     ap.add_argument("--round", type=int, default=1, help="Outer-loop round index (default: 1)")
     ap.add_argument("--kb", default=None, help="Optional global KB path for Layer-2 knowledge card retrieval")
     ap.add_argument("--family", default=None, help="Optional explicit KB family (e.g. dt_family, transformer_sdpa, bev_warp)")
@@ -538,6 +598,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     prof_summary = _read_json(prof_path)
     occ_doc = _read_json(args.occ_json)
     decoded_doc = _read_json(args.decoded_json)
+    mac_wf_doc = _read_json(args.mac_waterfall)
 
     # First derive raw opportunities so we know which bottlenecks to feed into L2 KB advisor
     opps = identify_opportunities(
@@ -551,7 +612,9 @@ def main(argv: Optional[List[str]] = None) -> None:
             "prof": prof_path,
             "occ": args.occ_json or "",
             "decoded": args.decoded_json or "",
+            "mac_waterfall": args.mac_waterfall or "",
         },
+        mac_waterfall=mac_wf_doc or None,
     )
 
     l2_advice: Optional[Dict[str, Any]] = None

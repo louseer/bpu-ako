@@ -94,7 +94,7 @@ else
   esac
 fi
 
-BOARD=$(plan_get board)
+BOARD="${AKO_BOARD_IP:-$(plan_get board)}"
 CHIP=$(plan_get chip)
 MARCH_PERF=$(plan_get march_perf)
 CORES=$(plan_get cores)

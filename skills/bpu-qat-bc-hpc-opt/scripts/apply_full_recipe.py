@@ -150,6 +150,18 @@ def cmd_apply(args: argparse.Namespace) -> None:
     adaptive_mem_str = choose_adaptive_hpc_memory(max_l2m_bytes)
     skip_region_names = {s.strip() for s in (args.skip_regions or "").split(",") if s.strip()}
 
+    # R-06: Auto-exempt regions overlapping `mac_shaped_prefixes.json` (reshaped non-spatial token prefixes)
+    shaped_pfxs: List[str] = list(recipe.get("mac_shaped_prefixes") or [])
+    sibling_shaped = getattr(args, "mac_shaped_prefixes", None) or os.path.join(
+        os.path.dirname(os.path.abspath(args.bc)), "mac_shaped_prefixes.json"
+    )
+    if sibling_shaped and os.path.isfile(sibling_shaped):
+        with open(sibling_shaped, encoding="utf-8") as _sfh:
+            shaped_pfxs.extend((json.load(_sfh) or {}).get("prefixes") or [])
+    shaped_pfxs = sorted({str(p).strip() for p in shaped_pfxs if str(p).strip()})
+    if shaped_pfxs:
+        report["mac_shaped_prefixes_exempted"] = shaped_pfxs
+
     # 2. Apply each subregion recipe (automatically splitting scattered clusters & oversized blocks!)
     for r_cfg in recipe.get("regions", []):
         r_name = r_cfg["name"]
@@ -157,6 +169,13 @@ def cmd_apply(args: argparse.Namespace) -> None:
             report.setdefault("skipped_regions", []).append(r_name)
             continue
         prefixes = tuple(r_cfg.get("mod_prefixes", ()))
+        if shaped_pfxs and any(
+            rp == sp or rp.startswith(sp + ".") or sp.startswith(rp + ".")
+            for rp in prefixes
+            for sp in shaped_pfxs
+        ):
+            report.setdefault("skipped_mac_shaped_regions", []).append(r_name)
+            continue
         excl_subs = tuple(r_cfg.get("exclude_substrings", ()))
         excl_ops = tuple(r_cfg.get("exclude_ops", ("hbir.warp", "hbir.grid_sample", "hbir.softmax")))
 
@@ -449,16 +468,42 @@ def cmd_apply(args: argparse.Namespace) -> None:
                 l2m_tag += "_specOnly"
             ml_tag = "_ml1" if getattr(args, "enable_merge_layer", False) else ""
             bcf_tag = "_bcf0" if getattr(args, "disable_broadcast_const_fold", False) else ""
-            # Include active HBDK_*/DEV_B30_*/DEV_ENABLE_* env vars in cache bucket hash so
-            # distinct compiler preset arms never collide in the same HBDK compile cache bucket!
+            # Include BOTH prefixed (`HBDK_*`/`DEV_B30_*`/`DEV_ENABLE_*`) AND bare compiler
+            # env vars (`CODEGEN_*`, `MAX_SYNC_LAYERS`, `MIX_SOFTMAX_*`, etc. — R-04) in cache
+            # bucket hash so distinct compiler arms never collide in the same cache bucket!
             import hashlib as _hb
+            _bare_compiler_envs = {
+                "ALLOW_ANY_TRANS_LAYOUT",
+                "CODEGEN_DP_LOG_DUMP",
+                "CODEGEN_ENABLE",
+                "CODEGEN_INFO_DUMP",
+                "CODEGEN_INFO_PATH",
+                "CODEGEN_KEEP_PARTIAL_SIZE",
+                "CODEGEN_MAX_TILING_NUM",
+                "COMPRESS_ENABLE",
+                "CORE_NUM",
+                "DEV_HBM_MERGE_BPU_ENTRY_CALLS",
+                "DEV_PRINT_UTIL",
+                "DEV_SPLITINFO_DUMP",
+                "DEV_SPLITINFO_PATH",
+                "ESTIMATION_ENABLE",
+                "MAX_LAYER_GROUP_SIZE",
+                "MAX_SYNC_LAYERS",
+                "MIX_SOFTMAX_DETECT",
+                "MIX_SOFTMAX_VAE_RATIO",
+                "MIX_SOFTMAX_VPU_RATIO",
+            }
             active_env_items = sorted(
-                (k, v)
+                (k.strip(), v.strip())
                 for k, v in os.environ.items()
-                if k.startswith(("HBDK_", "DEV_B30_", "DEV_ENABLE_", "DEV_DISABLE_"))
+                if v.strip() != ""
+                and (
+                    k in _bare_compiler_envs
+                    or k.startswith(("HBDK_", "DEV_B30_", "DEV_B30P_", "DEV_B30G_", "DEV_ENABLE_", "DEV_DISABLE_"))
+                )
             )
             env_tag = (
-                "_env" + _hb.sha256(json.dumps(active_env_items).encode()).hexdigest()[:8]
+                "_env" + _hb.sha256(json.dumps(active_env_items, separators=(",", ":")).encode()).hexdigest()[:8]
                 if active_env_items
                 else ""
             )
@@ -920,6 +965,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_app.add_argument("--ref-conv-bc", default=None, help="Optional baseline converted .bc for converted IO parity check")
     sp_app.add_argument("--out-hbm", default=None, help="Optional compiled .hbm path")
     sp_app.add_argument("--skip-regions", default=None, help="Comma-separated region names to skip for Leave-One-Out marginal ablation")
+    sp_app.add_argument("--mac-shaped-prefixes", default=None, help="Optional mac_shaped_prefixes.json from E-TOKEN-2D-BALANCE (R-06)")
     sp_app.add_argument("--out-report", default=None, help="Optional integration JSON report")
     _add_common_compile_args(sp_app)
     sp_app.set_defaults(func=cmd_apply)
