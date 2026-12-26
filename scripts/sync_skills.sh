@@ -124,9 +124,9 @@ cmd_deploy_remote() {
             --exclude='__pycache__' --exclude='*.pyc' --exclude='.DS_Store' --exclude='*.bak*' --exclude='._*' \
             -czf - "$s" \
           | base64 \
-          | ssh -T "$host" "python3 -c 'import base64, hashlib, io, os, shutil, sys, tarfile; raw = base64.b64decode(sys.stdin.read()); base = os.path.expanduser(\"~/.claude/skills\"); target = os.path.join(base, \"$s\"); os.makedirs(base, exist_ok=True); shutil.rmtree(target, ignore_errors=True); tf = tarfile.open(fileobj=io.BytesIO(raw), mode=\"r:gz\"); tf.extractall(base); h = hashlib.sha256(); [h.update(f\"{os.path.relpath(os.path.join(dp, fn), target).replace(os.sep, chr(47))}:{hashlib.sha256(open(os.path.join(dp, fn), chr(114)+chr(98)).read()).hexdigest()}\\n\".encode()) for dp, dns, fns in os.walk(target) for _ in [dns.__setitem__(slice(None), sorted(d for d in dns if d != \"__pycache__\"))] for fn in sorted(fns) if not (fn.endswith(\".pyc\") or fn == \".DS_Store\" or \".bak\" in fn or fn.startswith(\"._\"))]; print(h.hexdigest())'"
+          | ssh -T "$host" "python3 -W ignore -c 'import base64, hashlib, io, os, shutil, sys, tarfile; raw = base64.b64decode(sys.stdin.read()); base = os.path.expanduser(\"~/.claude/skills\"); target = os.path.join(base, \"$s\"); os.makedirs(base, exist_ok=True); shutil.rmtree(target, ignore_errors=True); tf = tarfile.open(fileobj=io.BytesIO(raw), mode=\"r:gz\"); tf.extractall(base, **({\"filter\": \"data\"} if hasattr(tarfile, \"data_filter\") else {})); h = hashlib.sha256(); [h.update(f\"{os.path.relpath(os.path.join(dp, fn), target).replace(os.sep, chr(47))}:{hashlib.sha256(open(os.path.join(dp, fn), chr(114)+chr(98)).read()).hexdigest()}\\n\".encode()) for dp, dns, fns in os.walk(target) for _ in [dns.__setitem__(slice(None), sorted(d for d in dns if d != \"__pycache__\"))] for fn in sorted(fns) if not (fn.endswith(\".pyc\") or fn == \".DS_Store\" or \".bak\" in fn or fn.startswith(\"._\"))]; print(\"AKO_TREE_SHA=\" + h.hexdigest())'"
         )"; then
-          remote_sha="$(printf '%s' "$remote_sha" | tr -d '\r\n' | tail -n 1)"
+          remote_sha="$(printf '%s\n' "$remote_sha" | tr -d '\r' | sed -n 's/.*AKO_TREE_SHA=\([0-9a-f]\{64\}\).*/\1/p' | tail -n 1)"
           if [ "$expected_sha" = "$remote_sha" ]; then
             break
           fi

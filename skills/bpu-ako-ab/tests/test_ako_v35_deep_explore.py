@@ -23,6 +23,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from typing import List
 
 SKILL_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -267,12 +268,19 @@ class TestPhase2ParetoFilterAndEndToEndRunner(unittest.TestCase):
                 allow_shared_boards=False,
                 enable_e1_stage=False,
             )
-            runner = DeepExploreRunner(
-                config=cfg,
-                compile_backend=MockCompileBackend(compile_fn=synth_compile),
-                board_backend=MockBoardEvalBackend(spec_measure_fn=synth_board),
-            )
-            summary = runner.run()
+            import compiler_presets as cp
+
+            with mock.patch.object(
+                cp,
+                "probe_supported_compiler_envs",
+                return_value={"probed": False, "supported_envs": []},
+            ):
+                runner = DeepExploreRunner(
+                    config=cfg,
+                    compile_backend=MockCompileBackend(compile_fn=synth_compile),
+                    board_backend=MockBoardEvalBackend(spec_measure_fn=synth_board),
+                )
+                summary = runner.run()
 
             # 1. Verify Stage-Locked Base (R-10): every Stage 1B arm inherited Stage 1A locked equiv_spec!
             s1b_trials = [t for t in summary["trials"] if t["stage"] == "STAGE_1B_PRESETS"]
