@@ -166,6 +166,67 @@ class TestChipSpecsAndDynamicFrequency(unittest.TestCase):
         self.assertIn(board_pool.BPU_PROC_EXCLUDE_RE, bench_txt)
         self.assertNotIn("dnn_|python", bench_txt)
 
+    def test_host_global_board_lock_priority_fairness_and_remote_root(self):
+        import board_lock
+
+        # 1. Board IP sanitization & safe remote-root mapping
+        self.assertEqual(board_lock.sanitize_board_ip("10.64.32.115'"), "10.64.32.115")
+        self.assertEqual(
+            board_lock.resolve_remote_root("10.68.6.101", "/map/oe-skill-test"),
+            "/userdata/oe-skill-test",
+        )
+        self.assertEqual(
+            board_lock.resolve_remote_root("10.64.61.25", "/map/oe-skill-test"),
+            "/tmp",
+        )
+        self.assertEqual(
+            board_lock.resolve_remote_root("10.64.32.229", "/map/oe-skill-test"),
+            "/map/oe-skill-test",
+        )
+
+        # 2. Priority + Campaign Fair-Share ticket selection + Dead PID reaping
+        with tempfile.TemporaryDirectory() as qdir:
+            pid = os.getpid()
+            ticks = board_lock._proc_start_ticks(pid) or 1
+            state = {
+                "next_ticket_id": 6,
+                "waiters": [
+                    {"ticket_id": 1, "board": "10.64.32.115", "pid": 99999991, "start_ticks": 999999, "priority": 1, "campaign": "dead_camp", "model": "m", "label": "l", "kind": "bench", "state": "holding", "enqueued_at": 1.0, "acquired_at": 1.0},
+                    {"ticket_id": 2, "board": "10.64.32.115", "pid": pid, "start_ticks": ticks, "priority": 30, "campaign": "flood", "model": "m1", "label": "l1", "kind": "bench", "state": "waiting", "enqueued_at": 10.0, "acquired_at": None},
+                    {"ticket_id": 3, "board": "10.64.32.115", "pid": pid, "start_ticks": ticks, "priority": 30, "campaign": "flood", "model": "m1", "label": "l2", "kind": "bench", "state": "waiting", "enqueued_at": 11.0, "acquired_at": None},
+                    {"ticket_id": 4, "board": "10.64.32.115", "pid": pid, "start_ticks": ticks, "priority": 30, "campaign": "starved", "model": "m2", "label": "l1", "kind": "bench", "state": "waiting", "enqueued_at": 12.0, "acquired_at": None},
+                    {"ticket_id": 5, "board": "10.64.32.115", "pid": pid, "start_ticks": ticks, "priority": 20, "campaign": "perception33", "model": "m3", "label": "l1", "kind": "bench", "state": "waiting", "enqueued_at": 13.0, "acquired_at": None},
+                ],
+                "campaign_turns": {},
+            }
+
+            # Dead holder PID 99999991 must be reaped automatically
+            reaped = board_lock._reap_dead_in_state(state, "10.64.32.115")
+            self.assertEqual(reaped, 1)
+
+            # Urgent priority=20 wins first
+            self.assertEqual(board_lock._pick_next_ticket_in_state(state, "10.64.32.115", fair_share=True), 5)
+            state["waiters"] = [w for w in state["waiters"] if w["ticket_id"] != 5]
+
+            # Next at priority=30: flood's ticket 2 was enqueued earlier when neither has been served yet
+            self.assertEqual(board_lock._pick_next_ticket_in_state(state, "10.64.32.115", fair_share=True), 2)
+            state["waiters"] = [w for w in state["waiters"] if w["ticket_id"] != 2]
+            state["campaign_turns"] = {"10.64.32.115": {"flood": 100.0}}
+
+            # Now flood has last_served_at=100.0 while starved has 0.0 -> starved's ticket 4 beats flood's ticket 3!
+            self.assertEqual(board_lock._pick_next_ticket_in_state(state, "10.64.32.115", fair_share=True), 4)
+
+            # Context manager end-to-end acquire & release
+            with board_lock.acquire_board(
+                "10.68.6.101'", campaign="ota22_guikong", model="dt_stage1", label="base", kind="bench", queue_dir=qdir, poll_s=0.05
+            ) as lease_info:
+                self.assertEqual(lease_info["board"], "10.68.6.101")
+                self.assertEqual(lease_info["remote_root"], "/userdata/oe-skill-test")
+                st_in = board_lock.queue_status(qdir)
+                self.assertIsNotNone(st_in["boards"]["10.68.6.101"]["holder"])
+            st_after = board_lock.queue_status(qdir)
+            self.assertIsNone(st_after["boards"].get("10.68.6.101", {}).get("holder"))
+
 
 class TestPhaseClassifier(unittest.TestCase):
     def test_json_rules_and_auto_mod_clustering(self):
@@ -758,6 +819,477 @@ class TestDebugFalseAndMacWaterfallUI(unittest.TestCase):
             self.assertIn('id="macWfWrap"', html_str)
             self.assertIn("renderMacWaterfall()", html_str)
             self.assertIn('"effective_mac_util_pct":34.15', html_str)
+
+
+def _pack_minimal_elf64(
+    sections: list[tuple[str, int, int, bytes, int, int]],
+    e_machine: int = 360,
+) -> bytes:
+    """Build a minimal valid little-endian ELF64 binary for unit-testing ELF/rela/symtab parsers.
+
+    Each item in `sections` is `(name, sh_type, sh_addr, content_bytes, sh_link, sh_entsize)`.
+    Section 0 is automatically emitted as SHT_NULL; `.shstrtab` is appended at the end.
+    """
+    import struct
+
+    shstr_parts = [b"\x00"]
+    sec_name_offs = []
+    for name, *_ in sections:
+        sec_name_offs.append(sum(len(p) for p in shstr_parts))
+        shstr_parts.append(name.encode("utf-8") + b"\x00")
+    shstr_name_off = sum(len(p) for p in shstr_parts)
+    shstr_parts.append(b".shstrtab\x00")
+    shstr_bytes = b"".join(shstr_parts)
+
+    # ELF64 header = 64 bytes
+    body = bytearray(64)
+    sec_headers = []
+    # Null section 0
+    sec_headers.append(struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+
+    for idx, ((_name, sh_type, sh_addr, data, sh_link, sh_entsize), name_off) in enumerate(
+        zip(sections, sec_name_offs), start=1
+    ):
+        while len(body) % 8 != 0:
+            body.append(0)
+        off = len(body)
+        body.extend(data)
+        sec_headers.append(
+            struct.pack(
+                "<IIQQQQIIQQ",
+                name_off,
+                sh_type,
+                0,
+                sh_addr,
+                off,
+                len(data),
+                sh_link,
+                0,
+                8,
+                sh_entsize,
+            )
+        )
+
+    while len(body) % 8 != 0:
+        body.append(0)
+    shstr_off = len(body)
+    body.extend(shstr_bytes)
+    sec_headers.append(
+        struct.pack("<IIQQQQIIQQ", shstr_name_off, 3, 0, 0, shstr_off, len(shstr_bytes), 0, 0, 1, 0)
+    )
+
+    while len(body) % 8 != 0:
+        body.append(0)
+    e_shoff = len(body)
+    for sh in sec_headers:
+        body.extend(sh)
+
+    shnum = len(sec_headers)
+    shstrndx = shnum - 1
+    elf_hdr = struct.pack(
+        "<4sBBBBB7xHHIQQQIHHHHHH",
+        b"\x7fELF",
+        2,  # ELFCLASS64
+        1,  # ELFDATA2LSB
+        1,  # EV_CURRENT
+        0,
+        0,
+        2,  # ET_EXEC
+        e_machine,
+        1,
+        0,
+        0,
+        e_shoff,
+        0,
+        64,
+        0,
+        0,
+        64,
+        shnum,
+        shstrndx,
+    )
+    body[:64] = elf_hdr
+    return bytes(body)
+
+
+class TestVpuDisasEngineAndZeroDebugEffectiveCompute(unittest.TestCase):
+    def test_chip_specs_vpu_and_vae_peaks_scale_with_bpu_frequency(self):
+        import chip_specs
+
+        j6p = chip_specs.resolve_chip_spec("j6p")
+        s6p = chip_specs.resolve_chip_spec("s6p")
+
+        # J6P baseline: BPU=1.50 GHz, VPU=1.333 GHz, 2 VPU * 2 EE * 64 lanes
+        self.assertIn("vpu_denom", j6p)
+        self.assertAlmostEqual(j6p["vpu_freq_ghz"], 1.333, places=3)
+        self.assertAlmostEqual(j6p["vpu_denom"]["fp16_fma_gops"], 1365.0, delta=1.5)
+        self.assertAlmostEqual(j6p["vpu_denom"]["fp16_alu_gops"], 682.5, delta=1.0)
+        self.assertAlmostEqual(j6p["vpu_denom"]["fp32_alu_gops"], 341.25, delta=0.8)
+
+        # S6P baseline: BPU=1.80 GHz, VPU=1.600 GHz -> 1024 * 1.6 = 1638.4 GFLOPS
+        self.assertAlmostEqual(s6p["vpu_freq_ghz"], 1.600, places=3)
+        self.assertAlmostEqual(s6p["vpu_denom"]["fp16_fma_gops"], 1638.4, delta=1.5)
+        self.assertAlmostEqual(s6p["vpu_denom"]["fp32_alu_gops"], 409.6, delta=0.8)
+
+        # Boosted J6P (+10% BPU clock -> 1.65 GHz) scales VPU clock proportionally
+        j6p_boost = chip_specs.resolve_chip_spec("j6p", freq_hz=1_650_000_000)
+        self.assertAlmostEqual(
+            j6p_boost["vpu_denom"]["fp16_fma_gops"],
+            j6p["vpu_denom"]["fp16_fma_gops"] * 1.1,
+            delta=1.5,
+        )
+
+    def test_pure_python_vpu_64bit_instruction_and_loop_decoder(self):
+        import struct
+        import vpu_disas_engine as vde
+
+        # Construct a realistic Triton-inline 64-bit VPU instruction sequence with a backward loop:
+        #   [0] mov %v1, %tid.x           : 0x00000201154008c1
+        #   [1] mov %w0, %c3 (init=0)     : 0x000002e015400403
+        #   [2] mov %v5, %w0              : 0x00000205154000e0
+        #   [3] ld.l %v6, [%v3], 2        : (1<<53)|(32<<41)|(6<<32)|3 = 0x0020400600000003  (dn=1 -> 2 * 4B = 8B L1M read/lane)
+        #   [4] fma.rn.fp16x2 %v7,...     : flag=3, op=6, pack=1 -> (3<<60)|(1<<45)|(6<<41) = 0x30002c0700000006 (4 FLOPs/lane)
+        #   [5] add.rn.exp.fp16x2 %v7,... : flag=4, op=64, pack=1, is_sfu=1 -> (4<<60)|(64<<41)|(1<<31)|(1<<29) = 0x40008007a0000007 (2 ALU + 2 SFU = 4 FLOPs/lane)
+        #   [6] st.l [%v2], %v7, 2        : (2<<53)|(33<<41)|(2<<32)|7 = 0x0040420200000007  (dn=2 -> 2 * 4B = 8B L1M store/lane)
+        #   [7] add.s32 %v5, %v5, %c1     : 0x4000000500200805  (src0=%v5, src1=%c1 [1025 << 11 = 0x200800], step=CB[1]=2)
+        #   [8] cmp.lt.setp.s32 %v8,%v5,%c2: 0x4300040801601005  (src0=%v5, src1=%c2 [1026 << 11 = 0x201000], limit=CB[2]=8 -> 4 iters!)
+        #   [9] br %v0, -0x30 (back 6 insts -> target idx 3): flag=8, op_p2=1, off=-48 -> (8<<60)|(1<<30)|((-48)&0x3fffffff) = 0x800000007fffffd0
+        #   [10] exit                     : 0x8c000000c0000000
+        words = [
+            0x00000201154008C1,
+            0x000002E015400403,
+            0x00000205154000E0,
+            0x0020400600000003,
+            0x30002C0700000006,
+            0x40008007A0000007,
+            0x0040420200000007,
+            0x4000000500200805,
+            0x4300040801601005,
+            0x800000007FFFFFD0,
+            0x8C000000C0000000,
+        ]
+        inst_bytes = struct.pack(f"<{len(words)}Q", *words)
+        cb_map = {1: 2, 2: 8, 3: 0, 510: 4096, 511: 0}
+        cfg_map = {
+            0xF0003000: 6,    # warpSizeX = 64
+            0xF0003004: 2 << 8,
+            0xF0003020: 128,  # 128 threads total
+            0xF0003024: 1,
+            0xF0003028: 1,
+            0xF0003030: 1,
+            0xF0003034: 1,
+            0xF0003038: 1,
+        }
+        profile = vde.estimate_vpu_kernel_profile(
+            kernel_sym="_hb_net_vpu_inst_0",
+            inst_bytes=inst_bytes,
+            cb_map=cb_map,
+            cfg_map=cfg_map,
+        )
+        self.assertEqual(profile["kernel_type"], "<triton_inline>")
+        self.assertEqual(profile["loop_trip_count"], 4)
+        # Per thread inside loop (4 iters):
+        #   fma.fp16x2 (4) + add.exp.fp16x2 (4) + loop add.s32 (1) + cmp.lt (1) = 10 ops/iter -> 40 loop ops/thread
+        #   ld.l 8B * 4 = 32B/thread * 128 threads = 4096 B; st.l 8B * 4 = 32B/thread * 128 = 4096 B
+        self.assertGreaterEqual(profile["total_ops"], 128 * 4 * 8)
+        self.assertEqual(profile["l1m_read_bytes"], 4096)
+        self.assertEqual(profile["l1m_write_bytes"], 4096)
+        self.assertEqual(profile["pointer_addrs"], [0, 4096])
+
+        # Also verify quantized 3-pointer `safesoftmaxsi8split_2_32_32_2` (29 CB0 high args: 3 ptrs + 26 scalars)
+        q_high_args = [
+            6901248, 5448448, 6312960,       # 3 L1M pointers (out_hi, out_lo, in)
+            1, 1, 48, 32, 1, 64,             # tensor size: batch=48, aligned_reduce=32*64=2048
+            0, 0, 1024, 32, 32, 1,           # strides
+            1, 1, 8, 2, 1, 32,               # num threads
+            0, 0, 3, 1, 0, 5,                # log2 num threads
+            2035,                            # scalars[24]: originalReduceSize = 2035
+            0x47000000,                      # scalars[25]: bitcasted float out_scale (32768.0)
+        ]
+        q_cb = {511 - i: v for i, v in enumerate(q_high_args)}
+        q_prof = vde.estimate_vpu_kernel_profile(
+            kernel_sym="_hb_net_vpu_inst_1320_safesoftmaxsi8split_2_32_32_2",
+            inst_bytes=b"",
+            cb_map=q_cb,
+            cfg_map=cfg_map,
+        )
+        self.assertEqual(q_prof["elements"], 48 * 2035)
+        self.assertEqual(q_prof["total_ops"], 48 * 2035 * 8)
+        self.assertEqual(q_prof["pointer_addrs"], [6901248, 5448448, 6312960])
+
+    def test_acu_vae_64bit_op_and_tensor_size_decoder(self):
+        import vpu_disas_engine as vde
+
+        # Build 3 ACU 64-bit words for Vae0 (eng=7):
+        #   1) Set foutSize (reg_idx=0x02): H=16 (15), W=32 (31), C=64 (63) -> 16*32*64 = 32,768 elems
+        #   2) Set repeatInfo (reg_idx=0x04): rep=2 at bits[31:16]
+        #   3) Trigger (sub=5, go=1) writing VaeCfg (reg_idx=0x10): func=1 (Eltwise), op=3 (MULADD -> 2 ops/elem)
+        # Expected ops = 32,768 * 2 (rep) * 2 (MULADD) = 131,072 ops!
+        def acu_word(eng: int, sub: int, reg_idx: int, val52: int) -> int:
+            # reg_idx = ((sub & 3_or_reg_hi) << 4) | hi_nib; note in ACU encoding:
+            # when sub != 5: sub = reg_idx >> 4, b6_hi = reg_idx & 0xF
+            #Wait: in acu_disas_engine: b7 = (eng << 3) | sub; reg_idx = (sub << 4) | (b6 >> 4).
+            # Wait! When sub == 5 (trigger!), what is reg_idx? Let's verify how ACU trigger word encodes VaeCfg!
+            return ((eng & 0x1F) << 59) | ((sub & 0x7) << 56) | ((reg_idx & 0xF) << 52) | (val52 & ((1 << 52) - 1))
+
+        fout_val = (15) | (31 << 16) | (63 << 32)
+        rep_val = 2 << 16
+        cfg_val = (1 << 36) | (3 << 32)  # func=1, op=3 (MULADD)
+        words = [
+            acu_word(7, 0, 0x02, fout_val),  # reg 0x02 = foutSize
+            acu_word(7, 0, 0x04, rep_val),   # reg 0x04 = repeatInfo
+            acu_word(7, 1, 0x00, cfg_val),   # reg 0x10 = VaeCfg
+            acu_word(7, 5, 0x00, cfg_val),   # trigger Vae0!
+        ]
+        res = vde.decode_acu_vae_triggers_words(words)
+        self.assertEqual(len(res), 1)
+        self.assertEqual(res[0]["engine"], "Vae0")
+        self.assertEqual(res[0]["elements"], 16 * 32 * 64 * 2)
+        self.assertEqual(res[0]["ops"], 16 * 32 * 64 * 2 * 2)
+
+    def test_end_to_end_debug_false_hbm_recovers_vpu_busy_gops_and_single_axis_html(self):
+        import struct
+        import build_unified_html
+        import extract_mem_occupancy as emo
+
+        # Build a synthetic stripped (debug=False, NO .horizon.debug_info, empty details=[[]]) HBM
+        # containing both .horizon.acu_elf (1 Tae0 trigger + 1 Ipb32Vpu DESC1/TRIG for Vpu0 + 1 for Vpu1)
+        # and .horizon.vpu_elf (rmsnormheadf16_4_128 + safesoftmaxf16_2_32_36_2)!
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Build .horizon.vpu_elf
+            # Kernel 0: rmsnormheadf16_4_128 (batch=32, alignedR=256, actualR=256 -> 8192 elems * 6 ops = 49,152 ops)
+            # CB0: [511]=0 (out L1M), [510]=16384 (in L1M), [509]=32768 (gamma L1M),
+            #      followed by 10 head-op scalars at [508..499]: batch=32, alignedR=256, rcp, eps, actualR=256, stride=512, lb=4, lr=128, 2, 7
+            cb0_pairs = [
+                (0xF0016000 + 511 * 4, 0),
+                (0xF0016000 + 510 * 4, 16384),
+                (0xF0016000 + 509 * 4, 32768),
+                (0xF0016000 + 508 * 4, 32),
+                (0xF0016000 + 507 * 4, 256),
+                (0xF0016000 + 506 * 4, 0x3B800000),
+                (0xF0016000 + 505 * 4, 0x3727C5AC),
+                (0xF0016000 + 504 * 4, 256),
+                (0xF0016000 + 503 * 4, 512),
+                (0xF0016000 + 502 * 4, 4),
+                (0xF0016000 + 501 * 4, 128),
+                (0xF0016000 + 500 * 4, 2),
+                (0xF0016000 + 499 * 4, 7),
+                (0xF0003000, 6),
+                (0xF0003020, 128),
+                (0xF0003024, 4),
+                (0xF0003028, 1),
+            ]
+            cmd0_bytes = b"".join(struct.pack("<II", k, v) for k, v in cb0_pairs)
+            inst0_bytes = struct.pack("<2Q", 0x30002C0100000001, 0x8C000000C0000000)
+
+            # Kernel 1: Triton inline on Vpu1 (workgroup=256, no loop, 2 fp16x2 FMAs = 8 FLOPs/lane * 256 = 2048 ops)
+            cb1_pairs = [
+                (0xF0016000 + 511 * 4, 65536),
+                (0xF0016000 + 510 * 4, 81920),
+                (0xF0003000, 6),
+                (0xF0003020, 256),
+                (0xF0003024, 1),
+                (0xF0003028, 1),
+            ]
+            cmd1_bytes = b"".join(struct.pack("<II", k, v) for k, v in cb1_pairs)
+            inst1_bytes = struct.pack(
+                "<5Q",
+                0x0020400200000001,  # ld.l 8B
+                0x30002C0300000002,  # fma.fp16x2 (4 FLOPs)
+                0x30002C0300000003,  # fma.fp16x2 (4 FLOPs)
+                0x0040420100000003,  # st.l 8B
+                0x8C000000C0000000,  # exit
+            )
+
+            vpu_text = cmd0_bytes + cmd1_bytes + inst0_bytes + inst1_bytes
+            off_cmd0 = 0
+            off_cmd1 = len(cmd0_bytes)
+            off_inst0 = off_cmd1 + len(cmd1_bytes)
+            off_inst1 = off_inst0 + len(inst0_bytes)
+
+            v_strs = [
+                b"\x00",
+                b"_hb_g_vpu_task_command_0\x00",
+                b"_hb_g_vpu_task_command_1\x00",
+                b"_hb_g_vpu_inst_0_rmsnormheadf16_4_128\x00",
+                b"_hb_g_vpu_inst_1\x00",
+            ]
+            v_str_offs = []
+            acc = 0
+            for s in v_strs:
+                v_str_offs.append(acc)
+                acc += len(s)
+            v_strtab = b"".join(v_strs)
+
+            def elf_sym(name_off: int, info: int, val: int, sz: int) -> bytes:
+                return struct.pack("<IBBHQQ", name_off, info, 0, 1, val, sz)
+
+            v_symtab = b"".join([
+                elf_sym(0, 0, 0, 0),
+                elf_sym(v_str_offs[1], 0x11, off_cmd0, len(cmd0_bytes)),
+                elf_sym(v_str_offs[2], 0x11, off_cmd1, len(cmd1_bytes)),
+                elf_sym(v_str_offs[3], 0x12, off_inst0, len(inst0_bytes)),
+                elf_sym(v_str_offs[4], 0x12, off_inst1, len(inst1_bytes)),
+            ])
+            # .rela.dyn mapping cmd0->sym3 (inst0) and cmd1->sym4 (inst1) with r_type=2 (R_VPU_PROGRAM_START)
+            v_rela = struct.pack("<QQq", off_cmd0, (3 << 32) | 2, 0) + struct.pack(
+                "<QQq", off_cmd1, (4 << 32) | 2, 0
+            )
+            vpu_elf = _pack_minimal_elf64(
+                [
+                    (".text", 1, 0, vpu_text, 0, 0),
+                    (".strtab", 3, 0, v_strtab, 0, 0),
+                    (".symtab", 2, 0, v_symtab, 2, 24),
+                    (".rela.dyn", 4, 0, v_rela, 3, 24),
+                ],
+                e_machine=360,
+            )
+
+            # 2. Build .horizon.acu_elf (1 funcCall_0 with: 1 Tae0 trigger + Ipb32Vpu Vpu0 + Ipb32Vpu Vpu1)
+            def ipb32_vpu(sel: int, byte_addr: int, data: int) -> int:
+                return (31 << 59) | (12 << 52) | ((sel & 0xF) << 48) | (((byte_addr // 4) & 0x7FFF) << 32) | (data & 0xFFFFFFFF)
+
+            tae_trig = (4 << 59) | (5 << 56)  # Tae0 trigger
+            acu_words = [
+                tae_trig,
+                ipb32_vpu(1, 0x04, 0),  # word 1 (vaddr 8): Vpu0 slot 0 DESC1 -> rela to _hb_g_vpu_task_command_0
+                ipb32_vpu(1, 0x100, 1), # word 2: Vpu0 slot 0 TRIG
+                ipb32_vpu(2, 0x04, 0),  # word 3 (vaddr 24): Vpu1 slot 0 DESC1 -> rela to _hb_g_vpu_task_command_1
+                ipb32_vpu(2, 0x100, 1), # word 4: Vpu1 slot 0 TRIG
+                tae_trig,               # word 5: 2nd Tae0 [90..100us] so total trace span = 100000 ticks = 100.0 us
+            ]
+            acu_text = struct.pack(f"<{len(acu_words)}Q", *acu_words)
+            # Separate .dynsym (linked by .rela.dyn) vs .symtab (with extra static constant_* symbols
+            # shifting indices) to reproduce real HBDK linker layout!
+            dyn_strs = [b"\x00", b"_hb_g_vpu_task_command_0\x00", b"_hb_g_vpu_task_command_1\x00"]
+            dyn_offs = [0, len(dyn_strs[0]), len(dyn_strs[0]) + len(dyn_strs[1])]
+            a_dynstr = b"".join(dyn_strs)
+            a_dynsym = b"".join([
+                elf_sym(0, 0, 0, 0),
+                elf_sym(dyn_offs[1], 0x10, 0, 0),
+                elf_sym(dyn_offs[2], 0x10, 0, 0),
+            ])
+            a_strs = [
+                b"\x00",
+                b"_hb_const_0\x00",
+                b"_hb_const_1\x00",
+                b"funcCall_0\x00",
+            ]
+            a_offs = []
+            acc = 0
+            for s in a_strs:
+                a_offs.append(acc)
+                acc += len(s)
+            a_strtab = b"".join(a_strs)
+            a_symtab = b"".join([
+                elf_sym(0, 0, 0, 0),
+                elf_sym(a_offs[1], 0x11, 0, 64),
+                elf_sym(a_offs[2], 0x11, 64, 64),
+                elf_sym(a_offs[3], 0x12, 0, len(acu_text)),
+            ])
+            # Section indices (1-based after null section 0):
+            #   1: .text, 2: .dynstr, 3: .dynsym (sh_link=2), 4: .rela.dyn (sh_link=3 -> .dynsym!),
+            #   5: .strtab, 6: .symtab (sh_link=5)
+            a_rela = struct.pack("<QQq", 8, (1 << 32) | 9, 0) + struct.pack("<QQq", 24, (2 << 32) | 9, 0)
+            acu_elf = _pack_minimal_elf64(
+                [
+                    (".text", 1, 0, acu_text, 0, 0),
+                    (".dynstr", 3, 0, a_dynstr, 0, 0),
+                    (".dynsym", 11, 0, a_dynsym, 2, 24),
+                    (".rela.dyn", 4, 0, a_rela, 3, 24),
+                    (".strtab", 3, 0, a_strtab, 0, 0),
+                    (".symtab", 2, 0, a_symtab, 5, 24),
+                ],
+                e_machine=361,
+            )
+
+            top_hbm = _pack_minimal_elf64(
+                [
+                    (".horizon.acu_elf", 1, 0, acu_elf, 0, 0),
+                    (".horizon.vpu_elf", 1, 0, vpu_elf, 0, 0),
+                ],
+                e_machine=0,
+            )
+            hbm_path = os.path.join(tmp, "stripped_vpu.hbm")
+            with open(hbm_path, "wb") as fh:
+                fh.write(top_hbm)
+
+            # 3. Mock hbrt4-disas script (1 task, empty registers)
+            fake_disas = os.path.join(tmp, "mock_disas.sh")
+            with open(fake_disas, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\necho 'core_id: 0'\necho '[tasks]:'\necho 'key: Instruction; funcCall_0'\n")
+            os.chmod(fake_disas, 0o755)
+
+            # 4. Build .core_0.log (1000 ticks/us): Tae0 [0..40us], Vpu0 [40..80us], Vpu1 [50..90us], Store0 [90..100us]
+            # Union VPU busy = [40..90us] = 50.0 us!
+            log_path = os.path.join(tmp, "run.core_0.log")
+            with open(log_path, "w", encoding="utf-8") as fh:
+                fh.write("ReportJobId130 0\n")
+                fh.write("Tae0Start 0\nTae0End 40000\n")
+                fh.write("Vpu0Start 40000\nVpu1Start 50000\n")
+                fh.write("Vpu0End 80000\nVpu1End 90000\n")
+                fh.write("Tae0Start 90000\nTae0End 100000\n")
+
+            # 5. Build stripped perf.json (details = [[]] -> completely empty!)
+            pj_path = os.path.join(tmp, "perf.json")
+            with open(pj_path, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "summary": {
+                            "model info": {"BPU march": "nash-p"},
+                            "performance": {
+                                "latency (us)": 100.0,
+                                "latency (ms)": 0.1,
+                                "BPU OPs per run (effective)": 400_000_000,
+                            },
+                            "DDR access data": {
+                                "DDR loaded bytes per run": 0,
+                                "DDR stored bytes per run": 0,
+                                "L2M loaded bytes per run": 0,
+                                "L2M stored bytes per run": 0,
+                                "l2 memory": 0,
+                            },
+                            "layer details": [],
+                        },
+                        "details": [[]],
+                    },
+                    fh,
+                )
+
+            occ = emo.extract_core_occupancy(
+                hbm_path=hbm_path,
+                hwperf_log_path=log_path,
+                perf_json_path=pj_path,
+                label="stripped_vpu_test",
+                disas_bin=fake_disas,
+                bin_us=10,
+            )
+            s = occ["summary"]
+            # VPU busy time MUST be recovered from Vpu0 U Vpu1 = 50.0 us even when details=[[]]!
+            self.assertAlmostEqual(s["vpu_busy_us"], 50.0, places=1)
+            self.assertAlmostEqual(s["unit_busy_us"]["VPU"], 50.0, places=1)
+            self.assertEqual(s["vpu_launches"], 2)
+            # VPU ops = 49,152 (rmsnormheadf16) + 2,048 (triton fma) = 51,200 ops
+            self.assertGreaterEqual(s["vpu_ops_m"], 0.05)
+            self.assertGreater(s["vpu_active_gops"], 0.9)
+            self.assertEqual(len(occ["vpu_breakdown"]), 2)
+            self.assertIn("util_vpu", occ["curves"])
+            self.assertIn("vpu_gops", occ["curves"])
+            self.assertGreater(max(occ["curves"]["vpu_gops"]), 0.5)
+            self.assertGreater(max(occ["curves"]["util_vpu"]), 0.9)
+
+            # Verify unified HTML renders single-axis compute mode switcher + VPU kernel breakdown table
+            out_html = os.path.join(tmp, "vpu_report.html")
+            build_unified_html.generate_all_in_one_html(
+                variants=[{"key": "vpu_demo", "display": "Stripped VPU Demo", "l1": None, "l2": occ}],
+                title="VPU Disassembly Compute Report",
+                out_path=out_html,
+            )
+            with open(out_html, encoding="utf-8") as fh:
+                html_txt = fh.read()
+            self.assertIn("compChartMode", html_txt)
+            self.assertIn("vpuKernelTable", html_txt)
+            self.assertIn("rmsnormheadf16_4_128", html_txt)
 
 
 if __name__ == "__main__":

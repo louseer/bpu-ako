@@ -29,6 +29,7 @@ if HERE not in sys.path:
 import chip_specs  # noqa: E402
 import l2m_whatif_simulator as l2m_sim  # noqa: E402
 import phase_classifier  # noqa: E402
+import vpu_disas_engine as vde  # noqa: E402
 from acu_disas_engine import (  # noqa: E402, F401
     BROADCAST_VAE_ENG,
     HW_MAP_ENG,
@@ -91,7 +92,8 @@ def extract_core_occupancy(
 ) -> Dict[str, Any]:
     """Run Layer-2 B30 ACU disassembly + HWPERF 1:1 alignment for one core and return payload dict."""
     resolved_disas = disas_bin or shutil.which("hbrt4-disas") or "hbrt4-disas"
-    pj = json.load(open(perf_json_path, encoding="utf-8"))
+    with open(perf_json_path, encoding="utf-8") as fh_pj:
+        pj = json.load(fh_pj)
     csg = (
         pj["coreSummaryGroup"][core]
         if "coreSummaryGroup" in pj and core < len(pj["coreSummaryGroup"])
@@ -209,6 +211,11 @@ def extract_core_occupancy(
     bw = {k: np.zeros(nbins, dtype=np.float64) for k in (
         "ddr_ld_wt", "ddr_ld_act", "ddr_ld_in", "ddr_st_act", "ddr_st_out", "l2m_ld", "l2m_st"
     )}
+    vpu_ops_per_bin = np.zeros(nbins, dtype=np.float64)
+    vae_ops_per_bin = np.zeros(nbins, dtype=np.float64)
+    vae_total_ops = 0
+    seg_vae_ops: Counter = Counter()
+    seg_vpu_ops: Counter = Counter()
     seg_bytes = {k: Counter() for k in bw}
     seg_tae_ivs: Dict[str, list] = defaultdict(list)
     seg_all_ivs: Dict[str, list] = defaultdict(list)
@@ -247,7 +254,16 @@ def extract_core_occupancy(
             val52 = w & ((1 << 52) - 1)
             if sub != 5:
                 regs[eng][reg_idx] = val52
+                if eng == BROADCAST_VAE_ENG:
+                    for v_eng in vde.VAE_ENG_MAP:
+                        regs[v_eng][reg_idx] = val52
                 continue
+
+            go_reg_idx = ((sub & 0x3) << 4) | (b6 >> 4)
+            regs[eng][go_reg_idx] = val52
+            if eng == BROADCAST_VAE_ENG:
+                for v_eng in vde.VAE_ENG_MAP:
+                    regs[v_eng][go_reg_idx] = val52
 
             t_seq += 1
             r = regs[eng]
@@ -270,6 +286,15 @@ def extract_core_occupancy(
                     s = v & 0xFFFF
                     sz = ((v >> 16) & 0xFFFF) + 1
                     l1m_events.append((t_s, t_e, False, s, s + sz, layer_str))
+                cfg_v = r.get(0x10, 0)
+                func_v = (cfg_v >> 36) & 0xF
+                tsz_v = r.get(0x06, 0) if func_v == 5 else (r.get(0x02, 0) or r.get(0x06, 0))
+                rep_v = max(1, (r.get(0x04, 0) >> 16) & 0xFFFF)
+                bcast_ops = vde._vae_tensor_elements(tsz_v) * rep_v * vde._vae_ops_per_elem(cfg_v) * 5
+                if bcast_ops > 0:
+                    vae_total_ops += bcast_ops
+                    seg_vae_ops[seg_name] += bcast_ops
+                    add_bytes_to_bins(vae_ops_per_bin, t_s, t_e, float(bcast_ops))
                 raw_timeline.append((UNIT_GROUP_IDX["VAE"], seg_id, t_s, t_e))
                 unit_all_ivs["VAE"].append((t_s, t_e))
                 seg_all_ivs[seg_name].append((t_s, t_e))
@@ -395,6 +420,15 @@ def extract_core_occupancy(
                         s = v & 0xFFFF
                         sz = ((v >> 16) & 0xFFFF) + 1
                         l1m_events.append((t_s, t_e, is_w, s, s + sz, layer_str))
+                cfg_v = r.get(0x10, 0)
+                func_v = (cfg_v >> 36) & 0xF
+                tsz_v = r.get(0x06, 0) if func_v == 5 else (r.get(0x02, 0) or r.get(0x06, 0))
+                rep_v = max(1, (r.get(0x04, 0) >> 16) & 0xFFFF)
+                v_ops = vde._vae_tensor_elements(tsz_v) * rep_v * vde._vae_ops_per_elem(cfg_v)
+                if v_ops > 0:
+                    vae_total_ops += v_ops
+                    seg_vae_ops[seg_name] += v_ops
+                    add_bytes_to_bins(vae_ops_per_bin, t_s, t_e, float(v_ops))
 
             elif uname.startswith("Trans"):
                 ug_name = "TRANS"
@@ -418,18 +452,88 @@ def extract_core_occupancy(
             seg_all_ivs[seg_name].append((t_s, t_e))
             seg_unit_ivs[seg_name][ug_name].append((t_s, t_e))
 
-    for vr in vpu_rows_json:
-        t_s = float(vr.get("start_time (us)", vr.get("start_time", 0.0)))
-        t_e = t_s + float(vr.get("working_time (us)", vr.get("working_time", 0.0)))
-        seg_name = classify_layer(vr.get("source_layer_names", ""))
-        if seg_name not in seg_idx_map:
-            seg_idx_map[seg_name] = len(seg_order)
-            seg_order.append(seg_name)
-        seg_id = seg_idx_map[seg_name]
-        raw_timeline.append((UNIT_GROUP_IDX["VPU"], seg_id, t_s, t_e))
-        unit_all_ivs["VPU"].append((t_s, t_e))
-        seg_all_ivs[seg_name].append((t_s, t_e))
-        seg_unit_ivs[seg_name]["VPU"].append((t_s, t_e))
+    # Extract zero-debug-info VPU launches directly from .horizon.acu_elf + .horizon.vpu_elf
+    static_vpu_launches = vde.extract_acu_vpu_launches(
+        hbm_bytes=hbm_bytes,
+        hbm_secs=hbm_secs,
+        acu_bytes=acu_bytes,
+        acu_secs=acu_secs,
+        funccalls=funccalls,
+    )
+    aligned_vpu_launches: List[Dict[str, Any]] = []
+    vpu_total_ops = 0
+    vpu_l1m_rd_bytes = 0
+    vpu_l1m_wr_bytes = 0
+    vpu_engine_us = 0.0
+    vpu_align_ok = True
+    for vpu_u in ("Vpu0", "Vpu1"):
+        hw_v = hw_intervals.get(vpu_u, [])
+        st_v = static_vpu_launches.get(vpu_u, [])
+        if st_v and len(st_v) == len(hw_v):
+            for (t_s, t_e), st_item in zip(hw_v, st_v):
+                prof = st_item.get("profile") or {}
+                fc_nm = st_item.get("func_call", "")
+                wi_v = int(st_item.get("word_idx") or 0)
+                iv_off_v = dbg_index[fc_nm][0] if (has_dbg and fc_nm in dbg_index) else -1
+                l_str_v = lookup_dbg_layer(dbg_bytes, iv_off_v, wi_v) if iv_off_v >= 0 else ""
+                seg_nm_v = classify_layer(l_str_v)
+                ops_v = int(prof.get("total_ops") or 0)
+                rd_v = int(prof.get("l1m_read_bytes") or 0)
+                wr_v = int(prof.get("l1m_write_bytes") or 0)
+                vpu_total_ops += ops_v
+                vpu_l1m_rd_bytes += rd_v
+                vpu_l1m_wr_bytes += wr_v
+                vpu_engine_us += max(0.0, t_e - t_s)
+                if ops_v > 0:
+                    seg_vpu_ops[seg_nm_v] += ops_v
+                    add_bytes_to_bins(vpu_ops_per_bin, t_s, t_e, float(ops_v))
+                aligned_vpu_launches.append({
+                    "unit": vpu_u,
+                    "t_start": t_s,
+                    "t_end": t_e,
+                    "seg_name": seg_nm_v,
+                    "profile": prof,
+                })
+        else:
+            if st_v and hw_v and len(st_v) != len(hw_v):
+                vpu_align_ok = False
+            for t_s, t_e in hw_v:
+                vpu_engine_us += max(0.0, t_e - t_s)
+                aligned_vpu_launches.append({
+                    "unit": vpu_u,
+                    "t_start": t_s,
+                    "t_end": t_e,
+                    "seg_name": classify_layer(""),
+                    "profile": None,
+                })
+
+    if vpu_rows_json:
+        for vr in vpu_rows_json:
+            t_s = float(vr.get("start_time (us)", vr.get("start_time", 0.0)))
+            t_e = t_s + float(vr.get("working_time (us)", vr.get("working_time", 0.0)))
+            seg_name = classify_layer(vr.get("source_layer_names", ""))
+            if seg_name not in seg_idx_map:
+                seg_idx_map[seg_name] = len(seg_order)
+                seg_order.append(seg_name)
+            seg_id = seg_idx_map[seg_name]
+            raw_timeline.append((UNIT_GROUP_IDX["VPU"], seg_id, t_s, t_e))
+            unit_all_ivs["VPU"].append((t_s, t_e))
+            seg_all_ivs[seg_name].append((t_s, t_e))
+            seg_unit_ivs[seg_name]["VPU"].append((t_s, t_e))
+    else:
+        # On debug=False stripped HBMs, `pj["details"]` is empty (`[[]]`).
+        # Recover exact Vpu0/Vpu1 intervals from calibrated `.core_0.log` + ELF disassembly!
+        for vl in aligned_vpu_launches:
+            t_s, t_e = float(vl["t_start"]), float(vl["t_end"])
+            seg_name = str(vl["seg_name"])
+            if seg_name not in seg_idx_map:
+                seg_idx_map[seg_name] = len(seg_order)
+                seg_order.append(seg_name)
+            seg_id = seg_idx_map[seg_name]
+            raw_timeline.append((UNIT_GROUP_IDX["VPU"], seg_id, t_s, t_e))
+            unit_all_ivs["VPU"].append((t_s, t_e))
+            seg_all_ivs[seg_name].append((t_s, t_e))
+            seg_unit_ivs[seg_name]["VPU"].append((t_s, t_e))
 
     l1m_events_acu = list(l1m_events)
     l1m_events_strict = list(l1m_events)
@@ -457,6 +561,28 @@ def extract_core_occupancy(
                         vpu_ext_events += 1
                     else:
                         spu_ext_events += 1
+        if vpu_l1m == "layer_strict":
+            l1m_events = l1m_events_strict
+    elif vpu_l1m != "off" and aligned_vpu_launches:
+        # Zero-debug-info CB0 L1M pointer envelope recovery (`CB[511..]`)
+        for vl in aligned_vpu_launches:
+            prof = vl.get("profile")
+            if not prof:
+                continue
+            ptrs = prof.get("pointer_addrs") or []
+            spans = prof.get("pointer_spans") or []
+            if not ptrs:
+                continue
+            vpu_rows_matched += 1
+            t_s, t_e = float(vl["t_start"]), float(vl["t_end"])
+            for p_idx, addr_b in enumerate(ptrs):
+                span_b = spans[p_idx] if p_idx < len(spans) else 4096
+                s_slot = max(0, min(l1m_slots, int(addr_b) // 128))
+                e_slot = max(s_slot, min(l1m_slots, (int(addr_b) + int(span_b) + 127) // 128))
+                if e_slot > s_slot:
+                    l1m_events.append((t_s, t_e, False, s_slot, e_slot, ""))
+                    l1m_events_strict.append((t_s, t_e, 2, s_slot, e_slot, ""))
+                    vpu_ext_events += 1
         if vpu_l1m == "layer_strict":
             l1m_events = l1m_events_strict
 
@@ -543,6 +669,7 @@ def extract_core_occupancy(
 
     scale_gbps = 1.0 / (eff_bin_us * 1000.0)
     scale_tops = 1.0 / (eff_bin_us * 1e6)
+    scale_gops = 1.0 / (eff_bin_us * 1000.0)
 
     def arr_r(a: np.ndarray, sc: float, nd: int = 2) -> List[float]:
         return [round(float(x * sc), nd) for x in a[:n_valid_bins]]
@@ -572,6 +699,10 @@ def extract_core_occupancy(
         l2_s = l2m_1us[act_mask] if np.any(act_mask) else np.array([0.0])
         ops_g = seg_total_ops.get(seg_name, 0) / 1e9
         tops = (seg_total_ops.get(seg_name, 0) / (tae_us * 1e6)) if tae_us > 1e-3 else 0.0
+        seg_vpu_us = union_len(seg_unit_ivs[seg_name].get("VPU", []))
+        seg_vae_us = union_len(seg_unit_ivs[seg_name].get("VAE", []))
+        s_vpu_ops = seg_vpu_ops.get(seg_name, 0)
+        s_vae_ops = seg_vae_ops.get(seg_name, 0)
         segments_out.append({
             "seg": seg_name,
             "seg_idx": seg_idx_map[seg_name],
@@ -579,9 +710,15 @@ def extract_core_occupancy(
             "t_end": round(max(e for _, e in ivs), 1),
             "busy_us": round(busy_us, 1),
             "tae_us": round(tae_us, 1),
+            "vpu_us": round(seg_vpu_us, 1),
+            "vae_us": round(seg_vae_us, 1),
             "unit_us": {u: round(union_len(seg_unit_ivs[seg_name].get(u, [])), 2) for u in UNIT_GROUPS},
             "ops_g": round(ops_g, 2),
             "tops": round(tops, 2),
+            "vpu_ops_m": round(s_vpu_ops / 1e6, 2),
+            "vpu_gops": round(s_vpu_ops / (seg_vpu_us * 1e3), 2) if seg_vpu_us > 1e-3 else 0.0,
+            "vae_ops_m": round(s_vae_ops / 1e6, 2),
+            "vae_gops": round(s_vae_ops / (seg_vae_us * 1e3), 2) if seg_vae_us > 1e-3 else 0.0,
             "ddr_ld_wt_mb": round(seg_bytes["ddr_ld_wt"][seg_name] / 1048576.0, 2),
             "ddr_ld_act_mb": round(seg_bytes["ddr_ld_act"][seg_name] / 1048576.0, 2),
             "ddr_ld_in_mb": round(seg_bytes["ddr_ld_in"][seg_name] / 1048576.0, 2),
@@ -602,6 +739,10 @@ def extract_core_occupancy(
         unit_all_ivs["TAE"] + unit_all_ivs["VAE"] + unit_all_ivs["VPU"]
         + unit_all_ivs["TRANS"] + unit_all_ivs["AAE"]
     )
+    vpu_union_us = union_len(unit_all_ivs["VPU"])
+    vae_union_us = union_len(unit_all_ivs["VAE"])
+    vpu_breakdown = vde.summarize_vpu_kernels(aligned_vpu_launches) if aligned_vpu_launches else []
+    n_vpu_hw = len(hw_intervals.get("Vpu0", [])) + len(hw_intervals.get("Vpu1", []))
     summary = {
         "label": label,
         "chip_spec": spec,
@@ -628,13 +769,25 @@ def extract_core_occupancy(
         "vpu_l1m_mode": vpu_l1m,
         "vpu_l1m_ext_events": vpu_ext_events,
         "vpu_rows": len(vpu_rows_json),
+        "vpu_launches": len(aligned_vpu_launches),
+        "vpu_align_ok": vpu_align_ok,
+        "vpu_engine_us": round(vpu_engine_us, 1),
+        "vpu_ops_m": round(vpu_total_ops / 1e6, 3),
+        "vpu_ops_g": round(vpu_total_ops / 1e9, 4),
+        "vpu_active_gops": round(vpu_total_ops / (vpu_union_us * 1e3), 2) if vpu_union_us > 1e-3 else 0.0,
+        "vpu_whole_gops": round(vpu_total_ops / (lat_us * 1e3), 2) if lat_us > 1e-3 else 0.0,
+        "vpu_l1m_rd_mb": round(vpu_l1m_rd_bytes / 1048576.0, 2),
+        "vpu_l1m_wr_mb": round(vpu_l1m_wr_bytes / 1048576.0, 2),
+        "vae_ops_g": round(vae_total_ops / 1e9, 4),
+        "vae_active_gops": round(vae_total_ops / (vae_union_us * 1e3), 2) if vae_union_us > 1e-3 else 0.0,
+        "vae_whole_gops": round(vae_total_ops / (lat_us * 1e3), 2) if lat_us > 1e-3 else 0.0,
         "spu_rows": len(spu_rows_json),
         "spu_rows_matched": spu_rows_matched,
         "spu_ext_events": spu_ext_events,
         "spu_busy_us": round(sum(float(r.get("working_time (us)", 0.0)) for r in spu_rows_json), 1),
         "vpu_rows_matched": vpu_rows_matched,
-        "vpu_busy_us": round(union_len(unit_all_ivs["VPU"]), 1),
-        "vpu_busy_pct": round(union_len(unit_all_ivs["VPU"]) / lat_us * 100.0, 1),
+        "vpu_busy_us": round(vpu_union_us, 1),
+        "vpu_busy_pct": round(vpu_union_us / lat_us * 100.0, 1),
         "l1m_vpu_delta_avg_mb": round(float((l1m_1us - l1m_1us_acu).mean()), 2),
         "l1m_vpu_delta_peak_mb": round(float((l1m_1us - l1m_1us_acu).max()), 2),
         "l2m_avg_mb": round(float(l2m_1us.mean()), 2),
@@ -657,7 +810,7 @@ def extract_core_occupancy(
         "total_ops_g": round(sum(seg_total_ops.values()) / 1e9, 2),
         "unit_busy_us": {u: round(union_len(unit_all_ivs[u]), 1) for u in UNIT_GROUPS},
         "comp_busy_us": round(union_len(comp_ivs), 1),
-        "n_acu_insts": sum(len(hw_intervals[u]) for u in HW_MAP_ENG.values()) + len(vpu_rows_json),
+        "n_acu_insts": sum(len(hw_intervals[u]) for u in HW_MAP_ENG.values()) + (len(vpu_rows_json) or n_vpu_hw),
     }
 
     quotas = (
@@ -717,6 +870,7 @@ def extract_core_occupancy(
     return {
         "summary": summary,
         "selfcheck": selfcheck,
+        "vpu_breakdown": vpu_breakdown,
         "l2m_reuse_audit": l2m_reuse_audit,
         "l2m_whatif": l2m_whatif,
         "units": UNIT_GROUPS,
@@ -740,8 +894,11 @@ def extract_core_occupancy(
             "l2m_ld": arr_r(bw["l2m_ld"], scale_gbps),
             "l2m_st": arr_r(bw["l2m_st"], scale_gbps),
             "tops": arr_r(ops_per_bin, scale_tops),
+            "vpu_gops": arr_r(vpu_ops_per_bin, scale_gops),
+            "vae_gops": arr_r(vae_ops_per_bin, scale_gops),
             "util_tae": unit_util_per_bin(unit_all_ivs["TAE"]),
             "util_vae": unit_util_per_bin(unit_all_ivs["VAE"]),
+            "util_vpu": unit_util_per_bin(unit_all_ivs["VPU"]),
             "util_load": unit_util_per_bin(unit_all_ivs["LOAD"]),
             "util_store": unit_util_per_bin(unit_all_ivs["STORE"]),
             "util_comp": unit_util_per_bin(comp_ivs),

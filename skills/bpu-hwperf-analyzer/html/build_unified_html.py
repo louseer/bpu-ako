@@ -178,6 +178,12 @@ def _normalize_variant(entry: Dict[str, Any]) -> Dict[str, Any]:
                 "ddr_st_out_mb": s2_match.get("ddr_st_out_mb"),
                 "l2m_ld_mb": s2_match.get("l2m_ld_mb"),
                 "l2m_st_mb": s2_match.get("l2m_st_mb"),
+                "vpu_us": s2_match.get("vpu_us"),
+                "vae_us": s2_match.get("vae_us"),
+                "vpu_ops_m": s2_match.get("vpu_ops_m"),
+                "vpu_gops": s2_match.get("vpu_gops"),
+                "vae_ops_m": s2_match.get("vae_ops_m"),
+                "vae_gops": s2_match.get("vae_gops"),
                 "ops_g": ops_g_val,
                 "tops": round(float(tops_val), 2) if tops_val else None,
                 "util_cost_pct": round(float(tops_val) / den["cost_model_peak"] * 100.0, 1) if tops_val else None,
@@ -214,6 +220,12 @@ def _normalize_variant(entry: Dict[str, Any]) -> Dict[str, Any]:
                 "ddr_st_out_mb": s2_seg.get("ddr_st_out_mb"),
                 "l2m_ld_mb": s2_seg.get("l2m_ld_mb"),
                 "l2m_st_mb": s2_seg.get("l2m_st_mb"),
+                "vpu_us": s2_seg.get("vpu_us"),
+                "vae_us": s2_seg.get("vae_us"),
+                "vpu_ops_m": s2_seg.get("vpu_ops_m"),
+                "vpu_gops": s2_seg.get("vpu_gops"),
+                "vae_ops_m": s2_seg.get("vae_ops_m"),
+                "vae_gops": s2_seg.get("vae_gops"),
                 "ops_g": s2_seg.get("ops_g"),
                 "tops": tv if tv > 0 else None,
                 "util_cost_pct": round(tv / den_default["cost_model_peak"] * 100.0, 1) if tv > 0 else None,
@@ -246,6 +258,12 @@ def _normalize_variant(entry: Dict[str, Any]) -> Dict[str, Any]:
                 "ddr_st_out_mb": s2_seg.get("ddr_st_out_mb"),
                 "l2m_ld_mb": s2_seg.get("l2m_ld_mb"),
                 "l2m_st_mb": s2_seg.get("l2m_st_mb"),
+                "vpu_us": s2_seg.get("vpu_us"),
+                "vae_us": s2_seg.get("vae_us"),
+                "vpu_ops_m": s2_seg.get("vpu_ops_m"),
+                "vpu_gops": s2_seg.get("vpu_gops"),
+                "vae_ops_m": s2_seg.get("vae_ops_m"),
+                "vae_gops": s2_seg.get("vae_gops"),
                 "ops_g": s2_seg.get("ops_g"),
                 "tops": tv if tv > 0 else None,
                 "util_cost_pct": round(tv / den["cost_model_peak"] * 100.0, 1) if tv > 0 else None,
@@ -316,6 +334,7 @@ def _normalize_variant(entry: Dict[str, Any]) -> Dict[str, Any]:
         "degrade_reason": degrade_reason,
         "l2_summary": l2["summary"] if l2 else None,
         "l2_selfcheck": l2.get("selfcheck") if l2 else None,
+        "l2_vpu_breakdown": l2.get("vpu_breakdown") if l2 else None,
         "l2_reuse_audit": l2.get("l2m_reuse_audit") if l2 else None,
         "l2_whatif": l2.get("l2m_whatif") if l2 else None,
         "l2_bin_us": l2["bin_us"] if l2 else None,
@@ -389,13 +408,17 @@ def main() -> None:
             k, v = item.split("=", 1)
             disp_map[k.strip()] = v.strip()
 
+    def _load_json(p: str) -> Any:
+        with open(p, encoding="utf-8") as fh:
+            return json.load(fh)
+
     variants_in: List[Dict[str, Any]] = []
     for item in args.variant:
         k, rhs = item.split("=", 1)
         k = k.strip()
         parts = [p.strip() for p in rhs.split(",") if p.strip()]
         if len(parts) == 1:
-            doc = json.load(open(parts[0], encoding="utf-8"))
+            doc = _load_json(parts[0])
             if "l1" in doc or "l2" in doc:
                 variants_in.append({
                     "key": k,
@@ -410,14 +433,14 @@ def main() -> None:
             else:
                 variants_in.append({"key": k, "display": disp_map.get(k, k), "l1": doc, "l2": None})
         else:
-            l1_doc = json.load(open(parts[0], encoding="utf-8"))
-            l2_doc = json.load(open(parts[1], encoding="utf-8"))
+            l1_doc = _load_json(parts[0])
+            l2_doc = _load_json(parts[1])
             variants_in.append({"key": k, "display": disp_map.get(k, k), "l1": l1_doc, "l2": l2_doc})
 
     for item in args.payload:
         k, path = item.split("=", 1)
         k = k.strip()
-        l2_doc = json.load(open(path.strip(), encoding="utf-8"))
+        l2_doc = _load_json(path.strip())
         variants_in.append({"key": k, "display": disp_map.get(k, k), "l1": None, "l2": l2_doc})
 
     out = generate_all_in_one_html(variants=variants_in, title=args.title, out_path=args.out)

@@ -53,6 +53,8 @@ def verify_single_html(
         if target_el is None:
             raise RuntimeError("Neither #cvOcc nor #tlCanvas is visible in rendered HTML")
 
+        target_el.scroll_into_view_if_needed()
+        page.wait_for_timeout(60)
         box = target_el.bounding_box()
         if box is None:
             raise RuntimeError("Could not obtain bounding box for interactive canvas")
@@ -109,12 +111,21 @@ def verify_single_html(
         page.click("#btnReset")
         page.wait_for_timeout(80)
 
-        # 5. VPU bound selector check (when visible)
+        # 5. VPU bound selector & single-axis compute mode selector check (when visible)
         vpu_sel = page.query_selector("#vpuBoundSel")
         if vpu_sel and vpu_sel.is_visible():
             page.select_option("#vpuBoundSel", "acu")
             page.wait_for_timeout(60)
             page.select_option("#vpuBoundSel", "layer")
+
+        comp_sel = page.query_selector("#compChartMode")
+        if comp_sel and comp_sel.is_visible():
+            for mode_val in ("util", "vpu_vae", "tae"):
+                page.select_option("#compChartMode", mode_val)
+                page.wait_for_timeout(50)
+                cur_cm = page.evaluate("state.compChartMode")
+                if cur_cm != mode_val:
+                    errors.append(f"Expected compChartMode={mode_val!r}, got {cur_cm!r}")
 
         # 5b. L2M What-If quota selector & quick strip check (when present)
         l2m_sel = page.query_selector("#l2mQuotaSel")
@@ -136,9 +147,14 @@ def verify_single_html(
                 page.select_option("#l2mQuotaSel", "actual")
                 page.wait_for_timeout(60)
 
-        # 6. Segment table & 7-unit busy bars linkage
+        # 6. Segment table, VPU disassembled kernel table & 7-unit busy bars linkage
         page.click("#subBtnTable")
         page.wait_for_timeout(100)
+        has_vpu_bd = page.evaluate("Boolean((curVar().l2_vpu_breakdown || []).length > 0)")
+        if has_vpu_bd:
+            vpu_tbl = page.query_selector("#vpuKernelTable")
+            if vpu_tbl is None or not vpu_tbl.is_visible():
+                errors.append("Expected #vpuKernelTable to be visible when l2_vpu_breakdown is non-empty")
         seg_rows = page.query_selector_all("#segTable tbody tr")
         if seg_rows:
             seg_rows[0].click()

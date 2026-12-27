@@ -351,8 +351,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     </div>
 
     <div id="subTabs">
-      <button id="subBtnCurves" class="sub-tab-btn active">L1M / L2M Occupancy 与 DDR / L2M / TOPS 四联同步曲线（拖拽框选自动放大 &amp; 十字准星联动）</button>
-      <button id="subBtnTable" class="sub-tab-btn">选区硬件单元统计 · L2M 复用审计 · 四账合一阶段明细表</button>
+      <button id="subBtnCurves" class="sub-tab-btn active">L1M / L2M Occupancy 与 DDR / L2M / TAE / VPU 单轴同步曲线（拖拽框选自动放大 &amp; 十字准星联动）</button>
+      <button id="subBtnTable" class="sub-tab-btn">选区硬件单元统计 · VPU 反汇编算子拆解 · L2M 复用审计 · 四账合一阶段明细表</button>
       <input id="filterBox" type="text" placeholder="按阶段名过滤 (如 attn / encoder / blocks)...">
     </div>
 
@@ -415,24 +415,38 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       <div class="curve-card" id="cardTops">
         <div class="curve-hdr">
-          <span class="curve-title" id="titleTops">4. 有效算力（左轴 TAE TOPS · 动态频率双分母）与核心硬件单元忙碌率（右轴 %）</span>
-          <div class="curve-legend">
-            <span class="cl-item"><span class="cl-sw" style="background:#1d4ed8"></span>瞬时有效 TOPS (左轴)</span>
-            <span class="cl-item"><span class="cl-sw dash" style="border-color:#0f172a"></span>理论代价模型峰值</span>
-            <span class="cl-item"><span class="cl-sw dash" style="border-color:#dc2626"></span>微基准实测上限</span>
-            <span class="cl-item"><span class="cl-sw" style="background:#16a34a"></span>ANY_COMP 忙碌率 % (右轴)</span>
-            <span class="cl-item"><span class="cl-sw" style="background:#ea580c"></span>VAE 忙碌率 % (右轴)</span>
-            <span class="cl-item"><span class="cl-sw" style="background:#9333ea"></span>TAE 忙碌率 % (右轴)</span>
-          </div>
+          <span class="curve-title">
+            <span id="titleTops">4. TAE 矩阵有效算力曲线（单轴 TOPS · 动态频率双分母）</span>
+            <select id="compChartMode" class="mini-sel" style="background:#eff6ff;border-color:#93c5fd;color:#1e40af;font-weight:600" title="严格单 Y 轴切换：TAE 矩阵 TOPS / 核心计算单元忙碌率 (%) / VPU &amp; VAE 矢量 GOPS">
+              <option value="tae">单轴视图: TAE 矩阵算力 (TOPS)</option>
+              <option value="util">单轴视图: 计算单元忙碌率 (0–100% · 含 VPU)</option>
+              <option value="vpu_vae">单轴视图: VPU &amp; VAE 矢量算力 (GOPS)</option>
+            </select>
+          </span>
+          <div class="curve-legend" id="legendTops"></div>
         </div>
         <div class="curve-body"><canvas id="cvTops"></canvas></div>
         <div class="curve-foot" id="footTops"></div>
+      </div>
+
+      <div class="curve-card" id="cardVpu" style="display:none">
+        <div class="curve-hdr">
+          <span class="curve-title" id="titleVpu">5. VPU (SIMD/SFU) &amp; VAE 矢量有效算力曲线（单轴 GOPS · HBM .horizon.vpu_elf + ACU 64-bit 反汇编）</span>
+          <div class="curve-legend" id="legendVpu">
+            <span class="cl-item"><span class="cl-sw" style="background:#6a4ce2"></span>VPU 有效算力 (GOPS)</span>
+            <span class="cl-item"><span class="cl-sw area" style="background:#a78bfa"></span>VPU 算力填充带</span>
+            <span class="cl-item"><span class="cl-sw" style="background:#f47230"></span>VAE 有效算力 (GOPS)</span>
+          </div>
+        </div>
+        <div class="curve-body"><canvas id="cvVpu"></canvas></div>
+        <div class="curve-foot" id="footVpu"></div>
       </div>
     </div>
 
     <div id="tablePanel" style="display:none">
       <div class="section-hdr"><span id="unitBarsHdr">选区内各硬件单元忙碌并集统计</span></div>
       <div class="unit-bars" id="unitBars"></div>
+      <div id="vpuKernelWrap" style="display:none"></div>
       <div id="l2mWhatIfWrap" style="display:none"></div>
       <div id="l2mAuditWrap" style="display:none"></div>
       <div class="section-hdr">
@@ -458,7 +472,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     ① <b>账本一（定义字节有效带宽）</b>：从编译前部署 <code>.bc</code> 提取最小必需张量字节并对多核 <code>repeat/split/onlycore</code> 去重；
     ② <b>账本二（DDR 五分类流量与 Spill）</b>：依据 <code>hbrt4-disas --internal</code> GPR 映射表将每条 Load/Store 精确归入 <code>Weight/Const</code>、<code>Temp Activation (Spill)</code>、<code>ModelInput/Output</code> 与 <code>L2M</code>，与 <code>hbdk4-perf</code> 官方计数器 0 字节误差对齐；
     ③ <b>账本三（1μs L1M/L2M 精确活区）</b>：按 B30 64-bit ACU 指令槽位与板端 <code>hwperf</code> 硬件时间戳逐条 1:1 追踪代际生命周期（支持一键切换 VPU/SPU 层包络上界、严格下界与纯 ACU 基线）；
-    ④ <b>账本四（动态频率双分母 TOPS）</b>：读取板端 <code>devfreq</code> 实际频率线性换算理论代价模型峰值与微基准实测上限（原生同构支持 J6P、提频版 J6P 与 S6P）。
+    ④ <b>账本四（动态频率双分母 TOPS）</b>：读取板端 <code>devfreq</code> 实际频率线性换算理论代价模型峰值与微基准实测上限（原生同构支持 J6P、提频版 J6P 与 S6P）；
+    ⑤ <b>VPU &amp; VAE 矢量有效算力反汇编</b>：无需 <code>debug_info</code>，直接解码 HBM 内嵌 <code>.horizon.vpu_elf</code>（64-bit VPU ISA / 循环行程 / <code>CB0</code> 标量）与 <code>.horizon.acu_elf</code>（<code>Ipb32Vpu</code> / <code>Apb32Iaid</code> / <code>VAE</code> 触发链），与板端 <code>.core_0.log</code> <code>Vpu0/Vpu1</code> 硬件时间戳 1:1 对齐还原微秒级 GOPS 曲线与 Kernel 算术强度。
   </footer>
 </div>
 <div id="tooltip"></div>
@@ -472,8 +487,8 @@ const PALETTE = [
   "#c026d3", "#dc2626", "#059669", "#b45309", "#9333ea", "#0369a1"
 ];
 const UNIT_COLORS = {
-  LOAD: "#2563eb", STORE: "#dc2626", TAE: "#0d9488", VAE: "#ea580c",
-  VPU: "#7c3aed", TRANS: "#d97706", AAE: "#16a34a", SPU: "#0284c7"
+  LOAD: "#257de0", STORE: "#ec4647", TAE: "#00b894", VAE: "#f47230",
+  VPU: "#6a4ce2", TRANS: "#f2a600", AAE: "#008a17", SPU: "#0284c7"
 };
 const PAD_L = 82, PAD_R = 54;
 
@@ -483,6 +498,7 @@ let state = {
   subTab: "curves",
   dragMode: "zoom",     // "zoom" (default Brush-to-Zoom!) | "select" (range overlay only) | "pan"
   vpuBound: "layer",    // "layer" | "strict" | "acu"
+  compChartMode: "tae", // "tae" | "util" | "vpu_vae" (strictly single-Y-axis per mode)
   l2mQuotaMode: "actual", // "actual" | quota key string (e.g. "0", "4", "6", "8", "12", "16", "24")
   viewT0: 0,
   viewT1: 100,
@@ -753,7 +769,8 @@ function computeRangeMetrics(t0, t1) {
     const effL2 = getEffectiveL2mState(v);
     let l1Weighted = 0, l1Max = 0, l2Weighted = 0, l2Max = 0, wSumUs = 0;
     let wt = 0, lAct = 0, lIn = 0, sAct = 0, sOut = 0, l2Ld = 0, l2St = 0;
-    let topsW = 0, compW = 0, taeW = 0, vaeW = 0, ldW = 0, stW = 0;
+    let topsW = 0, vpuGopsW = 0, vaeGopsW = 0;
+    let compW = 0, taeW = 0, vaeW = 0, vpuW = 0, ldW = 0, stW = 0;
 
     for (let i = i0; i < i1; i++) {
       const binStart = i * b, binEnd = (i + 1) * b;
@@ -774,9 +791,12 @@ function computeRangeMetrics(t0, t1) {
       l2Ld += ((effL2.l2m_ld && effL2.l2m_ld[i]) || 0) * fac;
       l2St += ((effL2.l2m_st && effL2.l2m_st[i]) || 0) * fac;
       topsW += (c.tops[i] || 0) * wUs;
+      vpuGopsW += (c.vpu_gops ? (c.vpu_gops[i] || 0) : 0) * wUs;
+      vaeGopsW += (c.vae_gops ? (c.vae_gops[i] || 0) : 0) * wUs;
       compW += (c.util_comp ? (c.util_comp[i] || 0) : 0) * wUs;
       taeW += (c.util_tae ? (c.util_tae[i] || 0) : 0) * wUs;
       vaeW += (c.util_vae ? (c.util_vae[i] || 0) : 0) * wUs;
+      vpuW += (c.util_vpu ? (c.util_vpu[i] || 0) : 0) * wUs;
       ldW += (c.util_load ? (c.util_load[i] || 0) : 0) * wUs;
       stW += (c.util_store ? (c.util_store[i] || 0) : 0) * wUs;
     }
@@ -793,9 +813,16 @@ function computeRangeMetrics(t0, t1) {
       wt, lAct, lIn, sAct, sOut, ddrLd, ddrSt, ddrTot, ddrBw,
       l2Ld, l2St, l2Bw,
       topsAvg: topsW / denomUs,
+      vpuGopsAvg: vpuGopsW / denomUs,
+      vpuActiveGops: vpuW > 1e-6 ? (vpuGopsW / vpuW) : 0.0,
+      vpuOpsM: vpuGopsW / 1000.0,
+      vaeGopsAvg: vaeGopsW / denomUs,
+      vaeActiveGops: vaeW > 1e-6 ? (vaeGopsW / vaeW) : 0.0,
+      vaeOpsM: vaeGopsW / 1000.0,
       compPct: (compW / denomUs) * 100.0,
       taePct: (taeW / denomUs) * 100.0,
       vaePct: (vaeW / denomUs) * 100.0,
+      vpuPct: (vpuW / denomUs) * 100.0,
       ldPct: (ldW / denomUs) * 100.0,
       stPct: (stW / denomUs) * 100.0,
     };
@@ -915,10 +942,13 @@ function renderTopAndKpis() {
     const l2St = full ? effL2.summaryL2St : m.l2St;
     const l2Tag = effL2.isSim ? `推算 ${l2Cap}M` : `实测 ${l2Cap}M`;
 
+    const vpuTagSummary = (l2s.vpu_busy_us > 0 || m.vpuPct > 0.05)
+      ? ` &nbsp;|&nbsp; VPU 活跃 <b style="color:#6a4ce2">${fmt(full && l2s.vpu_active_gops ? l2s.vpu_active_gops : m.vpuActiveGops, 1)} GOPS</b> (忙 ${fmt(full ? l2s.vpu_busy_pct : m.vpuPct, 1)}%)`
+      : "";
     document.getElementById("rangeSummary").innerHTML =
       `L1M 均 <b>${fmt(l1Avg)} MiB (${fmt(l1Avg/l1Cap*100,1)}%)</b> / 峰 ${fmt(l1Pk)} MiB &nbsp;|&nbsp; ` +
       `L2M [${l2Tag}] 均 <b>${fmt(l2Avg)} MiB (${l2Cap>0?fmt(l2Avg/l2Cap*100,1)+'%':'-'})</b> / 峰 ${fmt(l2Pk)} MiB &nbsp;|&nbsp; ` +
-      `激活 Spill 写 <b style="color:#dc2626">${fmt(sAct, 2)} MiB</b> / 重读 <b>${fmt(lAct, 2)} MiB</b>`;
+      `激活 Spill 写 <b style="color:#dc2626">${fmt(sAct, 2)} MiB</b> / 重读 <b>${fmt(lAct, 2)} MiB</b>` + vpuTagSummary;
 
     const effBwFull = v.defined_bytes_mb ? (v.defined_bytes_mb * 1048.576 / Math.max(v.latency_us, 0.001)) : null;
     const measBw = full ? (ddrTot * 1048.576 / Math.max(v.latency_us, 0.001)) : m.ddrBw;
@@ -932,12 +962,17 @@ function renderTopAndKpis() {
     const mw = (v.mac_waterfall && v.mac_waterfall.whole_chip) ? v.mac_waterfall.whole_chip : null;
     const hasIdealMac = !!(mw && mw.ideal_mac_us > 0);
     const topsPrimary = (full && v.whole_tops_a) ? v.whole_tops_a : m.topsAvg;
+    const vpuActG = full ? (l2s.vpu_active_gops || m.vpuActiveGops || 0) : m.vpuActiveGops;
+    const vpuBusyPct = full ? (l2s.vpu_busy_pct || m.vpuPct || 0) : m.vpuPct;
+    const vpuSubNote = (vpuActG > 0 || vpuBusyPct > 0.05)
+      ? ` · VPU ${fmt(vpuActG, 1)} GOPS (忙${fmt(vpuBusyPct, 1)}%)`
+      : "";
     const kpiTopsVal = (full && hasIdealMac)
       ? `${fmt(topsPrimary, 2)} T · MAC ${fmt(mw.effective_mac_util_pct, 1)}%`
-      : `${fmt(topsPrimary, 2)} TOPS · 忙 ${fmt(m.compPct, 1)}%`;
+      : (topsPrimary > 0 ? `${fmt(topsPrimary, 2)} TOPS · 忙 ${fmt(m.compPct, 1)}%` : `VPU ${fmt(vpuActG, 1)} GOPS · 忙 ${fmt(m.compPct, 1)}%`);
     const kpiTopsSub = (full && hasIdealMac)
-      ? `${v.equiv_int8_tops ? "物理INT8 " + fmt(v.equiv_int8_tops, 2) + "T · " : ""}TAE占空 ${fmt(mw.tae_duty_cycle_pct, 1)}% × 几何 ${fmt(mw.tae_active_geom_eff_pct, 1)}% · 忙 ${fmt(m.compPct, 1)}%`
-      : `TAE ${fmt(m.taePct,1)}% / VAE ${fmt(m.vaePct,1)}% · 峰值 ${taeDen.cost_model_peak}/${taeDen.measured_limit}T`;
+      ? `${v.equiv_int8_tops ? "等效" + fmt(v.equiv_int8_tops, 1) + "T · " : ""}TAE ${fmt(mw.tae_duty_cycle_pct, 1)}%×几何${fmt(mw.tae_active_geom_eff_pct, 1)}%${vpuSubNote}`
+      : `TAE ${fmt(m.taePct,1)}% · VAE ${fmt(m.vaePct,1)}%${vpuSubNote || (" · 峰值 " + taeDen.cost_model_peak + "T")}`;
 
     const cards = [
       {cls: "", lbl: full ? "端到端中位数延迟 (5 runs)" : "当前视窗/选区跨度", val: full ? `${fmt(v.latency_ms, 3)} ms` : fmtTimeSpan(m.durUs), sub: full ? `${fmt(1000.0/Math.max(1e-3,v.latency_ms), 2)} FPS · 极差噪声 ${fmt(v.noise_us, 1)} μs · ${v.n_cores} 核` : `[${fmtMs(rt0)} ~ ${fmtMs(rt1)}] · 占整网 ${fmt(m.durUs/v.latency_us*100,1)}%`},
@@ -981,8 +1016,12 @@ function renderTopAndKpis() {
         ? `<b>${fmt(vr.whole_tops_a, 2)} T</b>` + (vr.equiv_int8_tops ? ` <span style="color:#64748b;font-size:10px">(等效${fmt(vr.equiv_int8_tops, 2)}T)</span>` : "")
         : "—";
       const macCell = (vrmw && vrmw.ideal_mac_us > 0)
-        ? `<b style="color:#0d9488">${fmt(vrmw.effective_mac_util_pct, 2)}%</b> <span style="color:#64748b;font-size:10px">(TAE ${fmt(vrmw.tae_duty_cycle_pct, 1)}% · 忙 ${compPct})</span>`
+        ? `<b style="color:#008a17">${fmt(vrmw.effective_mac_util_pct, 2)}%</b> <span style="color:#64748b;font-size:10px">(TAE ${fmt(vrmw.tae_duty_cycle_pct, 1)}% · 忙 ${compPct})</span>`
         : `<span style="color:#64748b">忙 ${compPct}</span>`;
+      const vpuCell = (ls && (ls.vpu_busy_us > 0 || ls.vpu_active_gops > 0))
+        ? `<b>${fmt(ls.vpu_busy_us / 1000.0, 2)} ms</b> (${fmt(ls.vpu_busy_pct, 1)}%)` +
+          (ls.vpu_active_gops > 0 ? ` · <b style="color:#6a4ce2">${fmt(ls.vpu_active_gops, 1)} GOPS</b>` : "")
+        : "—";
       return `<tr data-vi="${idx}" class="${idx===state.varIdx?'active-var':''}">
         <td><b>${idx===state.varIdx?'▶ ':''}${vr.display}</b></td>
         <td>${vr.chip_spec.name} (${fmt(vr.chip_spec.freq_ghz,2)} GHz)</td>
@@ -994,13 +1033,14 @@ function renderTopAndKpis() {
         <td class="${ls && ls.ddr_st_act_mb > 0.1 ? 'spill-hi' : 'spill-ok'}">${ls ? fmt(ls.ddr_st_act_mb, 2)+' MiB' : '—'}</td>
         <td>${ls ? fmt(ls.l2m_ld_mb,1)+' / '+fmt(ls.l2m_st_mb,1)+' M' : '—'}</td>
         <td>${topsCell}</td>
+        <td>${vpuCell}</td>
         <td>${macCell}</td>
       </tr>`;
     }).join("");
-    cmpWrap.innerHTML = `<div style="font-size:11px;font-weight:700;color:#334155;margin-bottom:4px;">多变体四账合一横向对照表（点击任意行一键切换该变体的时间轴、MAC 利用率归因与 L1M/L2M 曲线）：</div>
+    cmpWrap.innerHTML = `<div style="font-size:11px;font-weight:700;color:#334155;margin-bottom:4px;">多变体四账合一横向对照表（点击任意行一键切换该变体的时间轴、MAC 利用率归因、VPU 有效算力与 L1M/L2M 曲线）：</div>
       <div style="overflow-x:auto"><table class="data-tbl" id="cmpTable"><thead><tr>
       <th>编译变体</th><th>芯片与频率</th><th>板端中位数延迟</th><th>定义 / 实测 DDR (放大比)</th>
-      <th>L1M 均 / 峰</th><th>L2M 均 / 峰</th><th>DDR 权重读 / 激活重读</th><th>DDR 激活 Spill 写</th><th>L2M 读 / 写</th><th>有效算力 (等效INT8)</th><th>三档 MAC 利用率</th>
+      <th>L1M 均 / 峰</th><th>L2M 均 / 峰</th><th>DDR 权重读 / 激活重读</th><th>DDR 激活 Spill 写</th><th>L2M 读 / 写</th><th>TAE 算力 (等效INT8)</th><th>VPU 忙碌 / 有效算力</th><th>三档 MAC 利用率</th>
     </tr></thead><tbody>${rowsHtml}</tbody></table></div>`;
     cmpWrap.querySelectorAll("tbody tr").forEach(tr => {
       tr.onclick = () => switchVariant(Number(tr.getAttribute("data-vi")));
@@ -1338,12 +1378,27 @@ function drawCurveFrame(cvId, H, yMaxLeft, yUnitLeft, drawFn, yMaxRight=null, yU
   drawSelectionAndCrosshair(ctx, W, topY, botY);
 }
 
+function niceUpperBound(rawVal, minFloor = 4.0) {
+  const v = Math.max(minFloor, rawVal || 0);
+  const exp = Math.pow(10, Math.floor(Math.log10(v)));
+  const frac = v / exp;
+  let nice = 10;
+  if (frac <= 1.2) nice = 1.2;
+  else if (frac <= 1.6) nice = 1.6;
+  else if (frac <= 2.0) nice = 2.0;
+  else if (frac <= 4.0) nice = 4.0;
+  else if (frac <= 6.0) nice = 6.0;
+  else if (frac <= 8.0) nice = 8.0;
+  return nice * exp;
+}
+
 function drawCurves() {
   const v = curVar();
   const notice = document.getElementById("degradeNotice");
   const cardOcc = document.getElementById("cardOcc");
   const cardL2m = document.getElementById("cardL2m");
   const cardTops = document.getElementById("cardTops");
+  const cardVpu = document.getElementById("cardVpu");
 
   if (!v.has_l2 || !v.l2_curves) {
     notice.style.display = "block";
@@ -1351,6 +1406,7 @@ function drawCurves() {
     cardOcc.style.display = "none";
     cardL2m.style.display = "none";
     cardTops.style.display = "none";
+    if (cardVpu) cardVpu.style.display = "none";
     const iv = v.interval_whole_chip;
     if (iv && iv.load_mbps && iv.load_mbps.length) {
       const bu = iv.bin_us || 10;
@@ -1573,42 +1629,169 @@ function drawCurves() {
     strokeSeries(ctx, l2mStArr, yOf, "#0d9488", 1.5);
   });
 
-  // Curve 4: Dual-Y-Axis TAE TOPS (left) + Unit Utilization % (right)
-  let maxTops = Math.ceil(Math.max(taeDen.cost_model_peak * 1.05, 50) / 10) * 10;
-  for (let i = i0; i <= i1; i++) maxTops = Math.max(maxTops, Math.ceil((c.tops[i]||0) / 10) * 10);
-  drawCurveFrame("cvTops", 155, maxTops, "T", (ctx, W, topY, botY, plotW, plotH) => {
-    W_CUR = W;
-    const yT = val => botY - (Math.min(val, maxTops) / maxTops) * plotH;
-    const yP = val => botY - Math.min(1, Math.max(0, val)) * plotH;
+  // Curve 4: Strictly Single-Y-Axis Compute / Utilization Switcher (#compChartMode)
+  const vpuDen = cs.vpu_denom || { fp32_alu_gops: 341.3, fp16_alu_gops: 682.5, fp16_fma_gops: 1365.0 };
+  const vpuFreqGhz = cs.vpu_freq_ghz || 1.333;
+  const modeSel = document.getElementById("compChartMode");
+  if (modeSel && modeSel.value !== state.compChartMode) modeSel.value = state.compChartMode;
+  const legendTops = document.getElementById("legendTops");
+  const titleTops = document.getElementById("titleTops");
 
-    [[taeDen.cost_model_peak, "#0f172a", `理论峰值 ${taeDen.cost_model_peak}T`, 10],
-     [taeDen.measured_limit, "#dc2626", `微基准上限 ${taeDen.measured_limit}T`, -3]].forEach(([pv, col, lbl, dy]) => {
-      if (!pv || pv > maxTops) return;
-      const yp = yT(pv);
-      ctx.save();
-      ctx.setLineDash([4, 4]); ctx.strokeStyle = col; ctx.globalAlpha = 0.55;
-      ctx.beginPath(); ctx.moveTo(PAD_L, yp); ctx.lineTo(W - PAD_R, yp); ctx.stroke();
-      ctx.fillStyle = col; ctx.font = "600 9.5px sans-serif"; ctx.textAlign = "right";
-      ctx.fillText(lbl, W - PAD_R - 6, yp + dy);
-      ctx.restore();
+  if (state.compChartMode === "util") {
+    titleTops.textContent = "4. 核心计算单元忙碌率曲线（单轴 0–100% · TAE / VAE / VPU / ANY_COMP）";
+    legendTops.innerHTML =
+      `<span class="cl-item"><span class="cl-sw" style="background:#008a17"></span>ANY_COMP 计算并集 %</span>` +
+      `<span class="cl-item"><span class="cl-sw" style="background:#257de0"></span>TAE 忙碌率 %</span>` +
+      `<span class="cl-item"><span class="cl-sw" style="background:#f47230"></span>VAE 忙碌率 %</span>` +
+      `<span class="cl-item"><span class="cl-sw" style="background:#6a4ce2"></span>VPU 忙碌率 %</span>`;
+    drawCurveFrame("cvTops", 150, 100, "%", (ctx, W, topY, botY, plotW, plotH) => {
+      W_CUR = W;
+      const yPct = val => botY - Math.min(1, Math.max(0, val)) * plotH;
+      ctx.fillStyle = "rgba(0, 138, 23, 0.10)";
+      ctx.beginPath();
+      ctx.moveTo(tToX((useStep ? i0 : i0 + 0.5) * b, W), botY);
+      for (let i = i0; i <= i1; i++) {
+        const y = yPct(c.util_comp ? (c.util_comp[i]||0) : 0);
+        if (useStep) { ctx.lineTo(tToX(i*b, W), y); ctx.lineTo(tToX((i+1)*b, W), y); }
+        else ctx.lineTo(tToX((i+0.5)*b, W), y);
+      }
+      ctx.lineTo(tToX((useStep ? i1 + 1 : i1 + 0.5) * b, W), botY);
+      ctx.closePath(); ctx.fill();
+      strokeSeries(ctx, c.util_comp, yPct, "#008a17", 1.7);
+      strokeSeries(ctx, c.util_tae, yPct, "#257de0", 1.6);
+      strokeSeries(ctx, c.util_vae, yPct, "#f47230", 1.6);
+      strokeSeries(ctx, c.util_vpu, yPct, "#6a4ce2", 1.8);
     });
-
-    ctx.fillStyle = "rgba(29, 78, 216, 0.14)";
-    ctx.beginPath();
-    ctx.moveTo(tToX((useStep ? i0 : i0 + 0.5) * b, W), botY);
+  } else if (state.compChartMode === "vpu_vae") {
+    titleTops.textContent = `4. VPU & VAE 矢量有效算力曲线（单轴 GOPS · VPU @${fmt(vpuFreqGhz,3)}GHz）`;
+    legendTops.innerHTML =
+      `<span class="cl-item"><span class="cl-sw" style="background:#6a4ce2"></span>VPU 有效算力 (GOPS)</span>` +
+      `<span class="cl-item"><span class="cl-sw" style="background:#f47230"></span>VAE 有效算力 (GOPS)</span>` +
+      `<span class="cl-item"><span class="cl-sw dash" style="border-color:#475569"></span>VPU FP32-ALU 峰值 (${fmt(vpuDen.fp32_alu_gops,0)}G)</span>`;
+    let rawMaxGops = 1.0;
     for (let i = i0; i <= i1; i++) {
-      const y = yT(c.tops[i]||0);
-      if (useStep) { ctx.lineTo(tToX(i*b, W), y); ctx.lineTo(tToX((i+1)*b, W), y); }
-      else ctx.lineTo(tToX((i+0.5)*b, W), y);
+      rawMaxGops = Math.max(
+        rawMaxGops,
+        c.vpu_gops ? (c.vpu_gops[i]||0) : 0,
+        c.vae_gops ? (c.vae_gops[i]||0) : 0
+      );
     }
-    ctx.lineTo(tToX((useStep ? i1 + 1 : i1 + 0.5) * b, W), botY);
-    ctx.closePath(); ctx.fill();
+    const maxGops = niceUpperBound(rawMaxGops * 1.12, 2.0);
+    drawCurveFrame("cvTops", 150, maxGops, "G", (ctx, W, topY, botY, plotW, plotH) => {
+      W_CUR = W;
+      const yG = val => botY - (Math.min(val, maxGops) / maxGops) * plotH;
+      if (vpuDen.fp32_alu_gops && vpuDen.fp32_alu_gops <= maxGops * 0.98) {
+        const yp = yG(vpuDen.fp32_alu_gops);
+        ctx.save();
+        ctx.setLineDash([4, 4]); ctx.strokeStyle = "#475569"; ctx.globalAlpha = 0.6;
+        ctx.beginPath(); ctx.moveTo(PAD_L, yp); ctx.lineTo(W - PAD_R, yp); ctx.stroke();
+        ctx.fillStyle = "#475569"; ctx.font = "600 9.5px sans-serif"; ctx.textAlign = "right";
+        ctx.fillText(`VPU FP32-ALU 峰值 ${fmt(vpuDen.fp32_alu_gops,1)} GOPS`, W - PAD_R - 6, Math.max(topY + 10, yp - 3));
+        ctx.restore();
+      }
+      if (c.vpu_gops) {
+        ctx.fillStyle = "rgba(106, 76, 226, 0.16)";
+        ctx.beginPath();
+        ctx.moveTo(tToX((useStep ? i0 : i0 + 0.5) * b, W), botY);
+        for (let i = i0; i <= i1; i++) {
+          const y = yG(c.vpu_gops[i]||0);
+          if (useStep) { ctx.lineTo(tToX(i*b, W), y); ctx.lineTo(tToX((i+1)*b, W), y); }
+          else ctx.lineTo(tToX((i+0.5)*b, W), y);
+        }
+        ctx.lineTo(tToX((useStep ? i1 + 1 : i1 + 0.5) * b, W), botY);
+        ctx.closePath(); ctx.fill();
+      }
+      strokeSeries(ctx, c.vae_gops, yG, "#f47230", 1.7);
+      strokeSeries(ctx, c.vpu_gops, yG, "#6a4ce2", 1.9);
+    });
+  } else {
+    titleTops.textContent = "4. TAE 矩阵有效算力曲线（单轴 TOPS · 动态频率双分母）";
+    legendTops.innerHTML =
+      `<span class="cl-item"><span class="cl-sw" style="background:#257de0"></span>瞬时有效 TOPS</span>` +
+      `<span class="cl-item"><span class="cl-sw area" style="background:#93c5fd"></span>TOPS 填充带</span>` +
+      `<span class="cl-item"><span class="cl-sw dash" style="border-color:#0f172a"></span>理论代价模型峰值 (${taeDen.cost_model_peak}T)</span>` +
+      `<span class="cl-item"><span class="cl-sw dash" style="border-color:#ec4647"></span>微基准实测上限 (${taeDen.measured_limit}T)</span>`;
+    let maxTops = Math.ceil(Math.max(taeDen.cost_model_peak * 1.05, 50) / 10) * 10;
+    for (let i = i0; i <= i1; i++) maxTops = Math.max(maxTops, Math.ceil((c.tops[i]||0) / 10) * 10);
+    drawCurveFrame("cvTops", 150, maxTops, "T", (ctx, W, topY, botY, plotW, plotH) => {
+      W_CUR = W;
+      const yT = val => botY - (Math.min(val, maxTops) / maxTops) * plotH;
+      [[taeDen.cost_model_peak, "#0f172a", `理论峰值 ${taeDen.cost_model_peak}T`, 10],
+       [taeDen.measured_limit, "#ec4647", `微基准上限 ${taeDen.measured_limit}T`, -3]].forEach(([pv, col, lbl, dy]) => {
+        if (!pv || pv > maxTops) return;
+        const yp = yT(pv);
+        ctx.save();
+        ctx.setLineDash([4, 4]); ctx.strokeStyle = col; ctx.globalAlpha = 0.6;
+        ctx.beginPath(); ctx.moveTo(PAD_L, yp); ctx.lineTo(W - PAD_R, yp); ctx.stroke();
+        ctx.fillStyle = col; ctx.font = "600 9.5px sans-serif"; ctx.textAlign = "right";
+        ctx.fillText(lbl, W - PAD_R - 6, yp + dy);
+        ctx.restore();
+      });
+      ctx.fillStyle = "rgba(37, 125, 224, 0.16)";
+      ctx.beginPath();
+      ctx.moveTo(tToX((useStep ? i0 : i0 + 0.5) * b, W), botY);
+      for (let i = i0; i <= i1; i++) {
+        const y = yT(c.tops[i]||0);
+        if (useStep) { ctx.lineTo(tToX(i*b, W), y); ctx.lineTo(tToX((i+1)*b, W), y); }
+        else ctx.lineTo(tToX((i+0.5)*b, W), y);
+      }
+      ctx.lineTo(tToX((useStep ? i1 + 1 : i1 + 0.5) * b, W), botY);
+      ctx.closePath(); ctx.fill();
+      strokeSeries(ctx, c.tops, yT, "#257de0", 1.85);
+    });
+  }
 
-    strokeSeries(ctx, c.util_comp, yP, "#16a34a", 1.4);
-    strokeSeries(ctx, c.util_vae, yP, "#ea580c", 1.25);
-    strokeSeries(ctx, c.util_tae, yP, "#9333ea", 1.25);
-    strokeSeries(ctx, c.tops, yT, "#1d4ed8", 1.75);
-  }, 100, "%");
+  // Curve 5: Dedicated Single-Y-Axis VPU & VAE Vector Effective Compute (GOPS)
+  const hasVpuCurve = !!(
+    (c.vpu_gops && c.vpu_gops.some(x => x > 0)) ||
+    (c.vae_gops && c.vae_gops.some(x => x > 0)) ||
+    (s.vpu_busy_us && s.vpu_busy_us > 0)
+  );
+  if (cardVpu) {
+    if (hasVpuCurve) {
+      cardVpu.style.display = "block";
+      document.getElementById("titleVpu").textContent =
+        `5. VPU (SIMD/SFU) & VAE 矢量有效算力曲线（单轴 GOPS · HBM .horizon.vpu_elf 反汇编 · VPU @${fmt(vpuFreqGhz,3)}GHz）`;
+      let rawMaxVG = 1.0;
+      for (let i = i0; i <= i1; i++) {
+        rawMaxVG = Math.max(
+          rawMaxVG,
+          c.vpu_gops ? (c.vpu_gops[i]||0) : 0,
+          c.vae_gops ? (c.vae_gops[i]||0) : 0
+        );
+      }
+      const maxVG = niceUpperBound(rawMaxVG * 1.12, 2.0);
+      drawCurveFrame("cvVpu", 145, maxVG, "G", (ctx, W, topY, botY, plotW, plotH) => {
+        W_CUR = W;
+        const yG = val => botY - (Math.min(val, maxVG) / maxVG) * plotH;
+        if (vpuDen.fp32_alu_gops && vpuDen.fp32_alu_gops <= maxVG * 0.98) {
+          const yp = yG(vpuDen.fp32_alu_gops);
+          ctx.save();
+          ctx.setLineDash([4, 4]); ctx.strokeStyle = "#475569"; ctx.globalAlpha = 0.6;
+          ctx.beginPath(); ctx.moveTo(PAD_L, yp); ctx.lineTo(W - PAD_R, yp); ctx.stroke();
+          ctx.fillStyle = "#475569"; ctx.font = "600 9.5px sans-serif"; ctx.textAlign = "right";
+          ctx.fillText(`VPU FP32-ALU 峰值 ${fmt(vpuDen.fp32_alu_gops,1)} GOPS`, W - PAD_R - 6, Math.max(topY + 10, yp - 3));
+          ctx.restore();
+        }
+        if (c.vpu_gops) {
+          ctx.fillStyle = "rgba(106, 76, 226, 0.16)";
+          ctx.beginPath();
+          ctx.moveTo(tToX((useStep ? i0 : i0 + 0.5) * b, W), botY);
+          for (let i = i0; i <= i1; i++) {
+            const y = yG(c.vpu_gops[i]||0);
+            if (useStep) { ctx.lineTo(tToX(i*b, W), y); ctx.lineTo(tToX((i+1)*b, W), y); }
+            else ctx.lineTo(tToX((i+0.5)*b, W), y);
+          }
+          ctx.lineTo(tToX((useStep ? i1 + 1 : i1 + 0.5) * b, W), botY);
+          ctx.closePath(); ctx.fill();
+        }
+        strokeSeries(ctx, c.vae_gops, yG, "#f47230", 1.65);
+        strokeSeries(ctx, c.vpu_gops, yG, "#6a4ce2", 1.9);
+      });
+    } else {
+      cardVpu.style.display = "none";
+    }
+  }
 
   const [rt0, rt1] = getActiveRange();
   const rm = computeRangeMetrics(rt0, rt1);
@@ -1621,7 +1804,11 @@ function drawCurves() {
   document.getElementById("footL2m").textContent =
     `当前区间 L2M 汇总${effL2.isSim ? " [推算 @" + l2Cap + "M]" : ""}：Load ${fmt(rm.l2Ld,2)} MiB · Store ${fmt(rm.l2St,2)} MiB · 合计 ${fmt(rm.l2Ld+rm.l2St,2)} MiB · 平均片上带宽 ${fmt(rm.l2Bw,1)} GB/s`;
   document.getElementById("footTops").textContent =
-    `当前区间算力与忙碌率：平均吞吐 ${fmt(rm.topsAvg,2)} TOPS · 计算并集忙碌 ${fmt(rm.compPct,1)}% · TAE ${fmt(rm.taePct,1)}% · VAE ${fmt(rm.vaePct,1)}% · LOAD ${fmt(rm.ldPct,1)}% · STORE ${fmt(rm.stPct,1)}%`;
+    `当前区间矩阵算力与单元忙碌率：TAE 均值 ${fmt(rm.topsAvg,2)} TOPS · 计算并集忙 ${fmt(rm.compPct,1)}% · TAE ${fmt(rm.taePct,1)}% · VAE ${fmt(rm.vaePct,1)}% · VPU ${fmt(rm.vpuPct,1)}% · LOAD ${fmt(rm.ldPct,1)}% · STORE ${fmt(rm.stPct,1)}%`;
+  if (cardVpu && hasVpuCurve) {
+    document.getElementById("footVpu").textContent =
+      `当前区间 VPU & VAE 矢量有效算力：VPU 活跃 ${fmt(rm.vpuActiveGops,2)} GOPS（整窗均值 ${fmt(rm.vpuGopsAvg,2)} GOPS · 忙碌 ${fmt(rm.vpuPct,1)}% · 运算量 ${fmt(rm.vpuOpsM,2)} M OP）  |  VAE 活跃 ${fmt(rm.vaeActiveGops,2)} GOPS（忙碌 ${fmt(rm.vaePct,1)}% · 运算量 ${fmt(rm.vaeOpsM,2)} M OP）  |  单核 VPU 理论峰值 (@${fmt(vpuFreqGhz,3)}GHz): FP32-ALU ${fmt(vpuDen.fp32_alu_gops,1)} / FP16-ALU ${fmt(vpuDen.fp16_alu_gops,1)} / FP16-FMA ${fmt(vpuDen.fp16_fma_gops,1)} GOPS`;
+  }
 }
 
 function renderStatsAndTable() {
@@ -1646,15 +1833,74 @@ function renderStatsAndTable() {
     ? `整网各硬件单元忙碌并集统计（Core 0 · 总跨度 ${fmt(v.latency_ms, 2)} ms）`
     : `当前区间 [${fmtMs(rt0)} ~ ${fmtMs(rt1)} · 跨度 ${fmtTimeSpan(rDur)}] 各硬件单元忙碌统计`;
 
+  const rmTbl = computeRangeMetrics(rt0, rt1);
   document.getElementById("unitBars").innerHTML = v.units.map((u, ui) => {
     const busy = (full && v.l2_summary && v.l2_summary.unit_busy_us && v.l2_summary.unit_busy_us[u] !== undefined)
       ? v.l2_summary.unit_busy_us[u]
       : unionIntervals(uIvs[ui]);
     const denom = full ? v.latency_us : rDur;
     const pct = (busy / Math.max(1e-3, denom)) * 100.0;
-    const col = UNIT_COLORS[u] || "#2563eb";
-    return `<div class="unit-bar"><div class="k">${u}</div><div class="v">${fmtTimeSpan(busy)} <span style="font-size:10.5px;color:#64748b;font-weight:500">(${pct.toFixed(1)}%)</span></div><div class="bar-bg"><div class="bar-fg" style="width:${Math.min(100,pct).toFixed(1)}%;background:${col}"></div></div></div>`;
+    const col = UNIT_COLORS[u] || "#257de0";
+    let extraSub = "";
+    if (u === "VPU" && v.l2_summary) {
+      const vg = full ? (v.l2_summary.vpu_active_gops || 0) : (rmTbl.vpuActiveGops || 0);
+      if (vg > 0) extraSub = `<div style="font-size:10px;color:#6a4ce2;margin-top:3px;font-weight:600">活跃 ${fmt(vg,1)} GOPS${full && v.l2_summary.vpu_launches ? " · " + v.l2_summary.vpu_launches + " launches" : ""}</div>`;
+    } else if (u === "VAE" && v.l2_summary) {
+      const eg = full ? (v.l2_summary.vae_active_gops || 0) : (rmTbl.vaeActiveGops || 0);
+      if (eg > 0) extraSub = `<div style="font-size:10px;color:#c2410c;margin-top:3px;font-weight:600">活跃 ${fmt(eg,1)} GOPS</div>`;
+    }
+    return `<div class="unit-bar"><div class="k">${u}</div><div class="v">${fmtTimeSpan(busy)} <span style="font-size:10.5px;color:#64748b;font-weight:500">(${pct.toFixed(1)}%)</span></div><div class="bar-bg"><div class="bar-fg" style="width:${Math.min(100,pct).toFixed(1)}%;background:${col}"></div></div>${extraSub}</div>`;
   }).join("");
+
+  // HBM .horizon.vpu_elf Disassembled Kernel Breakdown Table (#vpuKernelTable)
+  const vpuWrap = document.getElementById("vpuKernelWrap");
+  const vpuRows = v.l2_vpu_breakdown || [];
+  if (vpuWrap && vpuRows.length > 0 && v.l2_summary) {
+    vpuWrap.style.display = "block";
+    const ls = v.l2_summary;
+    const cs = v.chip_spec || {};
+    const vden = cs.vpu_denom || { fp32_alu_gops: 341.3, fp16_alu_gops: 682.5, fp16_fma_gops: 1365.0 };
+    const vghz = cs.vpu_freq_ghz || 1.333;
+    const alignBadge = ls.vpu_align_ok
+      ? `<span class="wi-badge-pass">ACU Ipb32Vpu ↔ hwperf Vpu0/Vpu1 1:1 精确对齐 (${ls.vpu_launches} launches)</span>`
+      : `<span class="wi-badge-dim">共解析 ${ls.vpu_launches} 次 VPU 触发</span>`;
+    const totL1mMb = (ls.vpu_l1m_rd_mb || 0) + (ls.vpu_l1m_wr_mb || 0);
+    const totAi = totL1mMb > 0 ? ((ls.vpu_ops_m || 0) * 1e6 / (totL1mMb * 1048576.0)) : 0;
+    const kRowsHtml = vpuRows.map(kr => {
+      const kName = kr.kernel || kr.kernel_type || "<unknown>";
+      const avgUs = kr.avg_call_us ?? kr.avg_us ?? 0;
+      const aiVal = kr.arith_intensity_ops_per_byte ?? kr.arith_intensity_op_per_byte;
+      const fp32Pct = vden.fp32_alu_gops > 0 ? (kr.active_gops / vden.fp32_alu_gops * 100.0) : 0;
+      const fp16Pct = vden.fp16_alu_gops > 0 ? (kr.active_gops / vden.fp16_alu_gops * 100.0) : 0;
+      return `<tr>
+        <td><span class="lg-sw" style="background:#6a4ce2;vertical-align:middle"></span><b>${kName}</b></td>
+        <td><b>${kr.calls}</b> <span style="color:#64748b;font-size:10px">(${kr.vpu0_calls} / ${kr.vpu1_calls})</span></td>
+        <td><b>${fmt(kr.union_us / 1000.0, 3)} ms</b></td>
+        <td>${fmt(kr.engine_us / 1000.0, 3)} ms</td>
+        <td>${fmt(avgUs, 2)} μs</td>
+        <td>${fmt(kr.elements_m, 2)} M</td>
+        <td><b>${fmt(kr.ops_m, 2)} M</b></td>
+        <td><b style="color:#6a4ce2">${fmt(kr.active_gops, 2)} GOPS</b></td>
+        <td>${fmt(fp32Pct, 1)}% / ${fmt(fp16Pct, 1)}%</td>
+        <td>${fmt(kr.l1m_rd_mb, 2)} / ${fmt(kr.l1m_wr_mb, 2)} M</td>
+        <td>${fmt(kr.l1m_bw_gbps, 1)} GB/s</td>
+        <td>${aiVal !== null && aiVal !== undefined ? fmt(aiVal, 2) + " OP/B" : "—"}</td>
+      </tr>`;
+    }).join("");
+    vpuWrap.innerHTML = `<div class="whatif-panel" style="border-color:#c4b5fd">
+      <div class="wp-hdr" style="background:#f5f3ff;border-color:#ddd6fe;color:#4c1d95">
+        <span>HBM <code>.horizon.vpu_elf</code> 零 <code>debug_info</code> 反汇编 VPU Kernel 有效算力与 L1M 访存拆解表 ${alignBadge}</span>
+        <span style="font-weight:600;font-size:10.5px">整网 VPU 并集 <b>${fmt(ls.vpu_busy_us/1000.0, 2)} ms (${fmt(ls.vpu_busy_pct,1)}%)</b> · 活跃有效算力 <b>${fmt(ls.vpu_active_gops, 2)} GOPS</b> (整网等效 ${fmt(ls.vpu_whole_gops, 2)} GOPS) · 运算量 <b>${fmt(ls.vpu_ops_m, 1)} M OP</b> · 综合算术强度 <b>${fmt(totAi, 2)} OP/B</b> · 单核峰值 @${fmt(vghz,3)}GHz: FP32-ALU ${fmt(vden.fp32_alu_gops,1)} / FP16-ALU ${fmt(vden.fp16_alu_gops,1)} / FP16-FMA ${fmt(vden.fp16_fma_gops,0)} GOPS</span>
+      </div>
+      <div style="overflow-x:auto"><table class="data-tbl" id="vpuKernelTable"><thead><tr>
+        <th>VPU Kernel 符号族</th><th>触发次数 (Vpu0 / Vpu1)</th><th>并集忙碌</th><th>双引擎累计耗时</th>
+        <th>单次均值</th><th>处理元素</th><th>有效运算量 (OP)</th><th>活跃有效算力</th>
+        <th>占 FP32 / FP16-ALU 峰值</th><th>L1M 读 / 写 (MiB)</th><th>L1M 活跃带宽</th><th>算术强度</th>
+      </tr></thead><tbody>${kRowsHtml}</tbody></table></div>
+    </div>`;
+  } else if (vpuWrap) {
+    vpuWrap.style.display = "none";
+  }
 
   // Offline L2M What-If Capacity Sweep Comparison Table (clickable to switch curves)
   const wiWrap = document.getElementById("l2mWhatIfWrap");
@@ -1761,8 +2007,12 @@ function renderStatsAndTable() {
       {k: "l2m_ld_mb", lbl: "L2M 读/写"},
     );
   }
+  const hasSegVpu = v.has_l2 && (v.segments || []).some(r => (r.vpu_us || 0) > 0 || (r.vpu_gops || 0) > 0);
+  if (hasSegVpu) {
+    cols.push({k: "vpu_gops", lbl: "VPU 忙(ms) / GOPS"});
+  }
   cols.push(
-    {k: "ops_g", lbl: "运算量 (G)"},
+    {k: "ops_g", lbl: "TAE 运算量 (G)"},
     {k: "tops", lbl: "TAE TOPS"},
     {k: "util_cost_pct", lbl: "理论/实测上限%"},
   );
@@ -1773,6 +2023,9 @@ function renderStatsAndTable() {
     const selCls = state.selSegs.has(r.seg_idx) ? "sel-row" : "";
     const sp = r.ddr_st_act_mb || 0;
     const spCls = sp >= 5.0 ? "spill-hi" : (sp === 0 ? "spill-ok" : "");
+    const vpuSegCell = hasSegVpu
+      ? `<td>${(r.vpu_us || 0) > 0 ? `${fmt((r.vpu_us||0)/1000.0, 2)} ms · <b style="color:#6a4ce2">${fmt(r.vpu_gops, 1)} G</b>` : "—"}</td>`
+      : "";
     return `<tr data-seg="${r.seg_idx}" class="${selCls}">
       <td><span class="lg-sw" style="background:${segColor(v, r.seg_idx)};vertical-align:middle"></span><b>${r.seg}</b></td>
       <td>${(r.start/1000).toFixed(2)} ~ ${(r.end/1000).toFixed(2)}</td>
@@ -1787,6 +2040,7 @@ function renderStatsAndTable() {
         <td class="${spCls}">${fmt(r.ddr_st_act_mb, 1)}</td>
         <td>${fmt(r.l2m_ld_mb, 1)} / ${fmt(r.l2m_st_mb, 1)}</td>
       ` : ""}
+      ${vpuSegCell}
       <td>${r.ops_g ? fmt(r.ops_g, 2) : "—"}</td>
       <td>${r.tops ? fmt(r.tops, 2) : "—"}</td>
       <td>${r.util_cost_pct ? `${fmt(r.util_cost_pct,1)}% / ${fmt(r.util_meas_pct,1)}%` : "—"}</td>
@@ -2178,7 +2432,10 @@ function showSynchronizedTooltip(cid, cv, ev) {
     lines.push(`DDR Load${l2Tag}: ${ddrLd.toFixed(1)} GB/s (权重 ${(c.ddr_ld_wt[bi]||0).toFixed(1)} · 激活 ${ddrLdActV.toFixed(1)} · 输入 ${(c.ddr_ld_in[bi]||0).toFixed(1)})`);
     lines.push(`DDR Store${l2Tag}: ${ddrSt.toFixed(1)} GB/s (Spill ${ddrStActV.toFixed(1)} · 输出 ${(c.ddr_st_out[bi]||0).toFixed(1)})`);
     lines.push(`L2M 带宽${l2Tag}: LD ${l2LdV.toFixed(1)} / ST ${l2StV.toFixed(1)} GB/s`);
-    lines.push(`有效算力: ${(c.tops[bi]||0).toFixed(1)} TOPS · 计算忙 ${((c.util_comp[bi]||0)*100).toFixed(0)}% (TAE ${((c.util_tae[bi]||0)*100).toFixed(0)}% / VAE ${((c.util_vae[bi]||0)*100).toFixed(0)}%)`);
+    lines.push(`TAE 矩阵算力: ${(c.tops[bi]||0).toFixed(1)} TOPS · 计算忙 ${((c.util_comp[bi]||0)*100).toFixed(0)}% (TAE ${((c.util_tae[bi]||0)*100).toFixed(0)}% / VAE ${((c.util_vae[bi]||0)*100).toFixed(0)}% / VPU ${(((c.util_vpu&&c.util_vpu[bi])||0)*100).toFixed(0)}%)`);
+    if ((c.vpu_gops && c.vpu_gops[bi]) || (c.vae_gops && c.vae_gops[bi])) {
+      lines.push(`VPU/VAE 矢量算力: VPU ${((c.vpu_gops&&c.vpu_gops[bi])||0).toFixed(1)} GOPS · VAE ${((c.vae_gops&&c.vae_gops[bi])||0).toFixed(1)} GOPS`);
+    }
   }
 
   tip.textContent = lines.join("\n");
@@ -2342,6 +2599,13 @@ function bindEvents() {
     state.vpuBound = ev.target.value;
     renderAll();
   };
+  const compModeSel = document.getElementById("compChartMode");
+  if (compModeSel) {
+    compModeSel.onchange = (ev) => {
+      state.compChartMode = ev.target.value;
+      renderAll();
+    };
+  }
   document.getElementById("l2mQuotaSel").onchange = (ev) => {
     setL2mQuotaMode(ev.target.value);
   };
@@ -2381,7 +2645,7 @@ function bindEvents() {
   };
 
   bindMinimap();
-  ["tlCanvas", "cvOcc", "cvDdr", "cvL2m", "cvTops"].forEach(bindInteractiveCanvas);
+  ["tlCanvas", "cvOcc", "cvDdr", "cvL2m", "cvTops", "cvVpu"].forEach(bindInteractiveCanvas);
 
   window.addEventListener("mousemove", (ev) => {
     if (state.miniDrag) {

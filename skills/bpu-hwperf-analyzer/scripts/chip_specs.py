@@ -16,11 +16,23 @@ import json
 import os
 import re
 import subprocess
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 # B30 TAE hardware MAC geometry: 4 TAE engines/core * 4096 INT8 MACs/cycle * 2 ops/MAC = 32768 ops/cycle
 INT8_TOPS_PER_GHZ = 32.768
 INT16_TOPS_PER_GHZ = 16.384
+
+# B30 VPU hardware geometry per BPU core (`nash-p.jsonc` / `nash-starry-p.jsonc` + `B30VpuConfig.cpp`):
+#   2 VPU instances/core (`Vpu0`, `Vpu1`) * 2 Execution Engines (EE)/VPU * 64 32-bit SIMD lanes/EE = 256 lanes/core
+#   - FP16x2 FMA (`fma.rn.fp16x2`, 4 FLOPs/lane/cycle): 1024.0 GFLOPS per VPU GHz
+#   - FP16x2 / INT16x2 ALU (`add/mul/sub.fp16x2`, 2 ops/lane/cycle): 512.0 GOPS per VPU GHz
+#   - FP32 / INT32 Scalar ALU (1 op/lane/cycle): 256.0 GOPS per VPU GHz
+VPU_INSTANCES_PER_CORE = 2
+VPU_EES_PER_INSTANCE = 2
+VPU_LANES_PER_EE = 64
+VPU_FP16_FMA_GOPS_PER_GHZ = float(VPU_INSTANCES_PER_CORE * VPU_EES_PER_INSTANCE * VPU_LANES_PER_EE * 4)
+VPU_FP16_ALU_GOPS_PER_GHZ = float(VPU_INSTANCES_PER_CORE * VPU_EES_PER_INSTANCE * VPU_LANES_PER_EE * 2)
+VPU_FP32_ALU_GOPS_PER_GHZ = float(VPU_INSTANCES_PER_CORE * VPU_EES_PER_INSTANCE * VPU_LANES_PER_EE * 1)
 
 BASE_CHIP_SPECS: Dict[str, Dict[str, Any]] = {
     "j6p": {
@@ -36,6 +48,7 @@ BASE_CHIP_SPECS: Dict[str, Dict[str, Any]] = {
         "ddr_peak_gbps": 204.0,
         "ddr_may_exceed": False,
         "ref_freq_hz": 1_500_000_000,
+        "ref_vpu_freq_hz": 1_333_000_000,
         "ref_measured_limits_tops": {
             "int8": 47.4,
             "int16x8": 23.0,
@@ -55,6 +68,7 @@ BASE_CHIP_SPECS: Dict[str, Dict[str, Any]] = {
         "ddr_peak_gbps": 273.0,
         "ddr_may_exceed": True,
         "ref_freq_hz": 1_800_000_000,
+        "ref_vpu_freq_hz": 1_600_000_000,
         "ref_measured_limits_tops": {
             "int8": 56.9,
             "int16x8": 27.5,
@@ -456,6 +470,21 @@ def compute_tae_denominators(base_spec: Dict[str, Any], actual_freq_hz: int) -> 
     }
 
 
+def compute_vpu_denominators(base_spec: Dict[str, Any], actual_freq_hz: int) -> Tuple[int, Dict[str, float]]:
+    scale = actual_freq_hz / float(base_spec["ref_freq_hz"])
+    ref_vpu_hz = int(base_spec.get("ref_vpu_freq_hz") or base_spec["ref_freq_hz"])
+    vpu_hz = int(round(ref_vpu_hz * scale))
+    vpu_ghz = vpu_hz / 1e9
+    return vpu_hz, {
+        "vpu_num": VPU_INSTANCES_PER_CORE,
+        "ees_per_vpu": VPU_EES_PER_INSTANCE,
+        "lanes_per_ee": VPU_LANES_PER_EE,
+        "fp16_fma_gops": round(VPU_FP16_FMA_GOPS_PER_GHZ * vpu_ghz, 2),
+        "fp16_alu_gops": round(VPU_FP16_ALU_GOPS_PER_GHZ * vpu_ghz, 2),
+        "fp32_alu_gops": round(VPU_FP32_ALU_GOPS_PER_GHZ * vpu_ghz, 2),
+    }
+
+
 def resolve_chip_spec(
     chip_or_march: str,
     freq_hz: Optional[int] = None,
@@ -491,6 +520,7 @@ def resolve_chip_spec(
                 governor = live.get("governor")
 
     tae_denom = compute_tae_denominators(base, resolved_hz)
+    vpu_hz, vpu_denom = compute_vpu_denominators(base, resolved_hz)
     ddr_peak = float(ddr_peak_override) if ddr_peak_override is not None else float(base["ddr_peak_gbps"])
 
     return {
@@ -508,9 +538,12 @@ def resolve_chip_spec(
         "freq_hz": resolved_hz,
         "freq_ghz": round(resolved_hz / 1e9, 4),
         "ref_freq_ghz": round(base["ref_freq_hz"] / 1e9, 4),
+        "vpu_freq_hz": vpu_hz,
+        "vpu_freq_ghz": round(vpu_hz / 1e9, 4),
         "freq_source": freq_source,
         "governor": governor,
         "tae_denom": tae_denom,
+        "vpu_denom": vpu_denom,
     }
 
 
