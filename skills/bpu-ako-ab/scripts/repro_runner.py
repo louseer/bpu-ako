@@ -103,6 +103,7 @@ def _has_active_equiv_stage(equiv_spec: Dict[str, Any]) -> bool:
             "allow_e1_commute",
             "allow_e1_rmsnorm_fusion",
             "allow_e1_mixed_out_fq",
+            "allow_e1_linear_shaping",
         )
     )
 

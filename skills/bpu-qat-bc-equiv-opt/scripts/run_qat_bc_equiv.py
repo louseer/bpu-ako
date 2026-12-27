@@ -214,6 +214,7 @@ def cmd_apply(args: argparse.Namespace) -> None:
     enable_f16_mul_rt = bool(getattr(args, "enable_f16_mul_roundtrip_elim", False) or spec.get("enable_f16_mul_roundtrip_elim", False))
     enable_tok_2d = bool(getattr(args, "enable_token_2d_balance", False) or spec.get("enable_token_2d_balance", False))
     enable_ch_pad = bool(getattr(args, "enable_channel_pad_align", False) or spec.get("enable_channel_pad_align", False))
+    allow_e1_lin_shape = bool(getattr(args, "allow_e1_linear_shaping", False) or spec.get("allow_e1_linear_shaping", False))
     allow_e1_commute = bool(args.allow_e1 or args.allow_e1_commute or spec.get("allow_e1_commute", False))
     allow_e1_rmsnorm = bool(args.allow_e1_rmsnorm or spec.get("allow_e1_rmsnorm_fusion", False))
     allow_e1_mixed_fq = bool(args.allow_e1_mixed_out_fq or spec.get("allow_e1_mixed_out_fq", False))
@@ -270,6 +271,7 @@ def cmd_apply(args: argparse.Namespace) -> None:
             mod,
             enable_token_2d_balance=enable_tok_2d,
             enable_channel_pad_align=enable_ch_pad,
+            allow_e1_linear_shaping=allow_e1_lin_shape,
             allow_mod_prefixes=ms_allow,
             deny_mod_prefixes=ms_deny,
         )
@@ -418,8 +420,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp_app.add_argument("--enable-concat-flatten", action="store_true", default=False, help="Enable E0 Pass E-CAT-FLATTEN (flatten single-use same-axis nested concats)")
     sp_app.add_argument("--enable-zero-keepalive-reassoc", action="store_true", default=False, help="Enable E0 Pass E-ZERO-KEEPALIVE (reassociate *0.0 keepalive add chains)")
     sp_app.add_argument("--enable-f16-mul-roundtrip-elim", action="store_true", default=False, help="Enable opt-in Pass E-POSTNORM-F16 (fold f16->f32->mul->f16 -> native f16 mul)")
-    sp_app.add_argument("--enable-token-2d-balance", action="store_true", default=False, help="Enable E0 Pass E-TOKEN-2D-BALANCE (2D spatial factorization for [B,1,N,C] token convs)")
+    sp_app.add_argument("--enable-token-2d-balance", action="store_true", default=False, help="Enable E0 Pass E-TOKEN-2D-BALANCE (2D spatial factorization for [B,1,N,C] token convs and E0-safe 3D linears)")
     sp_app.add_argument("--enable-channel-pad-align", action="store_true", default=False, help="Enable E0 Pass E-CHANNEL-PAD-ALIGN (K32 zero-slice paired channel alignment)")
+    sp_app.add_argument("--allow-e1-linear-shaping", action="store_true", default=False, help="Allow E1 3D hbir.linear exact 0-pad Token-2D shaping on residual ConvAdd (sumin) sites")
     sp_app.add_argument("--allow-norm-isolated-qkv-fusion", action="store_true", default=False)
     sp_app.add_argument("--allow-e1", action="store_true", default=False, help="Alias for --allow-e1-commute")
     sp_app.add_argument("--allow-e1-commute", action="store_true", default=False, help="Enable E1 Pass E1-COMMUTE (Resize2d <-> 1x1 Conv)")

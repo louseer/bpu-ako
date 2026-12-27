@@ -226,6 +226,65 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .wi-badge-pass { background: #dcfce7; color: #166534; padding: 1px 5px; border-radius: 3px; font-weight: 700; font-size: 10px; }
   .wi-badge-dim { background: #f1f5f9; color: #64748b; padding: 1px 5px; border-radius: 3px; font-weight: 600; font-size: 10px; }
 
+  #macWfWrap {
+    padding: 8px 14px 10px; background: #ffffff; border-bottom: 1px solid #e2e8f0; display: none;
+    font-variant-numeric: tabular-nums;
+  }
+  .wf-box {
+    border: 1px solid #cbd5e1; border-radius: 8px; background: #f8fafc; overflow: hidden;
+  }
+  .wf-hdr {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    padding: 6px 12px; background: #f1f5f9; border-bottom: 1px solid #e2e8f0;
+  }
+  .wf-title { font-size: 12px; font-weight: 700; color: #0f172a; display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .wf-pill {
+    font-size: 10.5px; font-weight: 600; padding: 2px 8px; border-radius: 999px;
+    background: #ecfdf5; color: #065f46; border: 1px solid #a7f3d0;
+  }
+  .wf-pill-sub {
+    font-size: 10.5px; font-weight: 600; padding: 2px 8px; border-radius: 999px;
+    background: #eff6ff; color: #1e40af; border: 1px solid #bfdbfe;
+  }
+  .wf-body { padding: 8px 12px 10px; background: #ffffff; }
+  .wf-legend {
+    display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 7px;
+    font-size: 10.5px; color: #334155;
+  }
+  .wf-lg { display: inline-flex; align-items: center; gap: 5px; font-weight: 600; }
+  .wf-sw { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+  .wf-rows { display: flex; flex-direction: column; gap: 5px; }
+  .wf-row {
+    display: grid; grid-template-columns: 205px 1fr 225px; align-items: center; gap: 10px;
+    padding: 3px 6px; border-radius: 6px; border: 1px solid transparent; cursor: pointer;
+  }
+  @media (max-width: 960px) { .wf-row { grid-template-columns: 160px 1fr 180px; } }
+  .wf-row:hover { background: #f8fafc; border-color: #e2e8f0; }
+  .wf-row.active { background: #eff6ff; border-color: #93c5fd; }
+  .wf-lbl { font-size: 11px; color: #0f172a; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .wf-track {
+    width: 100%; height: 20px; background: #f1f5f9; border-radius: 4px; position: relative;
+    display: flex; align-items: stretch; overflow: hidden;
+  }
+  .wf-bar-group {
+    display: flex; height: 100%; gap: 2px; background: #ffffff; border-radius: 4px; overflow: hidden;
+  }
+  .wf-seg {
+    height: 100%; display: flex; align-items: center; justify-content: center;
+    color: #ffffff; font-size: 9.5px; font-weight: 700; overflow: hidden; white-space: nowrap;
+    transition: opacity 0.12s;
+  }
+  .wf-seg:hover { opacity: 0.84; }
+  .wf-meta { font-size: 11px; text-align: right; color: #1e293b; white-space: nowrap; }
+  .wf-substrip {
+    margin-top: 8px; padding-top: 7px; border-top: 1px dashed #e2e8f0;
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 10.5px; color: #334155;
+  }
+  .wf-chip {
+    display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px;
+    border-radius: 4px; background: #f8fafc; border: 1px solid #e2e8f0; color: #1e293b;
+  }
+
   #tileWinBar { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; align-items: center; }
   .win-btn {
     padding: 4px 10px; border: 1px solid #cbd5e1; border-radius: 5px; background: #ffffff;
@@ -277,6 +336,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   <div id="cmpWrap"></div>
   <div id="kpiStrip" class="kpi-strip"></div>
+  <div id="macWfWrap"></div>
 
   <div id="globalViewWrap">
     <div id="minimapWrap" title="全景缩略导航条：拖拽中间视窗平移，拖拽左右蓝边调整缩放宽度，在空白处拖拽直接框选定位">
@@ -435,6 +495,7 @@ let state = {
   sortDesc: false,
   filterText: "",
   tileWinIdx: 0,
+  wfCollapsed: false,
   hoverX: null,
   drag: null,           // Main canvas drag state
   miniDrag: null,       // Minimap brush drag state
@@ -868,13 +929,23 @@ function renderTopAndKpis() {
         ? ` · 复用率 ${fmt(audit.aggregate_load_ratio,2)}× (甜点 ${audit.recommended_ucp_sweet_spot_mb}M)`
         : (l2Cap > 0 ? ` · L2M 读 ${fmt(l2Ld,1)} / 写 ${fmt(l2St,1)}M` : ""));
 
+    const mw = (v.mac_waterfall && v.mac_waterfall.whole_chip) ? v.mac_waterfall.whole_chip : null;
+    const hasIdealMac = !!(mw && mw.ideal_mac_us > 0);
+    const topsPrimary = (full && v.whole_tops_a) ? v.whole_tops_a : m.topsAvg;
+    const kpiTopsVal = (full && hasIdealMac)
+      ? `${fmt(topsPrimary, 2)} T · MAC ${fmt(mw.effective_mac_util_pct, 1)}%`
+      : `${fmt(topsPrimary, 2)} TOPS · 忙 ${fmt(m.compPct, 1)}%`;
+    const kpiTopsSub = (full && hasIdealMac)
+      ? `${v.equiv_int8_tops ? "物理INT8 " + fmt(v.equiv_int8_tops, 2) + "T · " : ""}TAE占空 ${fmt(mw.tae_duty_cycle_pct, 1)}% × 几何 ${fmt(mw.tae_active_geom_eff_pct, 1)}% · 忙 ${fmt(m.compPct, 1)}%`
+      : `TAE ${fmt(m.taePct,1)}% / VAE ${fmt(m.vaePct,1)}% · 峰值 ${taeDen.cost_model_peak}/${taeDen.measured_limit}T`;
+
     const cards = [
       {cls: "", lbl: full ? "端到端中位数延迟 (5 runs)" : "当前视窗/选区跨度", val: full ? `${fmt(v.latency_ms, 3)} ms` : fmtTimeSpan(m.durUs), sub: full ? `${fmt(1000.0/Math.max(1e-3,v.latency_ms), 2)} FPS · 极差噪声 ${fmt(v.noise_us, 1)} μs · ${v.n_cores} 核` : `[${fmtMs(rt0)} ~ ${fmtMs(rt1)}] · 占整网 ${fmt(m.durUs/v.latency_us*100,1)}%`},
       {cls: "hi-blue", lbl: `L1M Occupancy (${l1Cap} MiB/核)`, val: `${fmt(l1Avg)} MiB (${fmt(l1Avg/l1Cap*100, 1)}%)`, sub: `峰值 ${fmt(l1Pk)} MiB (${fmt(l1Pk/l1Cap*100, 1)}%)` + (full && l2s.vpu_l1m_ext_events ? ` · 纯ACU峰 ${l2s.l1m_peak_mb_acu}M` : "")},
       {cls: "hi-amber", lbl: `L2M Occupancy (${effL2.isSim ? "推算 " + l2Cap + " MiB" : "配额 " + l2Cap + " MiB"})`, val: l2Cap > 0 ? `${fmt(l2Avg)} MiB (${fmt(l2Avg/l2Cap*100, 1)}%)` : (effL2.isSim ? "0 MiB (全 DDR)" : "未启用 L2M"), sub: l2Cap > 0 ? (`峰值 ${fmt(l2Pk)} MiB` + l2SubExtra) : `整芯片总 L2M ${fmt(cs.whole_chip_l2m_mb,0)}M` + (effL2.isSim ? " · 全部 Heap 落 DDR" : "")},
       {cls: "hi-red", lbl: effL2.isSim ? `推算 DDR 激活溢出 (@${l2Cap}M)` : "DDR 激活溢出 (Temp Spill)", val: `写 ${fmt(sAct, 1)} · 读 ${fmt(lAct, 1)} M`, sub: `权重读 ${fmt(wtMb, 1)} MiB · 区间 DDR 共 ${fmt(ddrTot, 1)} MiB`, vcls: sAct > 0.1 ? "kpi-spill" : ""},
       {cls: "", lbl: effL2.isSim ? `推算 DDR 带宽 (@${l2Cap}M)` : "定义有效带宽 vs 实测带宽", val: (full && !effL2.isSim && effBwFull !== null) ? `${fmt(effBwFull, 1)} / ${fmt(measBw, 1)} GB/s` : `${fmt(measBw, 1)} GB/s (${effL2.isSim ? "推算" : "实测"})`, sub: (full && v.defined_bytes_mb) ? `定义 ${fmt(v.defined_bytes_mb, 1)}M · 流量放大比 ${fmt(ddrTot/v.defined_bytes_mb, 2)}×` : `区间平均带宽 (峰值 ${cs.ddr_peak_gbps} GB/s)`},
-      {cls: "hi-green", lbl: "有效算力 & 计算单元忙碌", val: `${fmt(full && v.whole_tops_a ? v.whole_tops_a : m.topsAvg, 2)} TOPS · 忙 ${fmt(m.compPct, 1)}%`, sub: `TAE ${fmt(m.taePct,1)}% / VAE ${fmt(m.vaePct,1)}% · 峰值 ${taeDen.cost_model_peak}/${taeDen.measured_limit}T`},
+      {cls: "hi-green", lbl: (full && hasIdealMac) ? "有效算力 & 三档 MAC 利用率" : "有效算力 & 计算单元忙碌", val: kpiTopsVal, sub: kpiTopsSub},
     ];
     document.getElementById("kpiStrip").innerHTML = cards.map(c =>
       `<div class="kpi-card ${c.cls}">${scopeBadge}<div class="kpi-label">${c.lbl}</div><div class="kpi-val ${c.vcls||""}">${c.val}</div><div class="kpi-sub">${c.sub}</div></div>`
@@ -883,13 +954,14 @@ function renderTopAndKpis() {
     document.getElementById("rangeSummary").innerHTML = `实测 DDR 流量 <b>${fmt(full ? v.ddr_measured_total_mb : m.ddrTot, 2)} MiB</b> (${fmt(m.ddrBw, 1)} GB/s)`;
     const effBw = v.defined_bytes_mb ? (v.defined_bytes_mb * 1048.576 / Math.max(v.latency_us, 0.001)) : null;
     const measBw = full ? (v.ddr_measured_total_mb * 1048.576 / Math.max(v.latency_us, 0.001)) : m.ddrBw;
+    const mwL1 = (v.mac_waterfall && v.mac_waterfall.whole_chip) ? v.mac_waterfall.whole_chip : null;
     const cards = [
       {lbl: "端到端中位数延迟", val: `${fmt(v.latency_ms, 3)} ms`, sub: `${v.n_cores} 核 · 噪声 ${fmt(v.noise_us, 1)} μs`},
       {lbl: "有效带宽 vs 实测带宽", val: effBw !== null ? `${fmt(effBw, 1)} / ${fmt(measBw, 1)} GB/s` : `${fmt(measBw, 1)} GB/s`, sub: v.defined_bytes_mb ? `定义 ${fmt(v.defined_bytes_mb,1)}M / 实测 ${fmt(v.ddr_measured_total_mb,1)}M` : `实测 ${fmt(v.ddr_measured_total_mb,1)}M`},
       {lbl: "L1M 活区水位", val: "— (L1 模式)", sub: v.degrade_reason || "无 .core_0.log"},
       {lbl: "L2M 活区水位", val: "— (L1 模式)", sub: `整芯片上限 ${fmt(cs.whole_chip_l2m_mb,0)} MiB`},
       {lbl: "当前视窗跨度", val: fmtTimeSpan(m.durUs), sub: `${fmtMs(rt0)} ~ ${fmtMs(rt1)}`},
-      {lbl: "整芯片有效算力", val: v.whole_tops_a ? `${fmt(v.whole_tops_a, 2)} TOPS` : "—", sub: `单核峰值 ${taeDen.cost_model_peak} / ${taeDen.measured_limit} TOPS`},
+      {lbl: "整芯片有效算力 & MAC 利用率", val: v.whole_tops_a ? `${fmt(v.whole_tops_a, 2)} T${mwL1 && mwL1.ideal_mac_us > 0 ? " · MAC " + fmt(mwL1.effective_mac_util_pct, 1) + "%" : ""}` : "—", sub: `单核峰值 ${taeDen.cost_model_peak} / ${taeDen.measured_limit} TOPS`},
     ];
     document.getElementById("kpiStrip").innerHTML = cards.map(c =>
       `<div class="kpi-card">${scopeBadge}<div class="kpi-label">${c.lbl}</div><div class="kpi-val">${c.val}</div><div class="kpi-sub">${c.sub}</div></div>`
@@ -901,9 +973,16 @@ function renderTopAndKpis() {
     cmpWrap.style.display = "block";
     const rowsHtml = REPORT.variants.map((vr, idx) => {
       const ls = vr.l2_summary;
+      const vrmw = (vr.mac_waterfall && vr.mac_waterfall.whole_chip) ? vr.mac_waterfall.whole_chip : null;
       const compPct = ls ? fmt(ls.comp_busy_us / Math.max(1, ls.latency_us) * 100, 1) + "%" : "—";
       const amp = vr.defined_bytes_mb ? fmt(vr.ddr_measured_total_mb / vr.defined_bytes_mb, 2) + "×" : "—";
       const acuNote = (ls && ls.vpu_l1m_ext_events) ? ` <span style="color:#64748b;font-size:10px">[ACU ${ls.l1m_peak_mb_acu}M]</span>` : "";
+      const topsCell = vr.whole_tops_a !== null
+        ? `<b>${fmt(vr.whole_tops_a, 2)} T</b>` + (vr.equiv_int8_tops ? ` <span style="color:#64748b;font-size:10px">(等效${fmt(vr.equiv_int8_tops, 2)}T)</span>` : "")
+        : "—";
+      const macCell = (vrmw && vrmw.ideal_mac_us > 0)
+        ? `<b style="color:#0d9488">${fmt(vrmw.effective_mac_util_pct, 2)}%</b> <span style="color:#64748b;font-size:10px">(TAE ${fmt(vrmw.tae_duty_cycle_pct, 1)}% · 忙 ${compPct})</span>`
+        : `<span style="color:#64748b">忙 ${compPct}</span>`;
       return `<tr data-vi="${idx}" class="${idx===state.varIdx?'active-var':''}">
         <td><b>${idx===state.varIdx?'▶ ':''}${vr.display}</b></td>
         <td>${vr.chip_spec.name} (${fmt(vr.chip_spec.freq_ghz,2)} GHz)</td>
@@ -914,13 +993,14 @@ function renderTopAndKpis() {
         <td>${ls ? fmt(ls.ddr_ld_wt_mb,1)+' / '+fmt(ls.ddr_ld_act_mb,1)+' M' : '—'}</td>
         <td class="${ls && ls.ddr_st_act_mb > 0.1 ? 'spill-hi' : 'spill-ok'}">${ls ? fmt(ls.ddr_st_act_mb, 2)+' MiB' : '—'}</td>
         <td>${ls ? fmt(ls.l2m_ld_mb,1)+' / '+fmt(ls.l2m_st_mb,1)+' M' : '—'}</td>
-        <td>${vr.whole_tops_a !== null ? fmt(vr.whole_tops_a, 2)+' T' : '—'} (${compPct})</td>
+        <td>${topsCell}</td>
+        <td>${macCell}</td>
       </tr>`;
     }).join("");
-    cmpWrap.innerHTML = `<div style="font-size:11px;font-weight:700;color:#334155;margin-bottom:4px;">多变体四账合一横向对照表（点击任意行一键切换该变体的时间轴与 L1M/L2M 曲线）：</div>
+    cmpWrap.innerHTML = `<div style="font-size:11px;font-weight:700;color:#334155;margin-bottom:4px;">多变体四账合一横向对照表（点击任意行一键切换该变体的时间轴、MAC 利用率归因与 L1M/L2M 曲线）：</div>
       <div style="overflow-x:auto"><table class="data-tbl" id="cmpTable"><thead><tr>
       <th>编译变体</th><th>芯片与频率</th><th>板端中位数延迟</th><th>定义 / 实测 DDR (放大比)</th>
-      <th>L1M 均 / 峰</th><th>L2M 均 / 峰</th><th>DDR 权重读 / 激活重读</th><th>DDR 激活 Spill 写</th><th>L2M 读 / 写</th><th>有效 TOPS (计算忙%)</th>
+      <th>L1M 均 / 峰</th><th>L2M 均 / 峰</th><th>DDR 权重读 / 激活重读</th><th>DDR 激活 Spill 写</th><th>L2M 读 / 写</th><th>有效算力 (等效INT8)</th><th>三档 MAC 利用率</th>
     </tr></thead><tbody>${rowsHtml}</tbody></table></div>`;
     cmpWrap.querySelectorAll("tbody tr").forEach(tr => {
       tr.onclick = () => switchVariant(Number(tr.getAttribute("data-vi")));
@@ -1867,10 +1947,164 @@ function redrawCanvasesOnly() {
   if (state.subTab === "curves") drawCurves();
 }
 
+function renderMacWaterfall() {
+  const wrap = document.getElementById("macWfWrap");
+  if (!wrap) return;
+  const v = curVar();
+  const mw = (v.mac_waterfall && v.mac_waterfall.whole_chip) ? v.mac_waterfall.whole_chip : null;
+  if (!mw || !(mw.span_us > 0)) {
+    wrap.style.display = "none";
+    return;
+  }
+  wrap.style.display = "block";
+
+  const WF_SERIES = [
+    { key: "ideal", label: "有效理想 MAC 计算 (Effective Ideal MAC)", color: "#0d9488" },
+    { key: "geom",  label: "TAE 活跃几何/对齐损耗 (L_tae_geom_pad)", color: "#d97706" },
+    { key: "non_tae", label: "非 TAE 算子暴露与气泡 (VAE/LOAD/TRANS/Bubble)", color: "#2563eb" },
+    { key: "spill", label: "DDR 激活 Spill 暴露停顿 (L_spill_recompute)", color: "#e11d48" },
+    { key: "sync",  label: "多核同步偏斜 (L_multicore_sync_skew)", color: "#7c3aed" },
+  ];
+
+  const maxSpan = Math.max(
+    1.0,
+    ...REPORT.variants.map(vr => {
+      const w = (vr.mac_waterfall && vr.mac_waterfall.whole_chip) ? vr.mac_waterfall.whole_chip : null;
+      return w && w.span_us ? w.span_us : (vr.latency_us || 0);
+    })
+  );
+
+  const hasIdeal = mw.ideal_mac_us > 0;
+  const tierObj = mw.ops_by_tier;
+  let tierBadge = "";
+  if (tierObj) {
+    const g8 = ((tierObj.int8 || 0) / 1e9).toFixed(1);
+    const g16f = ((tierObj.i16f || 0) / 1e9).toFixed(1);
+    const g16fw = ((tierObj.i16fw || 0) / 1e9).toFixed(1);
+    const eqTxt = mw.equiv_int8_ops ? ` · 物理等效 ${(mw.equiv_int8_ops / 1e9).toFixed(1)}G` : "";
+    tierBadge = `<span class="wf-pill-sub">三档算子: INT8 ${g8}G + I16F ${g16f}G + I16FW ${g16fw}G${eqTxt} → 理想下界 ${(mw.ideal_mac_us / 1000).toFixed(2)} ms</span>`;
+  } else if (hasIdeal) {
+    const defG = (((mw.bpu_ops_effective || mw.defined_ops) || 0) / 1e9).toFixed(1);
+    tierBadge = `<span class="wf-pill-sub">有效算子 ${defG}G → 理想 MAC 下界 ${(mw.ideal_mac_us / 1000).toFixed(2)} ms</span>`;
+  } else {
+    tierBadge = `<span class="wf-pill-sub">未提供 .bc / origin ops（仅拆解 TAE 占空比与非 TAE 暴露项）</span>`;
+  }
+
+  const utilPill = hasIdeal
+    ? `<span class="wf-pill">当前 [${v.display}] 有效 MAC 利用率 <b>${fmt(mw.effective_mac_util_pct, 2)}%</b> = TAE占空 ${fmt(mw.tae_duty_cycle_pct, 2)}% × 几何效率 ${fmt(mw.tae_active_geom_eff_pct, 2)}%</span>`
+    : `<span class="wf-pill">当前 [${v.display}] TAE 占空比 <b>${fmt(mw.tae_duty_cycle_pct, 2)}%</b></span>`;
+
+  if (state.wfCollapsed) {
+    wrap.innerHTML = `<div class="wf-box"><div class="wf-hdr">
+      <div class="wf-title"><span>⚡ MAC 利用率与四因子正交损耗瀑布归因</span>${utilPill}${tierBadge}</div>
+      <button id="btnToggleWf" class="ctrl-btn">▶ 展开瀑布对比</button>
+    </div></div>`;
+    document.getElementById("btnToggleWf").onclick = () => { state.wfCollapsed = false; renderMacWaterfall(); };
+    return;
+  }
+
+  const legendHtml = WF_SERIES.map(s =>
+    `<span class="wf-lg"><span class="wf-sw" style="background:${s.color}"></span>${s.label}</span>`
+  ).join("");
+
+  const rowsHtml = REPORT.variants.map((vr, idx) => {
+    const w = (vr.mac_waterfall && vr.mac_waterfall.whole_chip) ? vr.mac_waterfall.whole_chip : null;
+    if (!w || !(w.span_us > 0)) return "";
+    const f = w.factors_us || {};
+    const spanUs = w.span_us;
+    const parts = [
+      { ...WF_SERIES[0], us: Math.max(0, w.effective_ideal_mac_us || 0) },
+      { ...WF_SERIES[1], us: Math.max(0, f.L_tae_geom_pad || 0) },
+      { ...WF_SERIES[2], us: Math.max(0, f.L_exposed_non_tae_non_spill || 0) },
+      { ...WF_SERIES[3], us: Math.max(0, f.L_spill_recompute || 0) },
+      { ...WF_SERIES[4], us: Math.max(0, f.L_multicore_sync_skew || 0) },
+    ];
+    const barWidthPct = Math.max(8, (spanUs / maxSpan) * 100.0);
+    const segsHtml = parts.filter(p => p.us > 1.0).map(p => {
+      const pctOfVar = (p.us / spanUs) * 100.0;
+      const labelInside = pctOfVar >= 11.5 ? `${(p.us / 1000).toFixed(1)}ms (${pctOfVar.toFixed(0)}%)` : (pctOfVar >= 6.5 ? `${pctOfVar.toFixed(0)}%` : "");
+      const tipTxt = `${vr.display}\n${p.label}\n耗时: ${(p.us / 1000).toFixed(3)} ms (${p.us.toFixed(1)} μs)\n占本变体总延迟: ${pctOfVar.toFixed(2)}%`;
+      return `<div class="wf-seg" style="width:${pctOfVar.toFixed(3)}%;background:${p.color}" data-wftip="${tipTxt.replace(/"/g, '&quot;')}">${labelInside}</div>`;
+    }).join("");
+    const topsTxt = vr.whole_tops_a !== null ? `${fmt(vr.whole_tops_a, 2)}T` : "—";
+    const eqTxt = vr.equiv_int8_tops ? `/${fmt(vr.equiv_int8_tops, 1)}T` : "";
+    const macTxt = w.ideal_mac_us > 0 ? `MAC <b>${fmt(w.effective_mac_util_pct, 2)}%</b>` : `TAE ${fmt(w.tae_duty_cycle_pct, 1)}%`;
+    return `<div class="wf-row ${idx === state.varIdx ? 'active' : ''}" data-vi="${idx}">
+      <div class="wf-lbl" title="${vr.display}">${idx === state.varIdx ? "▶ " : ""}<b>${vr.display}</b></div>
+      <div class="wf-track">
+        <div class="wf-bar-group" style="width:${barWidthPct.toFixed(2)}%">${segsHtml}</div>
+      </div>
+      <div class="wf-meta"><b>${(spanUs / 1000).toFixed(2)} ms</b> · ${topsTxt}${eqTxt} · <span style="color:#0d9488">${macTxt}</span></div>
+    </div>`;
+  }).join("");
+
+  const eb = mw.exposed_breakdown_us || {};
+  const subOrder = ["VAE", "LOAD", "TRANS", "STORE", "AAE", "VPU", "SPU", "PURE_BUBBLE"];
+  const chipsHtml = subOrder
+    .filter(k => (eb[k] || 0) > 1.0)
+    .sort((a, b) => (eb[b] || 0) - (eb[a] || 0))
+    .map(k => {
+      const us = eb[k] || 0;
+      const pct = (us / mw.span_us) * 100.0;
+      const col = UNIT_COLORS[k] || "#475569";
+      return `<span class="wf-chip"><span class="wf-sw" style="background:${col};width:8px;height:8px"></span><b>${k}</b> ${(us / 1000).toFixed(2)} ms (${pct.toFixed(1)}%)</span>`;
+    }).join("");
+
+  const fac = mw.factors_us || {};
+  const domMap = {
+    L_exposed_non_tae_non_spill: "非 TAE 算子暴露 (VAE/LOAD/TRANS)",
+    L_tae_geom_pad: "TAE 几何填充/通道未对齐损耗",
+    L_spill_recompute: "DDR 激活溢出 (Temp Spill)",
+    L_multicore_sync_skew: "多核同步偏斜",
+  };
+  const domTxt = domMap[mw.dominant_factor] || mw.dominant_factor || "—";
+
+  wrap.innerHTML = `<div class="wf-box">
+    <div class="wf-hdr">
+      <div class="wf-title">
+        <span>⚡ MAC 利用率与四因子正交损耗瀑布归因（100% 精确守恒：Ideal + GeomPad + NonTAE + Spill + Sync = Latency）</span>
+        ${utilPill}${tierBadge}
+      </div>
+      <button id="btnToggleWf" class="ctrl-btn">▼ 收起瀑布</button>
+    </div>
+    <div class="wf-body">
+      <div class="wf-legend">${legendHtml}<span style="margin-left:auto;color:#64748b">点击任意变体行切换时间轴 · 悬停色块看精确微秒归因</span></div>
+      <div class="wf-rows">${rowsHtml}</div>
+      <div class="wf-substrip">
+        <span style="font-weight:700;color:#0f172a">当前 [${v.display}] 非 TAE 空窗期精确并发分摊 (TAE 空闲 ${((mw.span_us - mw.tae_busy_us)/1000).toFixed(2)} ms，含 Spill 停顿 ${((fac.L_spill_recompute||0)/1000).toFixed(2)} ms)：</span>
+        ${chipsHtml}
+        <span style="margin-left:auto;color:#475569">头号损耗因子: <b>${domTxt}</b></span>
+      </div>
+    </div>
+  </div>`;
+
+  document.getElementById("btnToggleWf").onclick = () => { state.wfCollapsed = true; renderMacWaterfall(); };
+  wrap.querySelectorAll(".wf-row").forEach(row => {
+    row.onclick = () => switchVariant(Number(row.getAttribute("data-vi")));
+  });
+  const tip = document.getElementById("tooltip");
+  wrap.querySelectorAll(".wf-seg").forEach(seg => {
+    seg.addEventListener("mouseenter", (ev) => {
+      tip.textContent = seg.getAttribute("data-wftip") || "";
+      tip.style.display = "block";
+      tip.style.left = Math.min(window.innerWidth - 360, ev.clientX + 12) + "px";
+      tip.style.top = Math.min(window.innerHeight - 130, ev.clientY + 12) + "px";
+    });
+    seg.addEventListener("mousemove", (ev) => {
+      tip.style.left = Math.min(window.innerWidth - 360, ev.clientX + 12) + "px";
+      tip.style.top = Math.min(window.innerHeight - 130, ev.clientY + 12) + "px";
+    });
+    seg.addEventListener("mouseleave", () => {
+      tip.style.display = "none";
+    });
+  });
+}
+
 function renderAll() {
   updateZoomButtons();
   renderL2mWhatIfControls();
   renderTopAndKpis();
+  renderMacWaterfall();
   if (state.mainTab === "global") {
     document.getElementById("globalViewWrap").style.display = "block";
     document.getElementById("tileViewWrap").style.display = "none";

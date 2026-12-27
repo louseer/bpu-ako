@@ -215,6 +215,53 @@ class TestPhase3AMacShaping(unittest.TestCase):
         self.assertEqual(removed, 1)
         self.assertEqual(erased_calls, ["hbir.conv_orphan"])
 
+    def test_linear_3d_e0_safety_gate_requires_zero_pad_and_no_residual_sumin_add(self) -> None:
+        class _Use:
+            def __init__(self, owner) -> None:
+                self.owner = owner
+
+        class _Op:
+            def __init__(self, name: str, children=()) -> None:
+                self.name = name
+                self.results = [type("Res", (), {"uses": [_Use(c) for c in children]})()]
+
+        leaf_reshape = _Op("hbir.reshape")
+        cast_no_add = _Op("hbir.cast_type", [leaf_reshape])
+        fq_no_add = _Op("qnt.const_fake_quant")
+        cast_to_add = _Op("hbir.cast_type", [_Op("hbir.add")])
+
+        self.assertTrue(ms._linear_3d_is_e0_safe(_Op("hbir.linear", [fq_no_add]), pad_tokens=0))
+        self.assertTrue(ms._linear_3d_is_e0_safe(_Op("hbir.linear", [cast_no_add]), pad_tokens=0))
+        self.assertFalse(ms._linear_3d_is_e0_safe(_Op("hbir.linear", [fq_no_add]), pad_tokens=2))
+        self.assertFalse(ms._linear_3d_is_e0_safe(_Op("hbir.linear", [cast_to_add]), pad_tokens=0))
+
+        # Verify cycle protection and hop limit (`MAX_CONVADD_RESIDUAL_HOPS=4`)
+        cyc_a = _Op("hbir.reshape")
+        cyc_b = _Op("hbir.transpose", [cyc_a])
+        cyc_a.results[0].uses = [_Use(cyc_b)]
+        self.assertFalse(ms._reaches_residual_add(cyc_a, max_hops=4))
+
+        deep_add = _Op("hbir.add")
+        chain = deep_add
+        for _ in range(5):
+            chain = _Op("hbir.reshape", [chain])
+        self.assertFalse(ms._reaches_residual_add(chain, max_hops=4))
+        self.assertTrue(ms._reaches_residual_add(chain, max_hops=6))
+
+    def test_token_2d_factorization_require_w16_aligned_blocks_unaligned_trans_regression(self) -> None:
+        # Empirical J6P B30 `Ls16WxC` finding (`dt_3in1` w1_e1_v35_tok88_r11: +848.5us TRANS, +127.2MiB L2M):
+        # unaligned `2035 -> 11x185` (`185 % 16 != 0`) forces `Ls16WxC <-> LsLinear` transposes at every reshape.
+        # With `require_w16_aligned=True`, 0-pad `2035` is rejected, while <=2% pad selects `2048 = 16x128` (`128 % 16 == 0`, eff 0.9937)!
+        self.assertIsNone(
+            ms.plan_token_2d_factorization(2035, c_in=512, k_out=512, max_pad_ratio=0.0, require_w16_aligned=True)
+        )
+        p_w16 = ms.plan_token_2d_factorization(2035, c_in=512, k_out=512, max_pad_ratio=0.02, require_w16_aligned=True)
+        self.assertIsNotNone(p_w16)
+        assert p_w16 is not None
+        self.assertEqual(p_w16["padded_tokens"], 2048)
+        self.assertEqual(p_w16["w2d"] % ms.B30_W_TILE, 0)
+        self.assertGreaterEqual(p_w16["geom_eff_after"], 0.99)
+
 
 if __name__ == "__main__":
     unittest.main()

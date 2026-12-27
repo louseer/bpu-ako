@@ -626,7 +626,12 @@ def load_and_prune_seed_recipe(
     pruned_equiv = copy.deepcopy(raw_equiv)
     stripped_e1_flags: List[str] = []
     if not allow_e1_seed:
-        for k in ("allow_e1_commute", "allow_e1_rmsnorm_fusion", "allow_e1_mixed_out_fq"):
+        for k in (
+            "allow_e1_commute",
+            "allow_e1_rmsnorm_fusion",
+            "allow_e1_mixed_out_fq",
+            "allow_e1_linear_shaping",
+        ):
             if pruned_equiv.get(k):
                 stripped_e1_flags.append(k)
             if k in pruned_equiv:

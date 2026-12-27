@@ -328,6 +328,7 @@ def generate_candidates_from_scan(
         "allow_e1_commute": False,
         "allow_e1_rmsnorm_fusion": False,
         "allow_e1_mixed_out_fq": False,
+        "allow_e1_linear_shaping": False,
         "replace_index_type": True,
         "cse_exclude_ops": [],
         "cse_exclude_mod_substrings": [],
@@ -361,6 +362,7 @@ def generate_candidates_from_scan(
             seed_eq["allow_e1_commute"] = False
             seed_eq["allow_e1_rmsnorm_fusion"] = False
             seed_eq["allow_e1_mixed_out_fq"] = False
+            seed_eq["allow_e1_linear_shaping"] = False
 
         raw_seed_hpc = copy.deepcopy(seed_recipe_doc.get("hpc_recipe") or {})
         seed_regions = [
@@ -839,7 +841,7 @@ def generate_e1_branch_candidates(
             safe_pfxs = list(iso.get("safe_allow_prefixes") or [])
             deny_pfxs = list(iso.get("toxic_deny_prefixes") or [])
             if not safe_pfxs:
-                return False, {}, f" [probe-e1: PRUNE_EARLY all branches toxic]"
+                return False, {}, " [probe-e1: PRUNE_EARLY all branches toxic]"
             patch_extra = {
                 "e1_allow_mod_prefixes_by_pass": {pass_name: safe_pfxs},
                 "e1_deny_mod_prefixes_by_pass": {pass_name: deny_pfxs},

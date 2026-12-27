@@ -188,7 +188,7 @@ class TestAuditFixesCriticalAndHigh(unittest.TestCase):
     def test_high10_loo_strips_multiple_zero_gain_and_noop_knobs_without_reintroducing(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             # Seed a champion carrying 1 useful knob (TILING=12000 -> -300us),
-            # 1 SHA-identical NOOP knob (ARB_PRIO=1), and 1 non-NOOP 0-gain knob (FP_REDUCE=1)
+            # 1 SHA-identical NOOP knob (ARB_PRIO=1), and 1 non-NOOP 0-gain E0 knob (REDUCE_SLICE=1)
             def c_fn(spec: TrialSpec) -> CompileArtifact:
                 env = dict((spec.compile_opts.get("explicit_env") or {}))
                 env.pop("DEV_B30_SET_ARBITRATION_PRIORITY", None)  # true SHA no-op!
@@ -220,7 +220,7 @@ class TestAuditFixesCriticalAndHigh(unittest.TestCase):
                     "explicit_env": {
                         "CODEGEN_MAX_TILING_NUM": "12000",
                         "DEV_B30_SET_ARBITRATION_PRIORITY": "1",
-                        "DEV_B30_ENABLE_FP_REDUCE_SUM_TILING": "1",
+                        "DEV_B30_ENABLE_REDUCE_SLICE_LAYOUT": "1",
                     },
                 },
             )
@@ -461,6 +461,63 @@ class TestAuditFixesCriticalAndHigh(unittest.TestCase):
             )
             sum_h2 = runner_h2.run()
             self.assertGreaterEqual(sum_h2["total_trials"], 3)
+
+    def test_b30_dma_arb_burst_deadlock_mutex_and_microarch_space(self) -> None:
+        # Empirical J6P B30 core0 hang (`dt_3in1` w1_e0_maxtil12k_burst8_arb1: `TO recovery bpu core0`):
+        # combining `DEV_B30_SET_ARBITRATION_PRIORITY=1` with non-default `HBDK_DEV_B30_LOAD/STORE_BURST_LEN=8`
+        # deadlocks B30 DMA arbitration; `resolve_pairwise_env_mutexes` MUST strip the conflicting burst override,
+        # and `B4_MICROARCH_SPACE` MUST NOT offer `"8"` burst truncation.
+        self.assertNotIn("8", cp.B4_MICROARCH_SPACE.get("HBDK_DEV_B30_LOAD_BURST_LEN", ()))
+        self.assertNotIn("8", cp.B4_MICROARCH_SPACE.get("HBDK_DEV_B30_STORE_BURST_LEN", ()))
+        resolved, notes = cp.resolve_pairwise_env_mutexes(
+            {
+                "CODEGEN_MAX_TILING_NUM": "12000",
+                "DEV_B30_SET_ARBITRATION_PRIORITY": "1",
+                "HBDK_DEV_B30_LOAD_BURST_LEN": "8",
+                "HBDK_DEV_B30_STORE_BURST_LEN": "8",
+            },
+            core_num=1,
+        )
+        self.assertNotIn("HBDK_DEV_B30_LOAD_BURST_LEN", resolved)
+        self.assertNotIn("HBDK_DEV_B30_STORE_BURST_LEN", resolved)
+        self.assertTrue(any(n["rule"] == "mutex_arb_priority_vs_dma_burst" for n in notes))
+
+        # Empirical `dt_3in1` w1_e1_hist_r11_r05mem finding (-2481.3us / -257.1MB DDR):
+        # `HBDK_I16F_FFN_SPLIT_K_SIZE=2048` conflicts with `HBDK_I16F_CONV_WEIGHT_REUSE=1`;
+        # `e1-max-speed` & `e1-safe` presets MUST drop `HBDK_I16F_FFN_SPLIT_K_SIZE` when weight reuse is active!
+        e1_bundles = cp.build_compiler_preset_envs(
+            signals={"core_num": 1, "warp_known": True, "warp_count": 4, "baseline_l2m_mb": 12.0},
+            preset_mode="e1-max-speed",
+            tier="E1",
+        )
+        self.assertEqual(e1_bundles["selected_full"].get("HBDK_I16F_CONV_WEIGHT_REUSE"), "1")
+        self.assertNotIn("HBDK_I16F_FFN_SPLIT_K_SIZE", e1_bundles["selected_full"])
+        self.assertNotIn("HBDK_I16F_FFN_SPLIT_K_SIZE", e1_bundles["e1_safe"])
+
+    def test_checkpoint_store_json_fallback_when_sqlite3_c_ext_missing(self) -> None:
+        # On custom Python builds lacking `_sqlite3` (e.g. `dev5090-034` `/usr/local/python3.10.12`),
+        # `CheckpointStore(..., force_json_fallback=True)` MUST preserve full trial/state/recovery semantics!
+        with tempfile.TemporaryDirectory() as td:
+            db_p = os.path.join(td, "state", "deep.sqlite")
+            with CheckpointStore(db_p, force_json_fallback=True) as st:
+                self.assertEqual(st.journal_mode(), "json-atomic")
+                st.set_state("round", 2)
+                spec = TrialSpec("T1", "STAGE_1B", "b1", "E0", "ROOT", {"enable_cse": True}, {}, {"balance": 90})
+                st.upsert_trial(spec, status="COMPILING", hbm_sha256="abc123", board_median_us=1200.0)
+                st.record_ablation("AB1", "T1", "balance", 50.0, True)
+                st.record_l2_draft("D1", "T1", 400.0, "/tmp/d.yaml", "reg")
+
+            with CheckpointStore(db_p, force_json_fallback=True) as st2:
+                self.assertEqual(st2.get_state("round"), 2)
+                rec = st2.recover_interrupted_trials()
+                self.assertEqual(rec, ["T1"])
+                row = st2.get_trial("T1")
+                assert row is not None
+                self.assertEqual(row["status"], "PENDING")
+                self.assertEqual(row["hbm_sha256"], "abc123")
+                self.assertEqual(row["board_median_us"], 1200.0)
+                self.assertEqual(len(st2.list_ablations()), 1)
+                self.assertEqual(len(st2.list_l2_drafts()), 1)
 
 
 if __name__ == "__main__":

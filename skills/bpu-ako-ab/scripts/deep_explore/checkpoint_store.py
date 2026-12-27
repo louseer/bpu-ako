@@ -14,9 +14,14 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
-import sqlite3
 import time
 from typing import Any, Dict, List, Optional
+
+try:
+    import sqlite3 as _sqlite3_mod
+    sqlite3: Any = _sqlite3_mod
+except ModuleNotFoundError:  # pragma: no cover - triggered on custom Python builds lacking `_sqlite3`
+    sqlite3 = None
 
 INFLIGHT_STATUSES = ("COMPILING", "BOARD_EVAL")
 
@@ -35,14 +40,40 @@ class TrialSpec:
 
 
 class CheckpointStore:
-    """Durable SQLite checkpoint store backing `state/deep_explore.sqlite`."""
+    """Durable SQLite checkpoint store backing `state/deep_explore.sqlite` (with atomic JSON fallback)."""
 
-    def __init__(self, db_path: str) -> None:
+    def __init__(self, db_path: str, *, force_json_fallback: bool = False) -> None:
         self.db_path = os.path.abspath(db_path)
         os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
-        self._conn = sqlite3.connect(self.db_path, timeout=30.0)
-        self._conn.row_factory = sqlite3.Row
-        self._init_schema()
+        self._use_json = bool(force_json_fallback or sqlite3 is None)
+        self._conn: Any = None
+        self._json_doc: Dict[str, Any] = {
+            "deep_state": {},
+            "deep_trials": {},
+            "deep_ablation": {},
+            "l2_drafts": {},
+        }
+        if self._use_json:
+            self._json_path = self.db_path + ".json"
+            if os.path.exists(self._json_path):
+                with open(self._json_path, encoding="utf-8") as fh:
+                    loaded = json.load(fh)
+                if isinstance(loaded, dict):
+                    for k in self._json_doc:
+                        if isinstance(loaded.get(k), dict):
+                            self._json_doc[k] = loaded[k]
+            else:
+                self._flush_json()
+        else:
+            self._conn = sqlite3.connect(self.db_path, timeout=30.0)
+            self._conn.row_factory = sqlite3.Row
+            self._init_schema()
+
+    def _flush_json(self) -> None:
+        tmp = f"{self._json_path}.tmp.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(self._json_doc, fh, indent=2, ensure_ascii=False)
+        os.replace(tmp, self._json_path)
 
     def __enter__(self) -> "CheckpointStore":
         return self
@@ -51,7 +82,7 @@ class CheckpointStore:
         _ = (exc_type, exc_val, exc_tb)
         self.close()
 
-    def _configure_journal_mode(self, cur: sqlite3.Cursor) -> None:
+    def _configure_journal_mode(self, cur: Any) -> None:
         try:
             row = cur.execute("PRAGMA journal_mode=WAL;").fetchone()
             mode = str(row[0]).lower() if row else ""
@@ -136,11 +167,17 @@ class CheckpointStore:
         self._conn.commit()
 
     def journal_mode(self) -> str:
+        if self._use_json:
+            return "json-atomic"
         row = self._conn.execute("PRAGMA journal_mode;").fetchone()
         return str(row[0]) if row else "unknown"
 
     def set_state(self, key: str, value: Any) -> None:
         now = time.time()
+        if self._use_json:
+            self._json_doc["deep_state"][key] = {"value": value, "updated_at": now}
+            self._flush_json()
+            return
         self._conn.execute(
             """
             INSERT INTO deep_state (key, value_json, updated_at)
@@ -152,6 +189,9 @@ class CheckpointStore:
         self._conn.commit()
 
     def get_state(self, key: str, default: Any = None) -> Any:
+        if self._use_json:
+            rec = self._json_doc["deep_state"].get(key)
+            return rec["value"] if isinstance(rec, dict) and "value" in rec else default
         row = self._conn.execute("SELECT value_json FROM deep_state WHERE key = ?;", (key,)).fetchone()
         return json.loads(row["value_json"]) if row else default
 
@@ -178,6 +218,44 @@ class CheckpointStore:
         error_msg: Optional[str] = None,
     ) -> None:
         now = time.time()
+        if self._use_json:
+            prev = dict(self._json_doc["deep_trials"].get(spec.trial_id) or {})
+            coalesce_fields = {
+                "hbm_path": hbm_path,
+                "hbm_sha256": hbm_sha256,
+                "tmp7_cycles": tmp7_cycles,
+                "off_l1_bytes": off_l1_bytes,
+                "sync_op_count": sync_op_count,
+                "critical_bubble_cycles": critical_bubble_cycles,
+                "board_ip": board_ip,
+                "board_median_us": board_median_us,
+                "board_noise_us": board_noise_us,
+                "diff_bytes": diff_bytes,
+                "min_cos": min_cos,
+                "ddr_ratio": ddr_ratio,
+                "mac_util_pct": mac_util_pct,
+                "waterfall_factors": dict(waterfall_factors) if waterfall_factors is not None else None,
+                "error_msg": error_msg,
+            }
+            merged = {
+                "trial_id": spec.trial_id,
+                "stage": spec.stage,
+                "family": spec.family,
+                "tier": spec.tier,
+                "parent_trial_id": spec.parent_trial_id,
+                "status": status,
+                "description": spec.description,
+                "equiv_spec": dict(spec.equiv_spec),
+                "hpc_recipe": dict(spec.hpc_recipe),
+                "compile_opts": dict(spec.compile_opts),
+                "paired_recheck": bool(prev.get("paired_recheck")) or bool(paired_recheck),
+                "updated_at": now,
+            }
+            for fk, fv in coalesce_fields.items():
+                merged[fk] = fv if fv is not None else prev.get(fk)
+            self._json_doc["deep_trials"][spec.trial_id] = merged
+            self._flush_json()
+            return
         wf_s = json.dumps(waterfall_factors) if waterfall_factors is not None else None
         self._conn.execute(
             """
@@ -229,6 +307,20 @@ class CheckpointStore:
         self._conn.commit()
 
     def recover_interrupted_trials(self) -> List[str]:
+        if self._use_json:
+            ids = sorted(
+                tid for tid, r in self._json_doc["deep_trials"].items() if r.get("status") in INFLIGHT_STATUSES
+            )
+            if ids:
+                now = time.time()
+                for tid in ids:
+                    self._json_doc["deep_trials"][tid] = {
+                        **self._json_doc["deep_trials"][tid],
+                        "status": "PENDING",
+                        "updated_at": now,
+                    }
+                self._flush_json()
+            return ids
         rows = self._conn.execute(
             "SELECT trial_id FROM deep_trials WHERE status IN (?, ?) ORDER BY trial_id;",
             INFLIGHT_STATUSES,
@@ -243,7 +335,7 @@ class CheckpointStore:
             self._conn.commit()
         return ids
 
-    def _decode_row(self, row: sqlite3.Row) -> Dict[str, Any]:
+    def _decode_row(self, row: Any) -> Dict[str, Any]:
         d = dict(row)
         d["equiv_spec"] = json.loads(d.pop("equiv_spec_json"))
         d["hpc_recipe"] = json.loads(d.pop("hpc_recipe_json"))
@@ -254,20 +346,42 @@ class CheckpointStore:
         return d
 
     def get_trial(self, trial_id: str) -> Optional[Dict[str, Any]]:
+        if self._use_json:
+            rec = self._json_doc["deep_trials"].get(trial_id)
+            return dict(rec) if isinstance(rec, dict) else None
         row = self._conn.execute("SELECT * FROM deep_trials WHERE trial_id = ?;", (trial_id,)).fetchone()
         return self._decode_row(row) if row else None
 
     def list_trials(self) -> List[Dict[str, Any]]:
+        if self._use_json:
+            return [dict(v) for v in self._json_doc["deep_trials"].values()]
         rows = self._conn.execute("SELECT * FROM deep_trials ORDER BY rowid ASC;").fetchall()
         return [self._decode_row(r) for r in rows]
 
     def known_hbm_shas(self) -> set[str]:
+        if self._use_json:
+            return {
+                str(r["hbm_sha256"])
+                for r in self._json_doc["deep_trials"].values()
+                if r.get("hbm_sha256") and r.get("status") == "DONE"
+            }
         rows = self._conn.execute(
             "SELECT DISTINCT hbm_sha256 FROM deep_trials WHERE hbm_sha256 IS NOT NULL AND status = 'DONE';"
         ).fetchall()
         return {str(r[0]) for r in rows if r[0]}
 
     def record_ablation(self, ablation_id: str, champion_id: str, knob_key: str, delta_us: float, kept: bool) -> None:
+        if self._use_json:
+            self._json_doc["deep_ablation"][ablation_id] = {
+                "ablation_id": ablation_id,
+                "champion_trial_id": champion_id,
+                "knob_key": knob_key,
+                "delta_us": float(delta_us),
+                "kept": bool(kept),
+                "updated_at": time.time(),
+            }
+            self._flush_json()
+            return
         self._conn.execute(
             """
             INSERT OR REPLACE INTO deep_ablation (ablation_id, champion_trial_id, knob_key, delta_us, kept, updated_at)
@@ -278,10 +392,23 @@ class CheckpointStore:
         self._conn.commit()
 
     def list_ablations(self) -> List[Dict[str, Any]]:
+        if self._use_json:
+            return [dict(v) for v in self._json_doc["deep_ablation"].values()]
         rows = self._conn.execute("SELECT * FROM deep_ablation ORDER BY rowid ASC;").fetchall()
         return [{**dict(r), "kept": bool(r["kept"])} for r in rows]
 
     def record_l2_draft(self, draft_id: str, trial_id: str, regression_us: float, yaml_path: str, summary: str) -> None:
+        if self._use_json:
+            self._json_doc["l2_drafts"][draft_id] = {
+                "draft_id": draft_id,
+                "trial_id": trial_id,
+                "regression_us": float(regression_us),
+                "yaml_path": yaml_path,
+                "summary": summary,
+                "updated_at": time.time(),
+            }
+            self._flush_json()
+            return
         self._conn.execute(
             """
             INSERT OR REPLACE INTO l2_drafts (draft_id, trial_id, regression_us, yaml_path, summary, updated_at)
@@ -292,8 +419,11 @@ class CheckpointStore:
         self._conn.commit()
 
     def list_l2_drafts(self) -> List[Dict[str, Any]]:
+        if self._use_json:
+            return [dict(v) for v in self._json_doc["l2_drafts"].values()]
         rows = self._conn.execute("SELECT * FROM l2_drafts ORDER BY rowid ASC;").fetchall()
         return [dict(r) for r in rows]
 
     def close(self) -> None:
-        self._conn.close()
+        if self._conn is not None:
+            self._conn.close()

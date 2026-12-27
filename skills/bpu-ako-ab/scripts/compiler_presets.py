@@ -110,13 +110,14 @@ B2_MULTICORE_SYNC_FA: Dict[str, str] = {
     "MAX_SYNC_LAYERS": "120",
 }
 
-# Stage-2 Micro-architectural search space for `deep-explore` (E0)
+# Stage-2 Micro-architectural search space for `deep-explore` (strictly E0 bit-exact)
 B4_MICROARCH_SPACE: Dict[str, Tuple[str, ...]] = {
     "CODEGEN_MAX_TILING_NUM": ("6000", "12000", "24000"),
+    "CODEGEN_KEEP_PARTIAL_SIZE": ("0", "65536", "262144"),
+    "DEV_B30_ENABLE_REDUCE_SLICE_LAYOUT": ("0", "1"),
     "DEV_B30_SET_ARBITRATION_PRIORITY": ("0", "1"),
-    "HBDK_DEV_B30_LOAD_BURST_LEN": ("-1", "8", "15"),
-    "HBDK_DEV_B30_STORE_BURST_LEN": ("-1", "8", "15"),
-    "DEV_B30_ENABLE_FP_REDUCE_SUM_TILING": ("0", "1"),
+    "HBDK_DEV_B30_LOAD_BURST_LEN": ("-1", "15"),
+    "HBDK_DEV_B30_STORE_BURST_LEN": ("-1", "15"),
 }
 
 # E1-only SDPA stacks (strictly restricted to `ako/e1-opt` branch; R-02 split for `neg-ef34a73290ad`)
@@ -219,6 +220,7 @@ E1_ONLY_ENV_KEYS: Dict[str, str] = {
     "HBDK_SDPA_FUSE_SOFTMAX_QUANT": "Near-exact SDPA softmax quant fusion (E1 branch only)",
     "HBDK_SDPA_QK_SCALE_FOLD": "Near-exact SDPA QK scale fold (E1 branch only)",
     "DEV_B30_ATTN_OPROJ_SPLIT": "Near-exact FP24 split-K o_proj split (E1 branch only)",
+    "DEV_B30_ENABLE_FP_REDUCE_SUM_TILING": "Changes FP reduce-axis tiling/accumulation order (E1 branch only)",
 }
 
 E1_ONLY_EQUIV_SPEC_KEYS: Tuple[str, ...] = (
@@ -226,6 +228,7 @@ E1_ONLY_EQUIV_SPEC_KEYS: Tuple[str, ...] = (
     "allow_e1_rmsnorm_fusion",
     "allow_e1_mixed_out_fq",
     "enable_f16_mul_roundtrip_elim",
+    "allow_e1_linear_shaping",
 )
 
 PRESET_ALIASES: Tuple[str, ...] = (
@@ -311,6 +314,33 @@ def resolve_pairwise_env_mutexes(
             "rule": "mutex_multicore_vs_generic_fusion",
             "dropped": "HBDK_POST_SPLIT_GENERIC_FUSION",
             "reason": "neg-seed-multicore-auto-generic-and-probe-explosion: restrict post-split generic fusion to 1-core",
+        })
+
+    arb_val = str(out.get("DEV_B30_SET_ARBITRATION_PRIORITY") or "").strip().lower()
+    has_burst_override = any(
+        str(out.get(bk) or "").strip() not in ("", "-1")
+        for bk in ("HBDK_DEV_B30_LOAD_BURST_LEN", "HBDK_DEV_B30_STORE_BURST_LEN")
+    )
+    if arb_val not in _FALSY_ENV_VALUES and has_burst_override:
+        dropped_keys = [
+            bk
+            for bk in ("HBDK_DEV_B30_LOAD_BURST_LEN", "HBDK_DEV_B30_STORE_BURST_LEN")
+            if bk in out
+        ]
+        for bk in dropped_keys:
+            out.pop(bk, None)
+        notes.append({
+            "rule": "mutex_arb_priority_vs_dma_burst",
+            "dropped": ",".join(dropped_keys),
+            "reason": "neg-dt3in1-b30-arb-burst-deadlock: DEV_B30_SET_ARBITRATION_PRIORITY=1 + custom BURST_LEN deadlocks J6P B30 DMA (TO recovery bpu core0)",
+        })
+
+    if out.get("HBDK_I16F_CONV_WEIGHT_REUSE") == "1" and str(out.get("HBDK_I16F_FFN_SPLIT_K_SIZE") or "").strip() not in ("", "0"):
+        out.pop("HBDK_I16F_FFN_SPLIT_K_SIZE", None)
+        notes.append({
+            "rule": "mutex_i16f_weight_reuse_vs_ffn_split_k",
+            "dropped": "HBDK_I16F_FFN_SPLIT_K_SIZE",
+            "reason": "neg-dt3in1-i16f-splitk-vs-reuse: HBDK_I16F_FFN_SPLIT_K_SIZE splits K-axis and defeats HBDK_I16F_CONV_WEIGHT_REUSE=1 (+2.48ms, +257MB DDR)",
         })
 
     return out, notes

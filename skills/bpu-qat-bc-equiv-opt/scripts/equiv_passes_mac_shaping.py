@@ -77,8 +77,14 @@ def plan_token_2d_factorization(
     c_in: int = 512,
     k_out: int = 512,
     max_pad_ratio: float = DEFAULT_MAX_TOKEN_PAD_RATIO,
+    require_w16_aligned: bool = False,
 ) -> Optional[Dict[str, Any]]:
-    """Find best `(h2d, w2d)` 2D spatial factorization for `1 x token_len` within `max_pad_ratio`."""
+    """Find best `(h2d, w2d)` 2D spatial factorization for `1 x token_len` within `max_pad_ratio`.
+
+    When `require_w16_aligned=True` (default for IR scans & rewrites on B30 `Ls16WxC`), only
+    candidates with `w2d % B30_W_TILE == 0` (`w2d % 16 == 0`) are accepted so boundary `hbir.reshape`
+    ops never trigger `Ls16WxC <-> LsLinear` hardware `TRANS` or L2M spill regressions.
+    """
     n = int(token_len)
     if n < 32:
         return None
@@ -98,6 +104,8 @@ def plan_token_2d_factorization(
             f2 = cand_n // f1
             for h2d, w2d in ((f1, f2), (f2, f1)):
                 if h2d < B30_H_TILE or w2d < B30_W_TILE:
+                    continue
+                if require_w16_aligned and (w2d % B30_W_TILE != 0):
                     continue
                 after_eff = compute_b30_geom_eff(h2d, w2d, k_out, c_in) * (n / float(cand_n))
                 if after_eff < before_eff + MIN_GEOM_EFF_GAIN:
@@ -324,15 +332,22 @@ def scan_mac_shaping_opportunities(module: Any) -> Dict[str, Any]:
         if len(shape) == 4 and shape[1] == 1 and shape[2] >= 64:
             in_sh4 = [int(d) for d in (getattr(op.operands[0].type, "shape", ()) or ())]
             c_in4 = in_sh4[-1] if in_sh4 else shape[3]
-            plan = plan_token_2d_factorization(shape[2], c_in=c_in4, k_out=shape[3])
+            plan = plan_token_2d_factorization(shape[2], c_in=c_in4, k_out=shape[3], require_w16_aligned=True)
             if plan is not None:
                 token_sites.append({"mod": mod_name, "op": name, "shape": shape, "plan": plan})
-        elif len(shape) == 3 and shape[1] >= 64 and name == "hbir.linear":
-            in_sh3 = [int(d) for d in (getattr(op.operands[0].type, "shape", ()) or ())]
-            c_in3 = in_sh3[-1] if in_sh3 else shape[-1]
-            plan = plan_token_2d_factorization(shape[1], c_in=c_in3, k_out=shape[-1])
-            if plan is not None:
-                token_sites.append({"mod": mod_name, "op": name, "shape": shape, "plan": plan})
+        elif len(shape) == 3 and name == "hbir.linear":
+            is_w_maj = shape[1] >= 64
+            is_h_maj = shape[1] == 1 and shape[0] >= 64
+            if is_w_maj or is_h_maj:
+                in_sh3 = [int(d) for d in (getattr(op.operands[0].type, "shape", ()) or ())]
+                c_in3 = in_sh3[-1] if in_sh3 else shape[-1]
+                tok_n = shape[1] if is_w_maj else shape[0]
+                plan = plan_token_2d_factorization(
+                    tok_n, c_in=c_in3, k_out=shape[-1], max_pad_ratio=0.0, require_w16_aligned=True
+                )
+                if plan is not None:
+                    e0_safe = _linear_3d_is_e0_safe(op, int(plan["pad_tokens"]))
+                    token_sites.append({"mod": mod_name, "op": name, "shape": shape, "e0_safe": e0_safe, "plan": plan})
 
         if name in ("hbir.conv", "hbir.conv2d") and len(shape) == 4:
             k_out = shape[-1]
@@ -414,13 +429,68 @@ def _mod_allowed(mod_name: str, allow: Sequence[str], deny: Sequence[str]) -> bo
     return any(mod_name == a or mod_name.startswith(a + ".") for a in allow if a)
 
 
+MAX_CONVADD_RESIDUAL_HOPS: int = 4
+
+_TRANSPARENT_RESIDUAL_OPS: Set[str] = {
+    "hbir.cast_type",
+    "hbir.reshape",
+    "hbir.transpose",
+    "qnt.const_fake_quant",
+    "qnt.barrier",
+}
+
+
+def _reaches_residual_add(op: Any, max_hops: int = MAX_CONVADD_RESIDUAL_HOPS) -> bool:
+    """Return True if `op`'s output reaches an `hbir.add` within `max_hops` unary layout/cast/quant ops
+    (which `hbdk4.compiler.convert()` fuses into `b30.conv2d` `sumin`, so inserting an exit `reshape`
+    would split `ConvAdd` into `Conv + FADD` and introduce 1-ULP rounding drift)."""
+    frontier = [op]
+    visited: Set[int] = {id(op)}
+    for _ in range(max_hops):
+        nxt: List[Any] = []
+        for cur in frontier:
+            for r in getattr(cur, "results", ()):
+                for u in getattr(r, "uses", ()):
+                    ow = getattr(u, "owner", None)
+                    if ow is None or id(ow) in visited:
+                        continue
+                    visited.add(id(ow))
+                    ow_name = str(getattr(ow, "name", ""))
+                    if ow_name == "hbir.add":
+                        return True
+                    if ow_name in _TRANSPARENT_RESIDUAL_OPS:
+                        nxt.append(ow)
+        if not nxt:
+            break
+        frontier = nxt
+    return False
+
+
+def _linear_3d_is_e0_safe(op: Any, pad_tokens: int) -> bool:
+    """3D `hbir.linear` -> 4D `[B, h2d, w2d, C]` is strictly 0-byte E0-exact iff `pad_tokens == 0`
+    and its output does not feed a fusible `ConvAdd` (`sumin`) `hbir.add` within `MAX_CONVADD_RESIDUAL_HOPS`."""
+    if pad_tokens != 0:
+        return False
+    return not _reaches_residual_add(op, max_hops=MAX_CONVADD_RESIDUAL_HOPS)
+
+
 def _apply_token_2d_conv_balance(
     module: Any,
     allow_pfxs: Sequence[str],
     deny_pfxs: Sequence[str],
     max_pad_ratio: float = DEFAULT_MAX_TOKEN_PAD_RATIO,
+    *,
+    allow_e1_linear_shaping: bool = False,
 ) -> Tuple[int, List[str]]:
-    """Rewrite NHWC `[B, 1, N, C]` 1x1 `hbir.conv` ops into `[B, h2d, w2d, C]` (0-pad or bounded tail zero-pad)."""
+    """Rewrite NHWC `[B, 1, N, C]` 1x1 `hbir.conv` and 3D `[B, N, C]` / `[N, 1, C]` `hbir.linear` ops into 2D `[B, h2d, w2d, C]`.
+
+    3D `hbir.linear` always enforces exact zero-padding factorization (`pad_tokens == 0`) so `convert()`
+    cleanly lowers `hbir.linear` to `b30.conv2d` with 0 CPU `hbtl` fallback. In default E0 mode
+    (`allow_e1_linear_shaping=False`), 3D `hbir.linear` rewrites are further restricted to sites that
+    do not reach a residual `hbir.add` (`sumin` `ConvAdd` fusion) within `MAX_CONVADD_RESIDUAL_HOPS`
+    (verified 0-byte bit-exact). In E1 mode (`allow_e1_linear_shaping=True`), residual-branch 3D
+    `hbir.linear` sites are also shaped.
+    """
     if hbir is None:
         return 0, []
     from equiv_passes_cse_redund import _int_list, parse_mod_from_loc
@@ -431,69 +501,129 @@ def _apply_token_2d_conv_balance(
 
     with module.module.context:
         for op in list(block.operations):
-            if str(op.name) != "hbir.conv" or len(op.results) == 0 or len(op.operands) < 2:
-                continue
-            attrs_s = {str(na.name): str(na.attr) for na in op.attributes}
-            if "true" not in attrs_s.get("channelLast", "true").lower() or _extract_group_num(op) != 1:
-                continue
-            mod_name = parse_mod_from_loc(op)
-            if not _mod_allowed(mod_name, allow_pfxs, deny_pfxs):
-                continue
-            out_ty = op.results[0].type
-            in_ty = op.operands[0].type
-            w_ty = op.operands[1].type
-            out_sh = [int(d) for d in out_ty.shape]
-            in_sh = [int(d) for d in in_ty.shape]
-            w_sh = [int(d) for d in w_ty.shape]
-            if len(out_sh) != 4 or len(in_sh) != 4 or out_sh[1] != 1 or in_sh[1] != 1:
-                continue
-            if len(w_sh) != 4 or w_sh[1] != 1 or w_sh[2] != 1:
-                continue
-            if _int_list(op, "stride") != [1, 1] or _int_list(op, "pad") != [0, 0, 0, 0]:
-                continue
-            plan = plan_token_2d_factorization(out_sh[2], c_in=in_sh[3], k_out=out_sh[3], max_pad_ratio=max_pad_ratio)
-            if plan is None:
-                continue
+            op_name = str(op.name)
+            if op_name == "hbir.conv" and len(op.results) > 0 and len(op.operands) >= 2:
+                attrs_s = {str(na.name): str(na.attr) for na in op.attributes}
+                if "true" not in attrs_s.get("channelLast", "true").lower() or _extract_group_num(op) != 1:
+                    continue
+                mod_name = parse_mod_from_loc(op)
+                if not _mod_allowed(mod_name, allow_pfxs, deny_pfxs):
+                    continue
+                out_ty = op.results[0].type
+                in_ty = op.operands[0].type
+                w_ty = op.operands[1].type
+                out_sh = [int(d) for d in out_ty.shape]
+                in_sh = [int(d) for d in in_ty.shape]
+                w_sh = [int(d) for d in w_ty.shape]
+                if len(out_sh) != 4 or len(in_sh) != 4 or out_sh[1] != 1 or in_sh[1] != 1:
+                    continue
+                if len(w_sh) != 4 or w_sh[1] != 1 or w_sh[2] != 1:
+                    continue
+                if _int_list(op, "stride") != [1, 1] or _int_list(op, "pad") != [0, 0, 0, 0]:
+                    continue
+                plan = plan_token_2d_factorization(
+                    out_sh[2], c_in=in_sh[3], k_out=out_sh[3], max_pad_ratio=max_pad_ratio, require_w16_aligned=True
+                )
+                if plan is None:
+                    continue
 
-            b_dim, orig_n = out_sh[0], out_sh[2]
-            pad_tok, padded_n = int(plan["pad_tokens"]), int(plan["padded_tokens"])
-            h2d, w2d = int(plan["h2d"]), int(plan["w2d"])
-            c_in, k_out = in_sh[3], out_sh[3]
-            elem_ty = out_ty.element_type
+                b_dim, orig_n = out_sh[0], out_sh[2]
+                pad_tok, padded_n = int(plan["pad_tokens"]), int(plan["padded_tokens"])
+                h2d, w2d = int(plan["h2d"]), int(plan["w2d"])
+                c_in, k_out = in_sh[3], out_sh[3]
+                elem_ty = out_ty.element_type
 
-            with op.location, InsertionPoint(op):
-                act_in = op.operands[0]
-                if pad_tok > 0:
-                    z_const = _val_of(hbir.constant(np.zeros((b_dim, 1, pad_tok, c_in), dtype=np.float32)))
-                    if str(in_ty.element_type) != "f32":
-                        z_const = _val_of(
-                            hbir.cast_type(z_const, output_type=RankedTensorType.get([b_dim, 1, pad_tok, c_in], in_ty.element_type))
+                with op.location, InsertionPoint(op):
+                    act_in = op.operands[0]
+                    if pad_tok > 0:
+                        z_const = _val_of(hbir.constant(np.zeros((b_dim, 1, pad_tok, c_in), dtype=np.float32)))
+                        if str(in_ty.element_type) != "f32":
+                            z_const = _val_of(
+                                hbir.cast_type(z_const, output_type=RankedTensorType.get([b_dim, 1, pad_tok, c_in], in_ty.element_type))
+                            )
+                        act_in = _val_of(
+                            hbir.concat([act_in, z_const], dim=2, output_type=RankedTensorType.get([b_dim, 1, padded_n, c_in], in_ty.element_type))
                         )
-                    act_in = _val_of(
-                        hbir.concat([act_in, z_const], dim=2, output_type=RankedTensorType.get([b_dim, 1, padded_n, c_in], in_ty.element_type))
+                    in_2d = _val_of(
+                        hbir.reshape(act_in, (b_dim, h2d, w2d, c_in), output_type=RankedTensorType.get([b_dim, h2d, w2d, c_in], in_ty.element_type))
                     )
-                in_2d = _val_of(
-                    hbir.reshape(act_in, (b_dim, h2d, w2d, c_in), output_type=RankedTensorType.get([b_dim, h2d, w2d, c_in], in_ty.element_type))
-                )
-                conv_2d = Operation.create(
-                    "hbir.conv",
-                    results=[RankedTensorType.get([b_dim, h2d, w2d, k_out], elem_ty)],
-                    operands=[in_2d] + list(op.operands[1:]),
-                    attributes={str(na.name): na.attr for na in op.attributes},
-                    loc=op.location,
-                )
-                out_val = _val_of(
-                    hbir.reshape(conv_2d.results[0], (b_dim, 1, padded_n, k_out), output_type=RankedTensorType.get([b_dim, 1, padded_n, k_out], elem_ty))
-                )
-                if pad_tok > 0:
+                    conv_2d = Operation.create(
+                        "hbir.conv",
+                        results=[RankedTensorType.get([b_dim, h2d, w2d, k_out], elem_ty)],
+                        operands=[in_2d] + list(op.operands[1:]),
+                        attributes={str(na.name): na.attr for na in op.attributes},
+                        loc=op.location,
+                    )
                     out_val = _val_of(
-                        hbir.slice(out_val, [0, 0, 0, 0], [b_dim, 1, orig_n, k_out], [1, 1, 1, 1], output_type=out_ty)
+                        hbir.reshape(conv_2d.results[0], (b_dim, 1, padded_n, k_out), output_type=RankedTensorType.get([b_dim, 1, padded_n, k_out], elem_ty))
                     )
-                op.results[0].replace_all_uses_with(out_val)
-                op.erase()
-                rewritten += 1
-                if mod_name:
-                    shaped_mods.add(mod_name)
+                    if pad_tok > 0:
+                        out_val = _val_of(
+                            hbir.slice(out_val, [0, 0, 0, 0], [b_dim, 1, orig_n, k_out], [1, 1, 1, 1], output_type=out_ty)
+                        )
+                    op.results[0].replace_all_uses_with(out_val)
+                    op.erase()
+                    rewritten += 1
+                    if mod_name:
+                        shaped_mods.add(mod_name)
+
+            elif op_name == "hbir.linear" and len(op.results) == 1 and len(op.operands) >= 2:
+                mod_name = parse_mod_from_loc(op)
+                if not _mod_allowed(mod_name, allow_pfxs, deny_pfxs):
+                    continue
+                out_ty = op.results[0].type
+                in_ty = op.operands[0].type
+                out_sh = [int(d) for d in out_ty.shape]
+                in_sh = [int(d) for d in in_ty.shape]
+                if len(out_sh) != 3 or len(in_sh) != 3 or out_sh[0] != in_sh[0] or out_sh[1] != in_sh[1]:
+                    continue
+                is_w_major = out_sh[0] >= 1 and out_sh[1] >= 64
+                is_h_major = out_sh[1] == 1 and out_sh[0] >= 64
+                if not (is_w_major or is_h_major):
+                    continue
+
+                # 3D `hbir.linear` MUST always use exact zero-padding factorization (`max_pad_ratio=0.0`),
+                # because inserting a pre-reshape `hbir.concat` breaks `convert()` lowering to `b30.conv2d`
+                # and leaves a CPU `hbtl.call: native::Linear` fallback.
+                if is_w_major:
+                    b_dim, orig_n, tok_axis = out_sh[0], out_sh[1], 1
+                else:
+                    b_dim, orig_n, tok_axis = 1, out_sh[0], 0
+
+                plan = plan_token_2d_factorization(
+                    orig_n, c_in=in_sh[2], k_out=out_sh[2], max_pad_ratio=0.0, require_w16_aligned=True
+                )
+                if plan is None:
+                    continue
+                pad_tok, padded_n = int(plan["pad_tokens"]), int(plan["padded_tokens"])
+                if not allow_e1_linear_shaping and not _linear_3d_is_e0_safe(op, pad_tok):
+                    continue
+
+                h2d, w2d = int(plan["h2d"]), int(plan["w2d"])
+                c_in, k_out = in_sh[2], out_sh[2]
+                elem_ty = out_ty.element_type
+
+                with op.location, InsertionPoint(op):
+                    act_in = op.operands[0]
+                    in_2d = _val_of(
+                        hbir.reshape(act_in, (b_dim, h2d, w2d, c_in), output_type=RankedTensorType.get([b_dim, h2d, w2d, c_in], in_ty.element_type))
+                    )
+                    lin_2d = Operation.create(
+                        "hbir.linear",
+                        results=[RankedTensorType.get([b_dim, h2d, w2d, k_out], elem_ty)],
+                        operands=[in_2d] + list(op.operands[1:]),
+                        attributes={str(na.name): na.attr for na in op.attributes},
+                        loc=op.location,
+                    )
+                    orig_out_sh = (b_dim, orig_n, k_out) if tok_axis == 1 else (orig_n, 1, k_out)
+                    out_val = _val_of(
+                        hbir.reshape(lin_2d.results[0], orig_out_sh, output_type=out_ty)
+                    )
+                    op.results[0].replace_all_uses_with(out_val)
+                    op.erase()
+                    rewritten += 1
+                    if mod_name:
+                        shaped_mods.add(mod_name)
 
     if rewritten > 0:
         _erase_dead_ops(block)
@@ -638,6 +768,7 @@ def apply_mac_shaping(
     *,
     enable_token_2d_balance: bool = False,
     enable_channel_pad_align: bool = False,
+    allow_e1_linear_shaping: bool = False,
     allow_mod_prefixes: Sequence[str] = (),
     deny_mod_prefixes: Sequence[str] = (),
 ) -> Dict[str, Any]:
@@ -651,7 +782,10 @@ def apply_mac_shaping(
     shaped_prefixes: List[str] = []
     if enable_token_2d_balance:
         tok_rewritten, shaped_prefixes = _apply_token_2d_conv_balance(
-            module, allow_mod_prefixes, deny_mod_prefixes
+            module,
+            allow_mod_prefixes,
+            deny_mod_prefixes,
+            allow_e1_linear_shaping=allow_e1_linear_shaping,
         )
     if enable_channel_pad_align:
         ch_rewritten = _apply_channel_pad_paired_conv1x1(
@@ -662,6 +796,7 @@ def apply_mac_shaping(
     return {
         "enable_token_2d_balance": bool(enable_token_2d_balance),
         "enable_channel_pad_align": bool(enable_channel_pad_align),
+        "allow_e1_linear_shaping": bool(allow_e1_linear_shaping),
         "token_2d_rewritten": tok_rewritten,
         "channel_pad_rewritten": ch_rewritten,
         "applied_token_prefixes": shaped_prefixes,

@@ -73,7 +73,15 @@ def parse_result_file(path: str) -> Dict[str, Any]:
 
     tier = "E0" if (diff_b == 0 and (maxabs_v is None or maxabs_v == 0.0)) else "E1"
     eq_spec = build_json.get("equiv_spec") or {}
-    if any(eq_spec.get(k) for k in ("allow_e1_commute", "allow_e1_rmsnorm_fusion", "allow_e1_mixed_out_fq")):
+    if any(
+        eq_spec.get(k)
+        for k in (
+            "allow_e1_commute",
+            "allow_e1_rmsnorm_fusion",
+            "allow_e1_mixed_out_fq",
+            "allow_e1_linear_shaping",
+        )
+    ):
         tier = "E1"
 
     ld_mb = _f(m_prof.group(2)) if m_prof else None

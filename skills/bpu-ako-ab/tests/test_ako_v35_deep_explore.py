@@ -54,7 +54,8 @@ class TestPhase2CheckpointStoreAndBackends(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             db_path = os.path.join(td, "deep_explore.sqlite")
             store = CheckpointStore(db_path)
-            self.assertEqual(store.journal_mode().lower(), "wal")
+            expected_mode = "json-atomic" if store._use_json else "wal"
+            self.assertEqual(store.journal_mode().lower(), expected_mode)
 
             t1 = TrialSpec(
                 trial_id="T001",

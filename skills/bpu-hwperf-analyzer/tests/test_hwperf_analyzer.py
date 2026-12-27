@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Unit and integration tests for the unified bpu-hwperf-analyzer skill."""
-import gzip
 import json
 import os
 import sys
@@ -602,6 +601,163 @@ class TestL2mWhatIfSimulator(unittest.TestCase):
         occ_3d = acu.exact_live_occupancy(ev_3d, n_slots, 64, 20.0, is_l2m=True)
         # 2 slices * 0.5 MiB = 1.0 MiB live at t=5us (old 2D code would report only 0.5 MiB!)
         self.assertAlmostEqual(float(occ_3d[5]), 1.0, places=3)
+
+
+class TestDebugFalseAndMacWaterfallUI(unittest.TestCase):
+    def test_debug_false_effective_ops_3tier_waterfall_and_html_panel(self):
+        import build_unified_html
+        import mac_efficiency_waterfall as mew
+        import parse_hwperf_inputs as phi
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dec_path = os.path.join(tmp, "stripped_perf.json")
+            stripped_doc = {
+                "summary": {
+                    "model info": {"BPU march": "nash-p"},
+                    "performance": {
+                        "latency (us)": 45747.1,
+                        "latency (ms)": 45.75,
+                        "BPU OPs per run (effective)": 570_256_810_368,
+                        "original float ops": 570_256_810_368,
+                    },
+                    "DDR access data": {
+                        "loaded bytes per run": 770_146_304,
+                        "stored bytes per run": 170_508_288,
+                        "l2 memory": 12_582_912,
+                    },
+                    "layer details": [],
+                },
+                "details": [[]],
+            }
+            with open(dec_path, "w", encoding="utf-8") as fh:
+                json.dump(stripped_doc, fh)
+
+            l1 = phi.build_l1_payload(
+                hbm_key="w1_e1_demo",
+                decoded_paths=[dec_path],
+                chip="j6p",
+                freq_hz=1_500_000_000,
+            )
+            self.assertAlmostEqual(l1["bpu_ops_effective"], 570_256_810_368.0, places=0)
+            self.assertEqual(len(l1["segments"]), 1)
+            self.assertAlmostEqual(l1["segments"][0]["ops_wholechip"], 570_256_810_368.0, places=0)
+
+            # Inject 3-tier .bc breakdown (simulating post-convert I16F_CONV + I16W_CONV + INT8)
+            tiers = {"int8": 478_615_000_000.0, "i16f": 140_109_100_000.0, "i16fw": 2_281_700_000.0}
+            equiv_ops = tiers["int8"] + 2.0 * tiers["i16f"] + 4.0 * tiers["i16fw"]
+            l1["segments"][0]["ops_by_tier_core"] = [tiers]
+            l1["segments"][0]["ops_by_tier_wholechip"] = tiers
+            l1["segments"][0]["equiv_int8_ops_core"] = [equiv_ops]
+            l1["segments"][0]["equiv_int8_ops_wholechip"] = equiv_ops
+            l1["equiv_int8_ops_wholechip"] = equiv_ops
+            l1["ops_by_tier_wholechip"] = tiers
+
+            l2_stripped = {
+                "summary": {
+                    "label": "w1_e1_demo",
+                    "march": "nash-p",
+                    "latency_us": 45747.1,
+                    "latency_ms": 45.747,
+                    "l1m_cap_mb": 8.0,
+                    "l2m_cap_mb": 12.0,
+                    "whole_chip_l2m_mb": 24.0,
+                    "l1m_avg_mb": 3.09,
+                    "l1m_avg_pct": 38.6,
+                    "l1m_peak_mb": 6.66,
+                    "l2m_avg_mb": 3.98,
+                    "l2m_avg_pct": 33.2,
+                    "l2m_peak_mb": 12.0,
+                    "ddr_total_mb": 897.07,
+                    "ddr_ld_total_mb": 734.46,
+                    "ddr_ld_wt_mb": 444.27,
+                    "ddr_ld_act_mb": 243.77,
+                    "ddr_ld_in_mb": 46.42,
+                    "ddr_st_total_mb": 162.61,
+                    "ddr_st_act_mb": 144.20,
+                    "ddr_st_out_mb": 18.41,
+                    "l2m_ld_mb": 275.56,
+                    "l2m_st_mb": 222.17,
+                    "total_ops_g": 0.0,  # Simulate legacy zero ops_g on debug=False
+                    "unit_busy_us": {"LOAD": 10976.9, "STORE": 3681.3, "TAE": 28992.0, "VAE": 21080.1, "VPU": 0.0, "TRANS": 9288.6, "AAE": 399.1},
+                    "comp_busy_us": 36300.0,
+                    "n_acu_insts": 263453,
+                },
+                "units": ["LOAD", "STORE", "TAE", "VAE", "VPU", "TRANS", "AAE"],
+                "seg_order": ["all (no debug_info)"],
+                "bin_us": 4575,
+                "n_bins": 10,
+                "curves": {
+                    "l1m_avg": [3.0] * 10,
+                    "l1m_max": [6.5] * 10,
+                    "l2m_avg": [4.0] * 10,
+                    "l2m_max": [12.0] * 10,
+                    "ddr_ld_wt": [10.0] * 10,
+                    "ddr_ld_act": [5.0] * 10,
+                    "ddr_ld_in": [1.0] * 10,
+                    "ddr_st_act": [3.0] * 10,
+                    "ddr_st_out": [0.4] * 10,
+                    "l2m_ld": [6.0] * 10,
+                    "l2m_st": [5.0] * 10,
+                    "tops": [0.0] * 10,  # Legacy all-zero curve must be auto-backfilled!
+                    "util_tae": [0.8, 0.7, 0.6, 0.9, 0.5, 0.0, 0.8, 0.7, 0.6, 0.7],
+                    "util_vae": [0.4] * 10,
+                    "util_load": [0.3] * 10,
+                    "util_store": [0.1] * 10,
+                    "util_comp": [0.85] * 10,
+                },
+                "segments": [
+                    {
+                        "seg": "all (no debug_info)",
+                        "seg_idx": 0,
+                        "t_start": 0.0,
+                        "t_end": 45747.1,
+                        "busy_us": 41615.8,
+                        "tae_us": 28992.0,
+                        "unit_us": {"TAE": 28992.0, "VAE": 21080.1, "LOAD": 10976.9, "STORE": 3681.3},
+                        "ops_g": 0.0,
+                        "tops": 0.0,
+                    }
+                ],
+                "events": [
+                    [2, 0, 0.0, 14000.0, 500],
+                    [3, 0, 14002.0, 20000.0, 200],
+                    [2, 0, 20005.0, 34997.0, 600],
+                    [0, 0, 35000.0, 45747.1, 300],
+                ],
+            }
+
+            wf = mew.analyze_mac_waterfall(l1, l2_stripped)
+            wc = wf["whole_chip"]
+            expected_ideal = (
+                tiers["int8"] / 49.152e6 + tiers["i16f"] / 24.576e6 + tiers["i16fw"] / 12.288e6
+            )
+            self.assertAlmostEqual(wc["ideal_mac_us"], expected_ideal, places=2)
+            self.assertAlmostEqual(wc["ideal_mac_us"], equiv_ops / 49.152e6, places=2)
+            self.assertGreater(wc["effective_mac_util_pct"], 34.0)
+            # Exact conservation: ideal + 4 loss factors == span_us
+            conserved_sum = wc["effective_ideal_mac_us"] + sum(wc["factors_us"].values())
+            self.assertAlmostEqual(conserved_sum, wc["span_us"], places=3)
+
+            norm = build_unified_html._normalize_variant(
+                {"key": "w1_e1_demo", "display": "E1 Demo", "l1": l1, "l2": l2_stripped}
+            )
+            self.assertAlmostEqual(norm["whole_tops_a"], 12.47, places=2)
+            self.assertAlmostEqual(norm["equiv_int8_tops"], 16.79, places=2)
+            self.assertGreater(max(norm["l2_curves"]["tops"]), 10.0)
+            self.assertGreater(len(norm["tile_windows"]), 0)
+            self.assertAlmostEqual(norm["mac_waterfall"]["whole_chip"]["effective_mac_util_pct"], 34.15, places=1)
+
+            out_html = os.path.join(tmp, "wf_demo.html")
+            build_unified_html.generate_all_in_one_html(
+                variants=[{"key": "w1_e1_demo", "display": "E1 Demo", "l1": l1, "l2": l2_stripped}],
+                title="Debug=False MAC Waterfall Demo",
+                out_path=out_html,
+            )
+            with open(out_html, encoding="utf-8") as fh:
+                html_str = fh.read()
+            self.assertIn('id="macWfWrap"', html_str)
+            self.assertIn("renderMacWaterfall()", html_str)
+            self.assertIn('"effective_mac_util_pct":34.15', html_str)
 
 
 if __name__ == "__main__":

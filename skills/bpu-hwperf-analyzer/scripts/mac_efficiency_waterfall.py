@@ -284,23 +284,42 @@ def _compute_ideal_mac_us(
     segments: Sequence[Mapping[str, Any]],
     per_core_peaks: Mapping[str, float],
     n_cores: int,
-) -> Tuple[float, float]:
+) -> Tuple[float, float, float, Dict[str, float], bool]:
     """Sum exact per-core ideal MAC microseconds across segments using 3-tier denominators."""
     total_ops = 0.0
+    equiv_int8_ops = 0.0
+    tiers_acc = {"int8": 0.0, "i16f": 0.0, "i16fw": 0.0}
+    has_tiers = False
     per_core_ideal = [0.0] * n_cores
     for seg in segments:
         tier = _normalize_dtype_tier(seg.get("tae_dtype"))
         peak_tops = per_core_peaks[tier]
         ops_core = seg.get("ops_core") or []
-        for c in range(min(n_cores, len(ops_core))):
-            val = ops_core[c]
-            if isinstance(val, (int, float)) and val > 0:
-                per_core_ideal[c] += float(val) / (peak_tops * 1e6)
+        tiers_core = seg.get("ops_by_tier_core") or []
+        for c in range(n_cores):
+            td = tiers_core[c] if c < len(tiers_core) else None
+            if isinstance(td, Mapping) and any(float(td.get(k) or 0.0) > 0 for k in ("int8", "i16f", "i16fw")):
+                for tk in ("int8", "i16f", "i16fw"):
+                    tv = float(td.get(tk) or 0.0)
+                    if tv > 0:
+                        per_core_ideal[c] += tv / (per_core_peaks[tk] * 1e6)
+            elif c < len(ops_core):
+                val = ops_core[c]
+                if isinstance(val, (int, float)) and val > 0:
+                    per_core_ideal[c] += float(val) / (peak_tops * 1e6)
         wc_ops = seg.get("ops_wholechip")
         if isinstance(wc_ops, (int, float)) and wc_ops > 0:
             total_ops += float(wc_ops)
+        eq_ops = seg.get("equiv_int8_ops_wholechip")
+        if isinstance(eq_ops, (int, float)) and eq_ops > 0:
+            equiv_int8_ops += float(eq_ops)
+        twc = seg.get("ops_by_tier_wholechip")
+        if isinstance(twc, Mapping):
+            has_tiers = True
+            for tk in ("int8", "i16f", "i16fw"):
+                tiers_acc[tk] += float(twc.get(tk) or 0.0)
     mean_ideal = sum(per_core_ideal) / float(n_cores) if any(per_core_ideal) else 0.0
-    return mean_ideal, total_ops
+    return mean_ideal, total_ops, equiv_int8_ops, tiers_acc, has_tiers
 
 
 def _extract_spill_ratios(l2_payload: Optional[Mapping[str, Any]]) -> Tuple[float, float, Optional[float]]:
@@ -332,8 +351,22 @@ def _rank_segment_hotspots(
         wall_us = max(busy_list) if busy_list else max(0.0, float(seg.get("end") or 0.0) - float(seg.get("start") or 0.0))
         ub_list = seg.get("unit_busy_total") or [{}]
         tae_us = sum(float((ub or {}).get("TAE") or 0.0) for ub in ub_list) / float(max(1, len(ub_list)))
-        ops_c = [float(x) for x in (seg.get("ops_core") or []) if isinstance(x, (int, float)) and x > 0]
-        ideal_us = (sum(ops_c) / float(max(1, len(ops_c)))) / (peak_c * 1e6) if ops_c else 0.0
+        tiers_core = seg.get("ops_by_tier_core") or []
+        per_c_ideal: List[float] = []
+        for td in tiers_core:
+            if isinstance(td, Mapping) and any(float(td.get(k) or 0.0) > 0 for k in ("int8", "i16f", "i16fw")):
+                per_c_ideal.append(
+                    sum(
+                        float(td.get(tk) or 0.0) / (per_core_peaks[tk] * 1e6)
+                        for tk in ("int8", "i16f", "i16fw")
+                        if float(td.get(tk) or 0.0) > 0
+                    )
+                )
+        if per_c_ideal:
+            ideal_us = sum(per_c_ideal) / float(len(per_c_ideal))
+        else:
+            ops_c = [float(x) for x in (seg.get("ops_core") or []) if isinstance(x, (int, float)) and x > 0]
+            ideal_us = (sum(ops_c) / float(max(1, len(ops_c)))) / (peak_c * 1e6) if ops_c else 0.0
         eff_ideal = min(wall_us, ideal_us)
         loss_us = max(0.0, wall_us - eff_ideal)
         geom_loss = max(0.0, tae_us - eff_ideal)
@@ -423,7 +456,21 @@ def analyze_mac_waterfall(
 
     per_core_peaks = compute_three_tier_tops(freq_ghz=freq_ghz, n_cores=1)
     whole_peaks = compute_three_tier_tops(freq_ghz=freq_ghz, n_cores=reported_n_cores)
-    segments = list(l1_payload.get("segments") or [])
+    segments = [dict(s) for s in (l1_payload.get("segments") or [])]
+    l2_segs_by_name = (
+        {str(s2.get("seg")): s2 for s2 in (l2_payload.get("segments") or [])}
+        if isinstance(l2_payload, Mapping)
+        else {}
+    )
+    for s1 in segments:
+        s2_m = l2_segs_by_name.get(str(s1.get("seg")))
+        if s2_m:
+            ub_l = s1.get("unit_busy_total") or []
+            has_tae = any(float((ub or {}).get("TAE") or 0.0) > 0 for ub in ub_l)
+            if not has_tae and s2_m.get("unit_us"):
+                s1["unit_busy_total"] = [dict(s2_m["unit_us"])]
+                if s2_m.get("busy_us"):
+                    s1["busy_total"] = [float(s2_m["busy_us"])]
     if not segments and isinstance(l2_payload, Mapping):
         for s2 in (l2_payload.get("segments") or []):
             ops_v = float(s2.get("ops_g") or 0.0) * 1e9
@@ -438,7 +485,9 @@ def analyze_mac_waterfall(
                 "ops_core": [ops_per_core] if ops_per_core > 0 else [],
                 "ops_wholechip": ops_v,
             })
-    raw_ideal_us, defined_ops = _compute_ideal_mac_us(segments, per_core_peaks, n_cores)
+    raw_ideal_us, defined_ops, equiv_int8_ops, tiers_acc, has_tiers = _compute_ideal_mac_us(
+        segments, per_core_peaks, n_cores
+    )
 
     # Per-core exact timeline partition -> averaged across cores so identity holds exactly
     tae_busy_acc = 0.0
@@ -490,32 +539,46 @@ def analyze_mac_waterfall(
     )
     hotspots = _rank_segment_hotspots(segments, per_core_peaks, top_k=top_k_hotspots)
 
+    bpu_ops_eff = float(l1_payload.get("bpu_ops_effective") or 0.0)
+    if bpu_ops_eff <= 0 and isinstance(l2_payload, Mapping):
+        bpu_ops_eff = float((l2_payload.get("summary") or {}).get("total_ops_g") or 0.0) * 1e9
+    eff_model_ops = bpu_ops_eff if bpu_ops_eff > 0 else defined_ops
+    logical_tops = round(eff_model_ops / (span_us * 1e6), 3) if (eff_model_ops > 0 and span_us > EPS_US) else None
+    equiv_tops = round(equiv_int8_ops / (span_us * 1e6), 3) if (equiv_int8_ops > 0 and span_us > EPS_US) else None
+
+    whole_chip_obj: Dict[str, Any] = {
+        "span_us": round(span_us, 6),
+        "tae_busy_us": round(tae_busy_mean, 6),
+        "ideal_mac_us": round(raw_ideal_us, 6),
+        "effective_ideal_mac_us": round(eff_ideal_us, 6),
+        "ideal_clamped": bool(raw_ideal_us > tae_busy_mean + 1e-3),
+        "defined_ops": round(defined_ops, 1),
+        "bpu_ops_effective": round(bpu_ops_eff, 1) if bpu_ops_eff > 0 else None,
+        "equiv_int8_ops": round(equiv_int8_ops, 1) if equiv_int8_ops > 0 else None,
+        "ops_by_tier": {k: round(v, 1) for k, v in tiers_acc.items()} if has_tiers else None,
+        "logical_tops": logical_tops,
+        "equiv_int8_tops": equiv_tops,
+        "peak_tops": whole_peaks,
+        "effective_mac_util_pct": round(100.0 * eff_ideal_us / max(span_us, EPS_US), 2) if span_us > EPS_US else 0.0,
+        "tae_duty_cycle_pct": round(100.0 * tae_busy_mean / max(mean_core_span, EPS_US), 2) if mean_core_span > EPS_US else 0.0,
+        "tae_active_geom_eff_pct": round(100.0 * eff_ideal_us / max(tae_busy_mean, EPS_US), 2) if tae_busy_mean > EPS_US else 0.0,
+        "pure_bubble_us": round(pure_bubble_mean, 6),
+        "loss_total_us": round(max(0.0, span_us - eff_ideal_us), 6),
+        "factors_us": factors_us,
+        "exposed_breakdown_us": breakdown,
+        "geom_sub_breakdown": {
+            "i16f_weight_reread_ratio": reread_ratio,
+            "i16f_excess_weight_mb": excess_wt_mb,
+        },
+        "dominant_factor": dominant,
+    }
+
     return {
         "schema_version": SCHEMA_VERSION,
         "chip_key": chip_key,
         "freq_ghz": round(freq_ghz, 4),
         "n_cores": reported_n_cores,
-        "whole_chip": {
-            "span_us": round(span_us, 6),
-            "tae_busy_us": round(tae_busy_mean, 6),
-            "ideal_mac_us": round(raw_ideal_us, 6),
-            "effective_ideal_mac_us": round(eff_ideal_us, 6),
-            "ideal_clamped": bool(raw_ideal_us > tae_busy_mean + 1e-3),
-            "defined_ops": round(defined_ops, 1),
-            "peak_tops": whole_peaks,
-            "effective_mac_util_pct": round(100.0 * eff_ideal_us / max(span_us, EPS_US), 2) if span_us > EPS_US else 0.0,
-            "tae_duty_cycle_pct": round(100.0 * tae_busy_mean / max(mean_core_span, EPS_US), 2) if mean_core_span > EPS_US else 0.0,
-            "tae_active_geom_eff_pct": round(100.0 * eff_ideal_us / max(tae_busy_mean, EPS_US), 2) if tae_busy_mean > EPS_US else 0.0,
-            "pure_bubble_us": round(pure_bubble_mean, 6),
-            "loss_total_us": round(max(0.0, span_us - eff_ideal_us), 6),
-            "factors_us": factors_us,
-            "exposed_breakdown_us": breakdown,
-            "geom_sub_breakdown": {
-                "i16f_weight_reread_ratio": reread_ratio,
-                "i16f_excess_weight_mb": excess_wt_mb,
-            },
-            "dominant_factor": dominant,
-        },
+        "whole_chip": whole_chip_obj,
         "top_hotspots": hotspots,
         "detected_compiler_gaps": gaps,
     }

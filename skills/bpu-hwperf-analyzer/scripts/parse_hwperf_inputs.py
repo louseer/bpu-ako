@@ -19,7 +19,7 @@ import re
 import statistics
 import sys
 from collections import defaultdict
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -119,12 +119,30 @@ def compute_bc_segtab(
     term_ops = {"hbdk.return", "func.return", "hbir.return", "b30.return"}
 
     def tinfo(t):
+        if not ir.RankedTensorType.isinstance(t):
+            return 0, str(t), 0.0, []
         rt = ir.RankedTensorType(t)
         sh = list(rt.shape)
         n = int(np.prod(sh)) if sh else 1
         et = str(rt.element_type)
-        w = elem_bytes.get(et) or (2.0 if "16" in et else 4.0 if "32" in et else 1.0)
-        return n, et, n * w, sh
+        if "quant.uniform<" in et:
+            et_key = et.split("<", 1)[1].split(":", 1)[0].strip()
+        else:
+            et_key = et
+        w = elem_bytes.get(et_key) or (
+            0.5 if ("4" in et_key and "64" not in et_key)
+            else 2.0 if "16" in et_key
+            else 4.0 if "32" in et_key
+            else 8.0 if "64" in et_key
+            else 1.0
+        )
+        return n, et_key, n * w, sh
+
+    def _extract_fusion_kind(op) -> str:
+        for attr_name in ("fusionType", "fusion_type"):
+            if attr_name in op.attributes:
+                return str(op.attributes[attr_name])
+        return ""
 
     def flatten(fop):
         src, leaves, consts = {}, [], []
@@ -135,7 +153,7 @@ def compute_bc_segtab(
         def s_of(v):
             return src.get(v, ("unk", -1))
 
-        def visit(op, owner=None):
+        def visit(op, owner=None, fusion_kind=""):
             nm = op.name
             if nm == "hbdk.constant":
                 consts.append(op)
@@ -145,6 +163,7 @@ def compute_bc_segtab(
                 return
             if nm in term_ops:
                 return
+            cur_fkind = _extract_fusion_kind(op) if nm == "hbdk.fusion" else fusion_kind
             regs = [b for r in op.regions for b in r.blocks]
             if owner is None and regs and all(len(b.arguments) == len(op.operands) for b in regs):
                 for b in regs:
@@ -152,7 +171,7 @@ def compute_bc_segtab(
                         src[a] = s_of(v)
                     ops_list = [o.operation for o in b.operations]
                     for o in ops_list:
-                        visit(o)
+                        visit(o, fusion_kind=cur_fkind)
                     if ops_list and ops_list[-1].name in term_ops:
                         for r, v in zip(op.results, ops_list[-1].operands):
                             src[r] = s_of(v)
@@ -161,6 +180,8 @@ def compute_bc_segtab(
                 "name": nm,
                 "loc": str(op.location),
                 "op_ref": op,
+                "fusion_kind": cur_fkind,
+                "inner_ops": [],
                 "ins": [s_of(v) for v in op.operands],
                 "out_bytes": [tinfo(r.type)[2] for r in op.results],
             }
@@ -170,7 +191,9 @@ def compute_bc_segtab(
                 src[r] = ("leaf", lid)
             for b in regs:
                 for o in b.operations:
-                    visit(o.operation, owner=leaf)
+                    visit(o.operation, owner=leaf, fusion_kind=cur_fkind)
+            if owner is not None and nm not in term_ops:
+                owner["inner_ops"].append((op, cur_fkind))
 
         outs = []
         for o in blk.operations:
@@ -197,35 +220,119 @@ def compute_bc_segtab(
         nm = op.name
         ins = [tinfo(v.type) for v in op.operands]
         outs_t = [tinfo(v.type) for v in op.results]
-        if not outs_t or len(ins) < 2:
+        if not outs_t or len(ins) < 2 or not outs_t[0][3]:
             return 0, ""
         osh = outs_t[0][3]
         out_elems = int(np.prod(osh)) if osh else 1
         if "matmul" in nm or nm.endswith((".linear", ".gemm", ".dot")):
             k_dim = ins[0][3][-1] if ins[0][3] else 1
             return out_elems * k_dim, f"{ins[0][1]}x{ins[1][1]}"
-        if "conv" in nm:
+        if "conv" in nm and "resize" not in nm:
             w_sh = ins[1][3]
-            return out_elems * int(np.prod(w_sh[1:])), f"{ins[0][1]}x{ins[1][1]}"
+            if len(w_sh) >= 2:
+                return out_elems * int(np.prod(w_sh[1:])), f"{ins[0][1]}x{ins[1][1]}"
         return 0, ""
+
+    def classify_leaf_macs(leaf):
+        tier_macs = {"int8": 0.0, "i16f": 0.0, "i16fw": 0.0}
+        equiv_int8_macs = 0.0
+        pairs = set()
+
+        def _accum_one(op_obj, fkind):
+            nonlocal equiv_int8_macs
+            m, pair = calc_macs(op_obj)
+            if m <= 0:
+                return
+            if fkind and "I16W" in fkind:
+                tier_macs["i16fw"] += m / 4.0
+                equiv_int8_macs += float(m)
+                pairs.add("si16xsi16")
+            elif fkind and "I16F" in fkind:
+                tier_macs["i16f"] += m / 2.0
+                equiv_int8_macs += float(m)
+                pairs.add("si16xsi8")
+            else:
+                n16 = pair.count("16")
+                if n16 >= 2 or "f16" in pair or "bf16" in pair or "32" in pair:
+                    tier_macs["i16fw"] += float(m)
+                    equiv_int8_macs += float(m) * 4.0
+                elif n16 == 1:
+                    tier_macs["i16f"] += float(m)
+                    equiv_int8_macs += float(m) * 2.0
+                else:
+                    tier_macs["int8"] += float(m)
+                    equiv_int8_macs += float(m)
+                if pair:
+                    pairs.add(pair)
+
+        if leaf["inner_ops"]:
+            for inner_op, inner_fk in leaf["inner_ops"]:
+                _accum_one(inner_op, inner_fk)
+        else:
+            _accum_one(leaf["op_ref"], leaf.get("fusion_kind", ""))
+        logical_macs = sum(tier_macs.values())
+        return logical_macs, tier_macs, equiv_int8_macs, "".join(sorted(pairs))
 
     mod_ir = load(bc_path)
     func = mod_ir.functions[0]
     leaves, consts, blk, outs = flatten(func.op)
     in_names = [getattr(v, "name", "") or "" for v in func.inputs]
     in_b = [tinfo(a.type)[2] for a in blk.arguments]
+
+    present: List[Set[str]] = [set() for _ in range(n_cores)]
+    tae_rows: Dict[str, List[int]] = defaultdict(lambda: [0] * n_cores)
+    all_rows: Dict[str, List[int]] = defaultdict(lambda: [0] * n_cores)
+    for r in parsed_rows:
+        c, ph = r["c"], r["ph"]
+        present[c].add(ph)
+        all_rows[ph][c] += 1
+        if r["t"] == "TAE":
+            tae_rows[ph][c] += 1
+
+    # On `debug=False` production HBMs, hwperf `details` is either empty (`not any(present)`) or
+    # carries no source locations (`present` only has "?" / "other" / "all (no debug_info)"),
+    # whereas `.bc` ops retain real MLIR module locations. Collapse `.bc` phases into the single
+    # runtime segment so defined_bytes & 3-tier MACs are never dropped.
+    unnamed_tags = {"?", "other", "all (no debug_info)"}
+    named_runtime_segs = {ph for s in present for ph in s if ph not in unnamed_tags}
+    collapse_to_seg: Optional[str] = None
+    if not any(present):
+        collapse_to_seg = seg_order[0] if seg_order else "all (no debug_info)"
+        for c in range(n_cores):
+            present[c].add(collapse_to_seg)
+    elif not named_runtime_segs:
+        all_present_flat = [ph for s in present for ph in s]
+        collapse_to_seg = "?" if "?" in all_present_flat else all_present_flat[0]
+
     for leaf in leaves:
-        leaf["phase"] = classify_fn(leaf["loc"])
-        leaf["macs"], leaf["pair"] = calc_macs(leaf["op_ref"])
+        raw_ph = classify_fn(leaf["loc"])
+        leaf["raw_phase"] = raw_ph
+        leaf["phase"] = collapse_to_seg if collapse_to_seg is not None else raw_ph
+        l_macs, t_macs, eq_macs, pair_s = classify_leaf_macs(leaf)
+        leaf["macs"] = l_macs
+        leaf["tier_macs"] = t_macs
+        leaf["equiv_int8_macs"] = eq_macs
+        leaf["pair"] = pair_s
 
     oi = {p: i for i, p in enumerate(seg_order)}
     acc: Dict[str, Dict[str, Any]] = defaultdict(
-        lambda: {"w4": 0.0, "w8": 0.0, "func_in": 0.0, "func_out": 0.0, "macs": 0.0, "pairs": set()}
+        lambda: {
+            "w4": 0.0,
+            "w8": 0.0,
+            "func_in": 0.0,
+            "func_out": 0.0,
+            "macs": 0.0,
+            "equiv_int8_macs": 0.0,
+            "tier_macs": {"int8": 0.0, "i16f": 0.0, "i16fw": 0.0},
+            "pairs": set(),
+        }
     )
     cons = defaultdict(set)
+    cons_raw = defaultdict(set)
     for leaf in leaves:
         for s in set(leaf["ins"]):
             cons[s].add(leaf["phase"])
+            cons_raw[s].add(leaf["raw_phase"])
 
     expert_set = {s.strip() for s in expert_segments.split(",") if s.strip()}
     act_num, act_den = (1, 1)
@@ -235,10 +342,12 @@ def compute_bc_segtab(
 
     for s, phs in cons.items():
         phs_sorted = sorted(phs, key=lambda p: oi.get(p, 999))
+        raw_sorted = sorted(cons_raw[s], key=lambda p: oi.get(p, 999))
         if s[0] == "const":
             nb, cls = const_bytes(consts[s[1]])
             first = phs_sorted[0]
-            scale = act_num / act_den if first in expert_set else 1.0
+            first_raw = raw_sorted[0] if raw_sorted else first
+            scale = act_num / act_den if first_raw in expert_set else 1.0
             acc[first]["w4" if cls == "w4" else "w8"] += nb * scale
         elif s[0] == "arg":
             b = in_b[s[1]]
@@ -258,19 +367,14 @@ def compute_bc_segtab(
 
     for leaf in leaves:
         if leaf["macs"]:
-            sc = act_num / act_den if leaf["phase"] in expert_set else 1.0
-            acc[leaf["phase"]]["macs"] += leaf["macs"] * sc
-            acc[leaf["phase"]]["pairs"].add(leaf["pair"])
-
-    present = [set() for _ in range(n_cores)]
-    tae_rows = defaultdict(lambda: [0] * n_cores)
-    all_rows = defaultdict(lambda: [0] * n_cores)
-    for r in parsed_rows:
-        c, ph = r["c"], r["ph"]
-        present[c].add(ph)
-        all_rows[ph][c] += 1
-        if r["t"] == "TAE":
-            tae_rows[ph][c] += 1
+            sc = act_num / act_den if leaf["raw_phase"] in expert_set else 1.0
+            ph = leaf["phase"]
+            acc[ph]["macs"] += leaf["macs"] * sc
+            acc[ph]["equiv_int8_macs"] += leaf["equiv_int8_macs"] * sc
+            for tk, tv in leaf["tier_macs"].items():
+                acc[ph]["tier_macs"][tk] += tv * sc
+            if leaf["pair"]:
+                acc[ph]["pairs"].add(leaf["pair"])
 
     lmap = labels_override or {}
     included = []
@@ -303,8 +407,14 @@ def compute_bc_segtab(
                 tot = sum(base) or 1
                 shares = [x / tot for x in base]
             ev = "INFERRED"
-        pair = "".join(sorted(d["pairs"]))
-        dt = "int16x16" if pair.count("16") >= 2 else ("int16x8" if "16" in pair else "int8")
+        tm = d["tier_macs"]
+        if tm["i16fw"] > 0 and tm["i16fw"] >= tm["int8"] and tm["i16fw"] >= tm["i16f"]:
+            dt = "int16x16"
+        elif tm["i16f"] > 0 and tm["i16f"] >= tm["int8"]:
+            dt = "int16x8"
+        else:
+            pair = "".join(sorted(d["pairs"]))
+            dt = "int16x16" if pair.count("16") >= 2 else ("int16x8" if "16" in pair else "int8")
         for c in range(n_cores):
             if shares[c] <= 0:
                 continue
@@ -314,6 +424,10 @@ def compute_bc_segtab(
                 "w": (d["w4"] + d["w8"]) * shares[c],
                 "tae_dtype": dt if d["macs"] else None,
                 "ops_core": 2.0 * d["macs"] * shares[c] if d["macs"] else None,
+                "equiv_int8_ops_core": 2.0 * d["equiv_int8_macs"] * shares[c] if d["equiv_int8_macs"] else None,
+                "ops_by_tier_core": (
+                    {tk: 2.0 * tv * shares[c] for tk, tv in tm.items()} if d["macs"] else None
+                ),
                 "tae_busy": tae_med[p][c] if d["macs"] else None,
             })
     return {"cores": n_cores, "latency": latency_us, "sum_func": total_func, "ddr": ddr_med, "rows": out_rows}
@@ -531,7 +645,7 @@ def build_l1_payload(
                 print(f"[WARN] compute_bc_segtab failed ({exc}); falling back to measured-only L1.", file=sys.stderr)
                 segtab_entry = None
 
-    # Also extract static origin ops from perf.json layer details when .bc is absent
+    # Also extract static origin ops from perf.json layer details and summary.performance
     json_seg_ops: Dict[str, float] = defaultdict(float)
     csg0 = (
         picked["coreSummaryGroup"][0]
@@ -542,6 +656,13 @@ def build_l1_payload(
         ops = float(lr.get("origin ops", 0) or 0)
         if ops > 0:
             json_seg_ops[classify_fn(lr.get("layer name", ""))] += ops
+
+    perf_summary = picked.get("summary", {}).get("performance", {}) or {}
+    bpu_ops_effective = float(
+        perf_summary.get("BPU OPs per run (effective)")
+        or perf_summary.get("original float ops")
+        or 0.0
+    )
 
     observed_types = {r["t"] for r in parsed_rows}
     units = [u for u in CANON_UNITS if u in observed_types] + sorted(observed_types - set(CANON_UNITS))
@@ -558,43 +679,77 @@ def build_l1_payload(
     segments_out = []
     for ph in seg_order:
         per_c = [[r for r in cores_rows[c] if r["ph"] == ph] for c in range(n_cores)]
-        if not any(per_c):
-            continue
         sd = [seg_defs_by_core[c].get(ph) for c in range(n_cores)]
+        has_synthetic_whole = (
+            not parsed_rows
+            and ph == seg_order[0]
+            and (any(sd) or ph in json_seg_ops or bpu_ops_effective > 0)
+        )
+        if not any(per_c) and not has_synthetic_whole:
+            continue
         sd0 = sd[0]
         label = next((s["label"] for s in sd if s), ("各核重复" if n_cores > 1 else ""))
         dk = dedup_kind(label)
         dtype = next((s.get("tae_dtype") for s in sd if s and s.get("tae_dtype")), "int8")
 
-        bytes_core, ops_core = [], []
+        bytes_core, ops_core, equiv_ops_core, tiers_core = [], [], [], []
         for c in range(n_cores):
             row = sd[c]
             if row is not None:
                 bytes_core.append(row.get("bytes"))
                 ops_core.append(row.get("ops_core"))
+                equiv_ops_core.append(row.get("equiv_int8_ops_core"))
+                tiers_core.append(row.get("ops_by_tier_core"))
             elif dk in ("repeat", "split") and sd0 is not None:
                 bytes_core.append(sd0.get("bytes"))
                 ops_core.append(sd0.get("ops_core"))
+                equiv_ops_core.append(sd0.get("equiv_int8_ops_core"))
+                tiers_core.append(sd0.get("ops_by_tier_core"))
             else:
                 bytes_core.append(None)
-                ops_core.append(json_seg_ops.get(ph) if ph in json_seg_ops else None)
+                fallback_ops = json_seg_ops.get(ph)
+                if fallback_ops is None and has_synthetic_whole and bpu_ops_effective > 0:
+                    fallback_ops = bpu_ops_effective / float(n_cores) if dk == "split" else bpu_ops_effective
+                ops_core.append(fallback_ops)
+                equiv_ops_core.append(None)
+                tiers_core.append(None)
 
         present_b = [v for v in bytes_core if v is not None]
         bytes_wc = (present_b[0] if dk in ("repeat", "single") else sum(present_b)) if present_b else None
         present_o = [v for v in ops_core if v is not None]
         ops_wc = (present_o[0] if dk in ("repeat", "single") else sum(present_o)) if present_o else None
+        present_eq = [v for v in equiv_ops_core if v is not None]
+        equiv_wc = (present_eq[0] if dk in ("repeat", "single") else sum(present_eq)) if present_eq else None
+        present_t = [v for v in tiers_core if isinstance(v, dict)]
+        if present_t:
+            if dk in ("repeat", "single"):
+                tiers_wc: Optional[Dict[str, float]] = dict(present_t[0])
+            else:
+                tiers_wc = {
+                    tk: sum(float(d_t.get(tk, 0.0)) for d_t in present_t)
+                    for tk in ("int8", "i16f", "i16fw")
+                }
+        else:
+            tiers_wc = None
 
         all_s = [r["s"] for lst in per_c for r in lst]
         all_e = [r["e"] for lst in per_c for r in lst]
-        segments_out.append({
+        seg_start = round(min(all_s), 3) if all_s else 0.0
+        seg_end = round(max(all_e), 3) if all_e else round(lat_med, 3)
+        busy_tot = (
+            [round(union_len([(r["s"], r["e"]) for r in per_c[c]]), 3) for c in range(n_cores)]
+            if any(per_c)
+            else [round(lat_med, 3) for _ in range(n_cores)]
+        )
+        seg_rec: Dict[str, Any] = {
             "seg": ph,
             "seg_idx": seg_idx[ph],
             "label": label,
             "dedup_kind": dk,
             "tae_dtype": dtype,
-            "start": round(min(all_s), 3),
-            "end": round(max(all_e), 3),
-            "busy_total": [round(union_len([(r["s"], r["e"]) for r in per_c[c]]), 3) for c in range(n_cores)],
+            "start": seg_start,
+            "end": seg_end,
+            "busy_total": busy_tot,
             "unit_busy_total": [
                 {u: round(union_len([(r["s"], r["e"]) for r in per_c[c] if r["t"] == u]), 3) for u in units}
                 for c in range(n_cores)
@@ -603,13 +758,20 @@ def build_l1_payload(
             "bytes_wholechip": bytes_wc,
             "ops_core": ops_core,
             "ops_wholechip": ops_wc,
-        })
+        }
+        if any(v is not None for v in equiv_ops_core):
+            seg_rec["equiv_int8_ops_core"] = equiv_ops_core
+            seg_rec["equiv_int8_ops_wholechip"] = equiv_wc
+        if any(v is not None for v in tiers_core):
+            seg_rec["ops_by_tier_core"] = tiers_core
+            seg_rec["ops_by_tier_wholechip"] = tiers_wc
+        segments_out.append(seg_rec)
 
     node_b = max((r["e"] for r in parsed_rows), default=lat_med)
     node_a = max(0.0, node_b - lat_med)
     display_gap = max(0.02, lat_med / 2000.0)
 
-    merged_events = []
+    merged_events: List[Dict[str, Any]] = []
     for r in sorted(parsed_rows, key=lambda x: (x["c"], x["t"], x["ph"], x["s"])):
         key = (r["c"], unit_idx[r["t"]], seg_idx[r["ph"]])
         if merged_events and merged_events[-1]["_k"] == key and r["s"] - merged_events[-1]["end"] <= display_gap:
@@ -638,17 +800,17 @@ def build_l1_payload(
     anchor_unit, tile_windows = _auto_select_tile_windows(cores_rows[0] if cores_rows else [], seg_order)
     for win in tile_windows:
         wa, wb = win["window_start"], win["window_end"]
-        w_events = []
+        w_events: List[Dict[str, Any]] = []
         for r in sorted(parsed_rows, key=lambda x: (x["c"], x["t"], x["ph"], x["s"])):
             if r["e"] <= wa or r["s"] >= wb:
                 continue
-            key = (r["c"], unit_idx[r["t"]], seg_idx[r["ph"]], r["op"])
-            if w_events and w_events[-1]["_k"] == key and r["s"] - w_events[-1]["end"] <= 0.02:
+            w_key = (r["c"], unit_idx[r["t"]], seg_idx[r["ph"]], r["op"])
+            if w_events and w_events[-1]["_k"] == w_key and r["s"] - w_events[-1]["end"] <= 0.02:
                 w_events[-1]["end"] = round(max(w_events[-1]["end"], r["e"]), 3)
                 w_events[-1]["n"] += 1
             else:
                 w_events.append({
-                    "_k": key, "core": key[0], "unit": key[1], "seg": key[2],
+                    "_k": w_key, "core": w_key[0], "unit": w_key[1], "seg": w_key[2],
                     "start": round(r["s"], 3), "end": round(r["e"], 3),
                     "n": 1, "op": r["op"].split(".")[-1] if r["op"] else r["t"],
                 })
@@ -657,6 +819,19 @@ def build_l1_payload(
         win["events"] = w_events
 
     defined_sum = sum(s["bytes_wholechip"] for s in segments_out if s["bytes_wholechip"]) if segtab_entry else None
+    logical_ops_sum = sum(float(s["ops_wholechip"]) for s in segments_out if s.get("ops_wholechip"))
+    equiv_int8_ops_sum = sum(
+        float(s["equiv_int8_ops_wholechip"]) for s in segments_out if s.get("equiv_int8_ops_wholechip")
+    )
+    tiers_sum = {"int8": 0.0, "i16f": 0.0, "i16fw": 0.0}
+    has_tiers = False
+    for seg_row in segments_out:
+        twc = seg_row.get("ops_by_tier_wholechip")
+        if isinstance(twc, dict):
+            has_tiers = True
+            for tk in ("int8", "i16f", "i16fw"):
+                tiers_sum[tk] += float(twc.get(tk, 0.0))
+
     return {
         "hbm_key": hbm_key,
         "median_run_file": os.path.basename(picked_path),
@@ -671,6 +846,10 @@ def build_l1_payload(
         "chip_spec": spec,
         "has_defined_bytes": bool(segtab_entry is not None),
         "defined_bytes_wholechip": round(defined_sum, 1) if defined_sum is not None else None,
+        "bpu_ops_effective": round(bpu_ops_effective, 1) if bpu_ops_effective > 0 else None,
+        "logical_ops_wholechip": round(logical_ops_sum, 1) if logical_ops_sum > 0 else None,
+        "equiv_int8_ops_wholechip": round(equiv_int8_ops_sum, 1) if equiv_int8_ops_sum > 0 else None,
+        "ops_by_tier_wholechip": {k: round(v, 1) for k, v in tiers_sum.items()} if has_tiers else None,
         "ddr_load_bytes": [d["load"] for d in ddr_med],
         "ddr_store_bytes": [d["store"] for d in ddr_med],
         "units": units,

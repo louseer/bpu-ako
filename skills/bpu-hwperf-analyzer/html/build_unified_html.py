@@ -21,6 +21,8 @@ for _p in (HERE, SCRIPTS_DIR):
         sys.path.insert(0, _p)
 
 import chip_specs  # noqa: E402
+import mac_efficiency_waterfall  # noqa: E402
+import parse_hwperf_inputs  # noqa: E402
 from unified_template import HTML_TEMPLATE  # noqa: E402
 
 
@@ -69,6 +71,35 @@ def _normalize_variant(entry: Dict[str, Any]) -> Dict[str, Any]:
             events = list(l1["events"])
         tile_windows = list(l1.get("tile_windows", []))
         tile_anchor = l1.get("tile_anchor_unit", "TAE")
+        if not tile_windows and events and n_cores == 1:
+            synth_rows = [
+                {
+                    "c": 0,
+                    "t": units[ev["unit"]],
+                    "ph": seg_order[ev["seg"]],
+                    "s": float(ev["start"]),
+                    "e": float(ev["end"]),
+                    "op": units[ev["unit"]],
+                }
+                for ev in events
+                if 0 <= ev["unit"] < len(units) and 0 <= ev["seg"] < len(seg_order)
+            ]
+            tile_anchor, tile_windows = parse_hwperf_inputs._auto_select_tile_windows(synth_rows, seg_order)
+            for win in tile_windows:
+                wa, wb = win["window_start"], win["window_end"]
+                win["events"] = [
+                    {
+                        "core": 0,
+                        "unit": ev["unit"],
+                        "seg": ev["seg"],
+                        "start": round(float(ev["start"]), 3),
+                        "end": round(float(ev["end"]), 3),
+                        "n": ev.get("n", 1),
+                        "op": units[ev["unit"]],
+                    }
+                    for ev in events
+                    if float(ev["end"]) > wa and float(ev["start"]) < wb
+                ]
         interval_wc = l1.get("interval_whole_chip")
     elif l2 is not None:
         s2 = l2["summary"]
@@ -104,6 +135,10 @@ def _normalize_variant(entry: Dict[str, Any]) -> Dict[str, Any]:
             s2_match = l2_seg_by_name.get(sname, {})
             busy_c0 = s1["busy_total"][0] if s1["busy_total"] else 0.0
             tae_sum = sum(u.get("TAE", 0.0) for u in s1["unit_busy_total"])
+            if tae_sum <= 1e-3 and s2_match.get("tae_us"):
+                tae_sum = float(s2_match["tae_us"])
+                if s2_match.get("busy_us"):
+                    busy_c0 = float(s2_match["busy_us"])
             ops_wc = s1.get("ops_wholechip")
             if ops_wc:
                 total_ops_whole += float(ops_wc)
@@ -217,11 +252,50 @@ def _normalize_variant(entry: Dict[str, Any]) -> Dict[str, Any]:
                 "util_meas_pct": round(tv / den["measured_limit"] * 100.0, 1) if tv > 0 else None,
             })
 
-    if l2 is not None and float(l2["summary"].get("total_ops_g", 0.0)) > 0:
+    bpu_ops_eff = float(l1.get("bpu_ops_effective") or 0.0) if l1 is not None else 0.0
+    equiv_int8_ops = float(l1.get("equiv_int8_ops_wholechip") or 0.0) if l1 is not None else 0.0
+    l2_ops_whole = float(l2["summary"].get("total_ops_g", 0.0)) * 1e9 if l2 is not None else 0.0
+
+    if bpu_ops_eff > 0:
+        eff_ops_denom = bpu_ops_eff
+    elif l2_ops_whole > 0:
         # Use compiler-reported `origin ops` sum from perf.json so multi-variant A/B comparisons
         # share an identical op-count denominator regardless of HpcContext fusion wrappers in .bc.
-        total_ops_whole = float(l2["summary"]["total_ops_g"]) * 1e9
-    whole_tops_a = round(total_ops_whole / (lat_us * 1e6), 2) if (total_ops_whole > 0 and lat_us > 0) else None
+        eff_ops_denom = l2_ops_whole
+    else:
+        eff_ops_denom = total_ops_whole
+
+    whole_tops_a = round(eff_ops_denom / (lat_us * 1e6), 2) if (eff_ops_denom > 0 and lat_us > 0) else None
+    equiv_int8_tops = round(equiv_int8_ops / (lat_us * 1e6), 2) if (equiv_int8_ops > 0 and lat_us > 0) else None
+
+    mac_wf = entry.get("mac_waterfall")
+    wf_ideal = float(((mac_wf or {}).get("whole_chip") or {}).get("ideal_mac_us") or 0.0)
+    if mac_wf is None or (wf_ideal <= 0.0 and (eff_ops_denom > 0 or total_ops_whole > 0)):
+        l1_for_wf = l1 if l1 is not None else {
+            "chip_spec": spec,
+            "n_cores": n_cores,
+            "latency_us": lat_us,
+            "units": units,
+            "segments": [],
+            "events": [],
+        }
+        mac_wf = mac_efficiency_waterfall.analyze_mac_waterfall(l1_for_wf, l2)
+
+    l2_curves_out = dict(l2["curves"]) if (l2 is not None and l2.get("curves")) else None
+    if (
+        l2 is not None
+        and l2_curves_out is not None
+        and eff_ops_denom > 0
+        and l2_curves_out.get("util_tae")
+        and not any(float(x or 0.0) > 0.0 for x in (l2_curves_out.get("tops") or []))
+    ):
+        tae_busy_s2 = float(((l2["summary"].get("unit_busy_us") or {}).get("TAE")) or 0.0)
+        if tae_busy_s2 > 1e-3:
+            active_tops = eff_ops_denom / (tae_busy_s2 * 1e6)
+            l2_curves_out["tops"] = [
+                round(float(u or 0.0) * active_tops, 2) for u in l2_curves_out["util_tae"]
+            ]
+
     return {
         "key": key,
         "display": display,
@@ -236,6 +310,8 @@ def _normalize_variant(entry: Dict[str, Any]) -> Dict[str, Any]:
         "defined_bytes_mb": round(def_mb, 3) if def_mb is not None else None,
         "ddr_measured_total_mb": round(ddr_meas_mb, 3),
         "whole_tops_a": whole_tops_a,
+        "equiv_int8_tops": equiv_int8_tops,
+        "mac_waterfall": mac_wf,
         "has_l2": bool(l2 is not None),
         "degrade_reason": degrade_reason,
         "l2_summary": l2["summary"] if l2 else None,
@@ -244,7 +320,7 @@ def _normalize_variant(entry: Dict[str, Any]) -> Dict[str, Any]:
         "l2_whatif": l2.get("l2m_whatif") if l2 else None,
         "l2_bin_us": l2["bin_us"] if l2 else None,
         "l2_n_bins": l2["n_bins"] if l2 else None,
-        "l2_curves": l2["curves"] if l2 else None,
+        "l2_curves": l2_curves_out,
         "units": units,
         "seg_order": seg_order,
         "segments": merged_segments,
@@ -326,6 +402,7 @@ def main() -> None:
                     "display": disp_map.get(k, doc.get("display", k)),
                     "l1": doc.get("l1"),
                     "l2": doc.get("l2"),
+                    "mac_waterfall": doc.get("mac_waterfall"),
                     "degrade_reason": doc.get("degrade_reason"),
                 })
             elif "curves" in doc and "summary" in doc:

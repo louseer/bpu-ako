@@ -179,6 +179,21 @@ def extract_core_occupancy(
             layer_ops[ln] = ops
             seg_total_ops[classify_layer(ln)] += ops
 
+    perf_meta = pj.get("summary", {}).get("performance", {}) or {}
+    eff_ops_whole = int(
+        round(
+            float(
+                perf_meta.get("BPU OPs per run (effective)")
+                or perf_meta.get("original float ops")
+                or 0.0
+            )
+        )
+    )
+    n_cores_pj = max(1, len(pj.get("details", [])) or 1)
+    fallback_core_ops = int(round(eff_ops_whole / float(n_cores_pj))) if eff_ops_whole > 0 else 0
+    if not seg_total_ops and fallback_core_ops > 0 and seg_order:
+        seg_total_ops[seg_order[0]] += fallback_core_ops
+
     details_core = pj["details"][core] if "details" in pj and core < len(pj["details"]) else []
     vpu_rows_json = [r for r in details_core if r.get("inst_type") == "VPU"]
     spu_rows_json = [r for r in details_core if r.get("inst_type") == "SPU"]
@@ -489,13 +504,22 @@ def extract_core_occupancy(
     l2m_1us = exact_live_occupancy(l2m_events, l2m_slots, 64, lat_us, is_l2m=True) if l2m_slots > 0 else np.zeros(int(lat_us) + 1)
 
     ops_per_bin = np.zeros(nbins, dtype=np.float64)
-    for ln, ops in layer_ops.items():
-        ivs = layer_tae_ivs.get(ln)
-        if not ivs:
-            continue
-        tot_dur = sum(max(e - s, 0.01) for s, e in ivs)
-        for s, e in ivs:
-            add_bytes_to_bins(ops_per_bin, s, e, ops * (max(e - s, 0.01) / tot_dur))
+    if layer_ops:
+        for ln, ops in layer_ops.items():
+            ivs = layer_tae_ivs.get(ln)
+            if not ivs:
+                continue
+            tot_dur = sum(max(e - s, 0.01) for s, e in ivs)
+            for s, e in ivs:
+                add_bytes_to_bins(ops_per_bin, s, e, ops * (max(e - s, 0.01) / tot_dur))
+    elif fallback_core_ops > 0 and unit_all_ivs["TAE"]:
+        tae_ivs_all = unit_all_ivs["TAE"]
+        tot_tae_dur = sum(max(e - s, 0.01) for s, e in tae_ivs_all)
+        if tot_tae_dur > 0:
+            for s, e in tae_ivs_all:
+                add_bytes_to_bins(
+                    ops_per_bin, s, e, fallback_core_ops * (max(e - s, 0.01) / tot_tae_dur)
+                )
 
     n_valid_bins = int(lat_us / eff_bin_us) + 1
     l1m_avg_bin, l1m_max_bin, l1m_avg_acu_bin, l1m_max_acu_bin = [], [], [], []
@@ -508,10 +532,14 @@ def extract_core_occupancy(
                 lst.append(0.0)
         else:
             s1, s2, s3, s4 = l1m_1us[i0:i1], l2m_1us[i0:i1], l1m_1us_acu[i0:i1], l1m_1us_strict[i0:i1]
-            l1m_avg_bin.append(round(float(s1.mean()), 3)); l1m_max_bin.append(round(float(s1.max()), 3))
-            l1m_avg_acu_bin.append(round(float(s3.mean()), 3)); l1m_max_acu_bin.append(round(float(s3.max()), 3))
-            l1m_avg_strict_bin.append(round(float(s4.mean()), 3)); l1m_max_strict_bin.append(round(float(s4.max()), 3))
-            l2m_avg_bin.append(round(float(s2.mean()), 3)); l2m_max_bin.append(round(float(s2.max()), 3))
+            l1m_avg_bin.append(round(float(s1.mean()), 3))
+            l1m_max_bin.append(round(float(s1.max()), 3))
+            l1m_avg_acu_bin.append(round(float(s3.mean()), 3))
+            l1m_max_acu_bin.append(round(float(s3.max()), 3))
+            l1m_avg_strict_bin.append(round(float(s4.mean()), 3))
+            l1m_max_strict_bin.append(round(float(s4.max()), 3))
+            l2m_avg_bin.append(round(float(s2.mean()), 3))
+            l2m_max_bin.append(round(float(s2.max()), 3))
 
     scale_gbps = 1.0 / (eff_bin_us * 1000.0)
     scale_tops = 1.0 / (eff_bin_us * 1e6)

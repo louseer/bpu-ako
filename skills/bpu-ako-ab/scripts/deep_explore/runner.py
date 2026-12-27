@@ -73,6 +73,7 @@ CANONICAL_EQUIV_SPEC_KEYS: Set[str] = {
     "enable_f16_mul_roundtrip_elim",
     "enable_token_2d_balance",
     "enable_channel_pad_align",
+    "allow_e1_linear_shaping",
     "allow_e1_commute",
     "allow_e1_rmsnorm_fusion",
     "allow_e1_mixed_out_fq",

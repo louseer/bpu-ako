@@ -306,9 +306,12 @@ def _extract_recipe_hints(
             "enable_concat_flatten",
             "enable_zero_keepalive_reassoc",
             "enable_f16_mul_roundtrip_elim",
+            "enable_token_2d_balance",
+            "enable_channel_pad_align",
             "allow_e1_commute",
             "allow_e1_rmsnorm_fusion",
             "allow_e1_mixed_out_fq",
+            "allow_e1_linear_shaping",
         )
         if bool(equiv_spec.get(k))
     }
@@ -858,9 +861,18 @@ def export_one_tier(
                 "enable_redundancy_elim",
                 "enable_cse",
                 "enable_sibling_fusion",
+                "enable_homog_separable_1d",
+                "enable_f16_sat_clip_bypass",
+                "enable_layernorm_pre_transpose",
+                "enable_concat_flatten",
+                "enable_zero_keepalive_reassoc",
+                "enable_f16_mul_roundtrip_elim",
+                "enable_token_2d_balance",
+                "enable_channel_pad_align",
                 "allow_e1_commute",
                 "allow_e1_rmsnorm_fusion",
                 "allow_e1_mixed_out_fq",
+                "allow_e1_linear_shaping",
             )
         )
         pipeline_section = {
@@ -1568,9 +1580,18 @@ def register_recipe_from_manifest(
                 "enable_redundancy_elim",
                 "enable_cse",
                 "enable_sibling_fusion",
+                "enable_homog_separable_1d",
+                "enable_f16_sat_clip_bypass",
+                "enable_layernorm_pre_transpose",
+                "enable_concat_flatten",
+                "enable_zero_keepalive_reassoc",
+                "enable_f16_mul_roundtrip_elim",
+                "enable_token_2d_balance",
+                "enable_channel_pad_align",
                 "allow_e1_commute",
                 "allow_e1_rmsnorm_fusion",
                 "allow_e1_mixed_out_fq",
+                "allow_e1_linear_shaping",
             )
         )
         pipeline_section: Dict[str, Any] = {
