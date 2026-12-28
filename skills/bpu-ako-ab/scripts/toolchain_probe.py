@@ -44,8 +44,9 @@ def sha256_file(path: str) -> str:
 def _is_relevant_binary(filename: str) -> bool:
     if filename in ("hbdk-opt", "hbdk-lld", "hbdk4-perf"):
         return True
-    if filename.endswith((".so", ".dylib")) or ".so." in filename:
-        return any(filename.startswith(p) for p in _BINARY_NAME_PREFIXES)
+    low = filename.lower()
+    if low.endswith((".so", ".dylib")) or ".so." in low:
+        return any(low.startswith(p) for p in _BINARY_NAME_PREFIXES)
     return False
 
 
@@ -101,6 +102,14 @@ def _detect_hbdk4_info() -> Tuple[Optional[str], Optional[str], Dict[str, str]]:
         hbdk_file = getattr(hbdk4, "__file__", None)
         if not compiler_root and isinstance(hbdk_file, str) and hbdk_file:
             compiler_root = os.path.dirname(os.path.abspath(hbdk_file))
+        if not compiler_root:
+            hbdk_paths = getattr(hbdk4, "__path__", None)
+            if hbdk_paths:
+                for p_entry in hbdk_paths:
+                    cand_comp = os.path.join(str(p_entry), "compiler")
+                    if os.path.isdir(cand_comp):
+                        compiler_root = os.path.abspath(cand_comp)
+                        break
         if not hbdk4_ver:
             top_ver = getattr(hbdk4, "__version__", None)
             if isinstance(top_ver, str) and top_ver.strip():

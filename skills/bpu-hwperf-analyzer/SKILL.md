@@ -99,6 +99,7 @@ python3 "$S/scripts/run_hwperf_analyzer.py" \
 | `scripts/l2m_whatif_simulator.py` | 离线任意 L2M 配额（0–24M J6P / 0–12M S6P）2D First-Fit 占用率与 DDR Spill 曲线推演引擎 |
 | `html/build_unified_html.py` / `unified_template.py` | 零外部依赖单文件 All-in-One 融合 HTML 构建器 |
 | `html/verify_html.py` | Playwright 无头浏览器渲染、视图切换与框选冒烟测试 |
+| `scripts/scan_2ms_windows.py` | 只读 2ms 时间线窗口低算力（C1/C2/C3）扫描器，支持 `decoded.json` 与 `debug=False` ACU `occ.json` 回退及重复模块家族 `<prefix>.<idx>` 聚类 |
 | `references/boards-and-peaks.md` | 7 块板卡配置、多板调度与租约规则、J6P/S6P 同构与差异、动态频率换算表 |
 | `references/metrics-and-methodology.md` | 四账合一指标定义与算法方法学 |
 | `references/b30_acu_isa_and_memory.md` | B30 64-bit ACU 指令位域与 24-bit 时间戳校准细节 |

@@ -41,6 +41,7 @@ EXIT_RUNTIME_INTEGRITY = 4
 EXIT_TOOLCHAIN_DRIFT = 5
 EXIT_SHA_MISMATCH = 6
 EXIT_TOPOLOGY_DRIFT = 7
+EXIT_ANCHOR_UNSUPPORTED = 8
 EXIT_CONFIG_ERROR = 2
 
 
@@ -212,6 +213,8 @@ def _run_qat_bc_full(
     pipeline = recipe_doc.get("pipeline") or {}
     stage1 = pipeline.get("stage1_equiv") or {}
     stage2 = pipeline.get("stage2_hpc_and_compile") or {}
+    stage3_pf = pipeline.get("stage3_post_fold") or {}
+    pf_enabled = bool(stage3_pf.get("enabled"))
     contract = recipe_doc.get("contract") or {}
 
     equiv_spec_path = _resolve_rel(recipes_root, stage1.get("spec_file"))
@@ -238,8 +241,10 @@ def _run_qat_bc_full(
     if stage1.get("enabled") and _has_active_equiv_stage(equiv_spec):
         if not os.path.isfile(equiv_cli):
             raise RuntimeError(f"Missing frozen equiv runtime script: {equiv_cli}")
+        if not equiv_spec_path or not os.path.isfile(equiv_spec_path):
+            raise RuntimeError(f"Missing bundled equiv_spec.json: {equiv_spec_path}")
         stage1_bc = os.path.join(work_dir, "model_equiv_qat.bc")
-        cmd_eq = [
+        cmd_eq: List[str] = [
             sys.executable,
             equiv_cli,
             "apply",
@@ -260,6 +265,9 @@ def _run_qat_bc_full(
     if not os.path.isfile(hpc_cli):
         raise RuntimeError(f"Missing frozen hpc runtime script: {hpc_cli}")
 
+    conv_bc_path = os.path.join(work_dir, "model_convert.bc")
+    opt_val = int(stage2.get("opt", compile_opts.get("opt", 2)))
+    bal_val = int(stage2.get("balance", compile_opts.get("balance", 100)))
     cmd_hpc = [
         sys.executable,
         hpc_cli,
@@ -267,15 +275,17 @@ def _run_qat_bc_full(
         "--bc", stage1_bc,
         "--recipe", hpc_recipe_path,
         "--out-qat", os.path.join(work_dir, "model_opt_qat.bc"),
-        "--out-conv", os.path.join(work_dir, "model_convert.bc"),
+        "--out-conv", conv_bc_path,
         "--out-hbm", out_hbm,
         "--out-report", os.path.join(work_dir, "qat_apply_report.json"),
         "--march", march,
-        "--opt", str(int(stage2.get("opt", compile_opts.get("opt", 2)))),
-        "--balance", str(int(stage2.get("balance", compile_opts.get("balance", 100)))),
+        "--opt", str(opt_val),
+        "--balance", str(bal_val),
         "--jobs", str(int(jobs)),
         "--forbid-post-convert-edit",
     ]
+    if pf_enabled:
+        cmd_hpc.append("--stop-before-compile")
     if cache_dir:
         os.makedirs(cache_dir, exist_ok=True)
         cmd_hpc.extend(["--cache-dir", os.path.abspath(cache_dir)])
@@ -286,7 +296,8 @@ def _run_qat_bc_full(
     skip_regs = hpc_recipe.get("skip_regions") or []
     if skip_regs:
         cmd_hpc.extend(["--skip-regions", ",".join(str(r) for r in skip_regs)])
-    if stage2.get("enable_hpc", compile_opts.get("enable_hpc")) is False:
+    eff_enable_hpc = stage2.get("enable_hpc", compile_opts.get("enable_hpc")) is not False
+    if not eff_enable_hpc:
         cmd_hpc.append("--disable-hpc")
     else:
         cmd_hpc.append("--enable-hpc")
@@ -304,9 +315,12 @@ def _run_qat_bc_full(
         cmd_hpc.append("--disable-broadcast-const-fold")
     if compile_opts.get("max_time_per_fc") is not None:
         cmd_hpc.extend(["--max-time-per-fc", str(float(compile_opts["max_time_per_fc"]))])
+    eff_l2m_bytes: Optional[int] = None
     if contract.get("baseline_l2m_bytes") is not None:
-        cmd_hpc.extend(["--max-l2m-mb", str(float(contract["baseline_l2m_bytes"]) / (1024.0 * 1024.0))])
+        eff_l2m_bytes = int(contract["baseline_l2m_bytes"])
+        cmd_hpc.extend(["--max-l2m-mb", str(float(eff_l2m_bytes) / (1024.0 * 1024.0))])
     elif compile_opts.get("max_l2m_mb") is not None:
+        eff_l2m_bytes = int(float(compile_opts["max_l2m_mb"]) * 1024.0 * 1024.0)
         cmd_hpc.extend(["--max-l2m-mb", str(float(compile_opts["max_l2m_mb"]))])
     if compile_opts.get("alloc_l2m_only_for_specified"):
         cmd_hpc.append("--alloc-l2m-only-for-specified")
@@ -317,6 +331,67 @@ def _run_qat_bc_full(
     if contract.get("output_no_padding") or compile_opts.get("output_no_padding"):
         cmd_hpc.append("--output-no-padding")
     planned_cmds.append(cmd_hpc)
+
+    if pf_enabled:
+        pf_driver = os.path.join(RUNTIME_DIR, "pfir", "post_fold_driver.py")
+        pf_passes = os.path.join(RUNTIME_DIR, "pfir", "pfir_passes.py")
+        pf_spec_path = _resolve_rel(recipes_root, stage3_pf.get("spec_file"))
+        if not os.path.isfile(pf_driver) or not os.path.isfile(pf_passes):
+            raise RuntimeError(f"Missing frozen pfir runtime scripts under {os.path.join(RUNTIME_DIR, 'pfir')}")
+        if not pf_spec_path or not os.path.isfile(pf_spec_path):
+            raise RuntimeError(f"Missing bundled pfir_spec.json: {pf_spec_path}")
+        anchor_pass = str(stage3_pf.get("anchor_pass") or "hbdk-fold-ddr-compose-subview")
+        snap_pf_bc = os.path.join(work_dir, "post_fold_snapshot.bc")
+        mut_pf_bc = os.path.join(work_dir, "post_fold_mutated.bc")
+
+        common_pf_flags: List[str] = [
+            "--march", march,
+            "--opt", str(opt_val),
+            "--balance", str(bal_val),
+            "--jobs", str(int(jobs)),
+            "--anchor-pass", anchor_pass,
+        ]
+        if eff_l2m_bytes is not None:
+            common_pf_flags.extend(["--max-l2m-bytes", str(int(eff_l2m_bytes))])
+        if lg is not None:
+            common_pf_flags.extend(["--max-lg-size", str(int(lg))])
+        common_pf_flags.append("--enable-hpc" if eff_enable_hpc else "--disable-hpc")
+        if dbg is False:
+            common_pf_flags.append("--no-debug")
+        else:
+            common_pf_flags.append("--debug")
+        if cache_dir:
+            common_pf_flags.extend(["--cache-dir", os.path.abspath(cache_dir)])
+
+        cmd_snap = [
+            sys.executable,
+            pf_driver,
+            "snapshot",
+            "--in-bc", conv_bc_path,
+            "--out-bc", snap_pf_bc,
+            *common_pf_flags,
+            "--out-report", os.path.join(work_dir, "pfir_snapshot_report.json"),
+        ]
+        cmd_mut = [
+            sys.executable,
+            pf_passes,
+            "apply",
+            "--in-bc", snap_pf_bc,
+            "--out-bc", mut_pf_bc,
+            "--spec", pf_spec_path,
+            "--march", march,
+            "--out-report", os.path.join(work_dir, "pfir_apply_report.json"),
+        ]
+        cmd_res = [
+            sys.executable,
+            pf_driver,
+            "resume",
+            "--in-bc", mut_pf_bc,
+            "--out-hbm", out_hbm,
+            *common_pf_flags,
+            "--out-report", os.path.join(work_dir, "pfir_resume_report.json"),
+        ]
+        planned_cmds.extend([cmd_snap, cmd_mut, cmd_res])
 
     if not dry_run:
         for cmd in planned_cmds:
@@ -431,7 +506,39 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     contract = recipe_doc.get("contract") or {}
     stage2 = (recipe_doc.get("pipeline") or {}).get("stage2_hpc_and_compile") or {}
+    stage3_pf = (recipe_doc.get("pipeline") or {}).get("stage3_post_fold") or {}
     eff_jobs = int(args.jobs or stage2.get("jobs_default") or 16)
+
+    # Gate G3.8: Subprocess-isolated Post-Fold CAPI & Anchor Pass self-check (even if ALLOW_TOOLCHAIN_DRIFT=1!)
+    if bool(stage3_pf.get("enabled")) and not args.dry_run:
+        pf_driver = os.path.join(RUNTIME_DIR, "pfir", "post_fold_driver.py")
+        anchor_pass = str(stage3_pf.get("anchor_pass") or "hbdk-fold-ddr-compose-subview")
+        march_str = str(contract.get("march") or "nash-p")
+        fallback_sh = os.path.join(recipes_root, f"{recipe_doc.get('model_id')}__e0.sh")
+        if not os.path.isfile(pf_driver):
+            print(f"[G3.8 FAIL] Missing frozen pfir runtime driver: {pf_driver}", file=sys.stderr)
+            return EXIT_RUNTIME_INTEGRITY
+        sc_proc = subprocess.run(
+            [sys.executable, pf_driver, "self-check", "--march", march_str, "--anchor-pass", anchor_pass],
+            capture_output=True,
+            text=True,
+        )
+        if sc_proc.returncode != 0:
+            print(
+                f"[G3.8 FAIL] Post-Fold IR anchor '{anchor_pass}' or hbdkParseCLOptions CAPI is unsupported "
+                f"in the active hbdk4 toolchain (exit={sc_proc.returncode}):",
+                file=sys.stderr,
+            )
+            if sc_proc.stdout.strip():
+                print(f"  stdout: {sc_proc.stdout.strip()}", file=sys.stderr)
+            if sc_proc.stderr.strip():
+                print(f"  stderr: {sc_proc.stderr.strip()}", file=sys.stderr)
+            print(
+                f"  Fallback: run the pure Pre-Convert E0 champion script instead:\n"
+                f"    {fallback_sh} {args.out_hbm or './out/model.hbm'}",
+                file=sys.stderr,
+            )
+            return EXIT_ANCHOR_UNSUPPORTED
 
     # Resolve input .bc and ref .hbm (and detect Override Mode)
     override_reasons: List[str] = []
@@ -508,7 +615,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     eff_mode = args.repro_mode
     snapshot_bc = _resolve_rel(recipes_root, (recipe_doc.get("pipeline") or {}).get("converted_snapshot_bc"))
     if eff_mode == "snapshot":
-        if "model_bc_override" in override_reasons or "input_bc_sha_changed" in override_reasons:
+        if bool(stage3_pf.get("enabled")):
+            print("[INFO] stage3_post_fold is enabled; forcing REPRO_MODE=full to run isolated Post-Fold passes.", file=sys.stderr)
+            eff_mode = "full"
+        elif "model_bc_override" in override_reasons or "input_bc_sha_changed" in override_reasons:
             print("[INFO] Input MODEL_BC changed; forcing REPRO_MODE=full instead of snapshot.", file=sys.stderr)
             eff_mode = "full"
         elif not snapshot_bc or not os.path.isfile(snapshot_bc):
@@ -636,7 +746,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "requires_board_revalidation": is_override,
             "revalidation_gate": (
                 "E0: 3-Seed (101,202,303) 0-Byte Bit-Exact + 5-run hwperf"
-                if tier == "e0"
+                if tier in ("e0", "e0_pfir")
                 else "E1: 3-Seed min_cos >= 0.999 + 5-run hwperf"
             ),
             "toolchain_match": tc_match,

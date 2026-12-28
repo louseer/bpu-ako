@@ -28,12 +28,14 @@ from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Seque
 
 SCRIPT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HWPERF_SCRIPTS = os.path.abspath(os.path.join(SCRIPT_DIR, "..", "..", "bpu-hwperf-analyzer", "scripts"))
-for _p in (SCRIPT_DIR, HWPERF_SCRIPTS):
+POST_FOLD_DIR = os.path.join(SCRIPT_DIR, "post_fold")
+for _p in (SCRIPT_DIR, HWPERF_SCRIPTS, POST_FOLD_DIR):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
 import chip_specs  # noqa: E402
 import compiler_presets as cp  # noqa: E402
+import pfir_ir_utils as pfir_u  # noqa: E402
 from deep_explore.checkpoint_store import TrialSpec  # noqa: E402
 
 AIDI_STACK_ULIMIT_KB = 65536
@@ -41,7 +43,7 @@ AIDI_OMP_STACKSIZE = "64M"
 GREY_ZONE_LO_NOISE_MULT = -3.0
 GREY_ZONE_HI_NOISE_MULT = 1.5
 FAIL_DIFF_BYTES_SENTINEL = 999_999_999
-TRACKED_SOLUTION_JSONS = ("qat_bc_equiv_spec.json", "qat_bc_recipe.json", "compile_opts.json")
+TRACKED_SOLUTION_JSONS = ("qat_bc_equiv_spec.json", "qat_bc_recipe.json", "compile_opts.json", "pfir_spec.json")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -297,6 +299,11 @@ def _snapshot_and_restore_solution(sol_dir: str) -> Iterator[None]:
                 os.remove(fp)
 
 
+def _normalize_env_tier(tier: str) -> str:
+    t = str(tier or "E0").strip().upper()
+    return "E0" if t in ("E0", "E0_PFIR") else t
+
+
 def _stage_spec_into_solution(sol_dir: str, spec: TrialSpec, jobs: Optional[int] = None) -> Dict[str, Any]:
     with open(os.path.join(sol_dir, "qat_bc_equiv_spec.json"), "w", encoding="utf-8") as fh:
         json.dump(spec.equiv_spec, fh, indent=2)
@@ -305,6 +312,13 @@ def _stage_spec_into_solution(sol_dir: str, spec: TrialSpec, jobs: Optional[int]
     opts_payload = {**spec.compile_opts, **({"jobs": int(jobs)} if jobs is not None else {})}
     with open(os.path.join(sol_dir, "compile_opts.json"), "w", encoding="utf-8") as fh:
         json.dump(opts_payload, fh, indent=2)
+    pfir_path = os.path.join(sol_dir, "pfir_spec.json")
+    if isinstance(spec.pfir_spec, Mapping) and pfir_u.has_active_pfir_pass(spec.pfir_spec):
+        norm_pfir = pfir_u.validate_pfir_spec(spec.pfir_spec)
+        with open(pfir_path, "w", encoding="utf-8") as fh:
+            json.dump(norm_pfir, fh, indent=2)
+    elif os.path.isfile(pfir_path):
+        os.remove(pfir_path)
     return opts_payload
 
 
@@ -353,12 +367,65 @@ class WorkspaceLocalCompileBackend:
     def _compile_one(self, sol_dir: str, spec: TrialSpec) -> CompileArtifact:
         opts_payload = _stage_spec_into_solution(sol_dir, spec, jobs=self.jobs)
         bdir = os.path.join(self.workspace, "build", f"deep_{spec.trial_id}")
-        cmd = [sys.executable, os.path.join(sol_dir, "build.py"), "--out", bdir, "--label", spec.trial_id]
+        build_py = os.path.join(sol_dir, "build.py")
+        cmd = [sys.executable, build_py, "--out", bdir, "--label", spec.trial_id]
         child_env, _, _ = cp.scrub_and_apply_explicit_env(
-            os.environ, opts_payload.get("explicit_env"), tier=spec.tier
+            os.environ, opts_payload.get("explicit_env"), tier=_normalize_env_tier(spec.tier)
         )
         subprocess.run(cmd, cwd=self.workspace, env=child_env, check=True)
         hbm_p = os.path.join(bdir, "model.hbm")
+
+        # Legacy workspace compatibility: if `build.py` predates `pfir_spec.json`, run Stage 3.5 post-fold tail here
+        if isinstance(spec.pfir_spec, Mapping) and pfir_u.has_active_pfir_pass(spec.pfir_spec):
+            with open(build_py, encoding="utf-8", errors="replace") as bfh:
+                build_src = bfh.read()
+            if "pfir_spec.json" not in build_src:
+                conv_bc = os.path.join(bdir, "model_convert.bc")
+                if not os.path.isfile(conv_bc):
+                    raise RuntimeError(f"Missing {conv_bc} needed for legacy-workspace Stage 3.5 post-fold tail")
+                pf_driver = os.path.join(POST_FOLD_DIR, "post_fold_driver.py")
+                pf_passes = os.path.join(POST_FOLD_DIR, "pfir_passes.py")
+                pf_spec_p = os.path.join(sol_dir, "pfir_spec.json")
+                plan_doc = json.load(open(os.path.join(self.workspace, "plan.json"), encoding="utf-8"))
+                march_s = str(plan_doc.get("march_perf") or "nash-p")
+                anchor_s = str(spec.pfir_spec.get("anchor_pass") or pfir_u.DEFAULT_ANCHOR_PASS)
+                snap_bc = os.path.join(bdir, "post_fold_snapshot.bc")
+                mut_bc = os.path.join(bdir, "post_fold_mutated.bc")
+                common_flags = [
+                    "--march", march_s,
+                    "--opt", str(int(opts_payload.get("opt", 2))),
+                    "--balance", str(int(opts_payload.get("balance", 100))),
+                    "--jobs", str(int(self.jobs)),
+                    "--anchor-pass", anchor_s,
+                    "--enable-hpc" if opts_payload.get("enable_hpc") is not False else "--disable-hpc",
+                    "--no-debug" if opts_payload.get("debug") is False else "--debug",
+                ]
+                if opts_payload.get("max_layer_group_size") is not None:
+                    common_flags.extend(["--max-lg-size", str(int(opts_payload["max_layer_group_size"]))])
+                if opts_payload.get("max_l2m_size") is not None:
+                    common_flags.extend(["--max-l2m-bytes", str(int(opts_payload["max_l2m_size"]))])
+                elif opts_payload.get("max_l2m_mb") is not None:
+                    common_flags.extend(["--max-l2m-bytes", str(int(float(opts_payload["max_l2m_mb"]) * 1024 * 1024))])
+                subprocess.run(
+                    [sys.executable, pf_driver, "snapshot", "--in-bc", conv_bc, "--out-bc", snap_bc, *common_flags],
+                    cwd=self.workspace, env=child_env, check=True,
+                )
+                subprocess.run(
+                    [sys.executable, pf_passes, "apply", "--in-bc", snap_bc, "--out-bc", mut_bc, "--spec", pf_spec_p, "--march", march_s],
+                    cwd=self.workspace, env=child_env, check=True,
+                )
+                subprocess.run(
+                    [sys.executable, pf_driver, "resume", "--in-bc", mut_bc, "--out-hbm", hbm_p, *common_flags],
+                    cwd=self.workspace, env=child_env, check=True,
+                )
+                bjson_p = os.path.join(bdir, "build.json")
+                if os.path.isfile(bjson_p):
+                    bdoc = json.load(open(bjson_p, encoding="utf-8"))
+                    bdoc["hbm_sha256"] = _sha256_file(hbm_p)
+                    bdoc["post_fold_stage3p5"] = True
+                    with open(bjson_p, "w", encoding="utf-8") as wfh:
+                        json.dump(bdoc, wfh, indent=2)
+
         metrics = _parse_static_l1_metrics(bdir)
         return CompileArtifact(
             trial_id=spec.trial_id,
@@ -425,7 +492,7 @@ class WorkspaceBenchBoardBackend(BaseBoardEvalBackend):
 
         sol_dir = os.path.join(self.workspace, "solution")
         explicit_env = (spec.compile_opts.get("explicit_env") if spec is not None else None) or {}
-        tier = spec.tier if spec is not None else "E0"
+        tier = _normalize_env_tier(spec.tier if spec is not None else "E0")
         env, _, _ = cp.scrub_and_apply_explicit_env(os.environ, explicit_env, tier=tier)
         env["AKO_BOARD_IP"] = board_ip
         env["AKO_PREBUILT_HBM"] = hbm_p

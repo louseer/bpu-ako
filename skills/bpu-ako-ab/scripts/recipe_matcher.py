@@ -48,6 +48,7 @@ if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
 import kb_config as _kb_config  # noqa: E402
+import toolchain_probe as _tp  # noqa: E402
 import topology_fingerprint as tfp  # noqa: E402
 
 WEIGHT_MOD_PREFIX_JACCARD = 0.35
@@ -327,6 +328,8 @@ def _passes_hard_filters(
     march: str,
     allow_e1: bool,
     allow_mock: bool,
+    current_toolchain_digest: Optional[str] = None,
+    toolchain_available: bool = False,
 ) -> Tuple[bool, str]:
     if str(entry.get("backend") or "qat_bc") != "qat_bc":
         return False, f"backend={entry.get('backend')}!=qat_bc"
@@ -336,6 +339,10 @@ def _passes_hard_filters(
     entry_tier = str(entry.get("tier") or "e0").lower()
     if entry_tier == "e1" and not allow_e1:
         return False, "tier=e1 excluded (pass --allow-e1 to enable)"
+    if entry_tier == "e0_pfir" and toolchain_available and current_toolchain_digest:
+        exp_tc = str(entry.get("toolchain_digest") or "").strip()
+        if exp_tc and exp_tc != current_toolchain_digest:
+            return False, "tier=e0_pfir excluded on drifted toolchain_digest (falling back to pure Pre-Convert e0)"
     if not allow_mock and bool(entry.get("mock", False)):
         return False, "mock=True excluded"
     status = str(entry.get("acceptance_status") or "")
@@ -438,10 +445,25 @@ def match_bc_against_kb(
     target_raw_mods = prof["raw_mods"]
     target_norm_mods = {tfp.normalize_mod_prefix(m) for m in target_raw_mods if m}
 
+    eff_tc_digest = current_toolchain_digest
+    tc_avail = bool(current_toolchain_digest)
+    if eff_tc_digest is None:
+        tc_probe = _tp.probe_toolchain(include_pytorch=False)
+        tc_avail = bool(tc_probe.get("hbdk4_available"))
+        if tc_avail:
+            eff_tc_digest = str(tc_probe.get("toolchain_digest") or "") or None
+
     scored: List[Dict[str, Any]] = []
     filtered_out: List[Dict[str, str]] = []
     for entry in recipes:
-        ok, reason = _passes_hard_filters(entry, march=march, allow_e1=allow_e1, allow_mock=allow_mock)
+        ok, reason = _passes_hard_filters(
+            entry,
+            march=march,
+            allow_e1=allow_e1,
+            allow_mock=allow_mock,
+            current_toolchain_digest=eff_tc_digest,
+            toolchain_available=tc_avail,
+        )
         if not ok:
             filtered_out.append({
                 "model_id": str(entry.get("model_id") or ""),
@@ -456,7 +478,7 @@ def match_bc_against_kb(
             target_sig=target_sig,
             target_raw_mods=target_raw_mods,
             target_norm_mods=target_norm_mods,
-            current_toolchain_digest=current_toolchain_digest,
+            current_toolchain_digest=eff_tc_digest,
         )
         # Attach resolved absolute paths for direct execution / warm-start seeding
         if item.get("script_path"):
@@ -741,6 +763,7 @@ def load_and_prune_seed_recipe(
         "l2m_relock_enforced": True,
         "stripped_l2m_keys": stripped_l2m_keys,
         "stripped_e1_flags": stripped_e1_flags,
+        "stripped_stage3_post_fold": bool((pipeline.get("stage3_post_fold") or {}).get("enabled")),
         "regions_total": len(raw_hpc.get("regions") or []),
         "regions_kept": len(kept_regions),
         "regions_dropped": dropped_regions,

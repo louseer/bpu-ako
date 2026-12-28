@@ -161,6 +161,16 @@ def main():
         if os.path.isfile(equiv_spec_path)
         else {}
     )
+    pfir_spec_path = os.path.join(HERE, "solution", "pfir_spec.json")
+    pfir_spec = _load_json(pfir_spec_path) if os.path.isfile(pfir_spec_path) else {}
+    pfir_active = any(
+        bool(pfir_spec.get(k))
+        for k in (
+            "enable_recursive_compose_dce",
+            "enable_intra_lg_safe_cse_bypass",
+            "enable_l1m_disjoint_cluster_interleave",
+        )
+    )
     with open(os.path.join(HERE, "shared", "workloads", "iface_spec.json"), encoding="utf-8") as fh:
         iface = json.load(fh)
 
@@ -322,9 +332,47 @@ def main():
         cmd.append("--input-no-padding")
     if opts.get("output_no_padding"):
         cmd.append("--output-no-padding")
+    if pfir_active:
+        cmd.append("--stop-before-compile")
 
     compile_env, scrubbed_env_keys, applied_explicit_env = _build_clean_compile_env(opts)
     subprocess.run(cmd, env=compile_env, check=True)
+    if pfir_active:
+        ako_skill = os.path.expanduser(os.environ.get("AKO_SKILL_DIR") or plan.get("ako_skill_dir") or "~/.claude/skills/bpu-ako-ab")
+        pf_dir = os.path.join(ako_skill, "scripts", "post_fold")
+        pf_driver = os.path.join(pf_dir, "post_fold_driver.py")
+        pf_passes = os.path.join(pf_dir, "pfir_passes.py")
+        anchor_pass = str(pfir_spec.get("anchor_pass") or "hbdk-fold-ddr-compose-subview")
+        snap_bc = os.path.join(args.out, "post_fold_snapshot.bc")
+        mut_bc = os.path.join(args.out, "post_fold_mutated.bc")
+        apply_rep_tmp = _load_json(out_rep) if os.path.isfile(out_rep) else {}
+        ckw_eff = apply_rep_tmp.get("compile_kwargs") or {}
+        common_pf = [
+            "--march", march_cli,
+            "--opt", str(opt_lv),
+            "--balance", str(balance),
+            "--jobs", str(int(ckw_eff.get("jobs") or jobs)),
+            "--anchor-pass", anchor_pass,
+            "--cache-dir", cache_dir,
+            "--enable-hpc" if opts.get("enable_hpc") is not False else "--disable-hpc",
+            "--no-debug" if ckw_eff.get("debug") is False else "--debug",
+        ]
+        if ckw_eff.get("max_layer_group_size") is not None:
+            common_pf.extend(["--max-lg-size", str(int(ckw_eff["max_layer_group_size"]))])
+        if ckw_eff.get("max_l2m_size") is not None:
+            common_pf.extend(["--max-l2m-bytes", str(int(ckw_eff["max_l2m_size"]))])
+        subprocess.run(
+            [sys.executable, pf_driver, "snapshot", "--in-bc", out_conv, "--out-bc", snap_bc, *common_pf],
+            env=compile_env, check=True,
+        )
+        subprocess.run(
+            [sys.executable, pf_passes, "apply", "--in-bc", snap_bc, "--out-bc", mut_bc, "--spec", pfir_spec_path, "--march", march_cli, "--out-report", os.path.join(args.out, "pfir_apply_report.json")],
+            env=compile_env, check=True,
+        )
+        subprocess.run(
+            [sys.executable, pf_driver, "resume", "--in-bc", mut_bc, "--out-hbm", out_hbm, *common_pf],
+            env=compile_env, check=True,
+        )
     if not os.path.isfile(out_hbm):
         raise SystemExit("apply_full_recipe.py did not produce model.hbm")
 
@@ -348,7 +396,9 @@ def main():
         "options": opts,
         "equiv_spec": equiv_spec,
         "recipe": recipe,
+        "pfir_spec": pfir_spec if pfir_active else None,
         "post_convert_bc_edited": False,
+        "post_fold_stage3p5": bool(pfir_active),
         "toolchain": toolchain_info,
         "input_bc": src_bc,
         "input_bc_sha256": src_bc_sha,

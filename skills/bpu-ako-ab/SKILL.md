@@ -250,7 +250,7 @@ python3 ~/.claude/skills/bpu-ako-ab/scripts/ako_unified_driver.py report \
 
 | 事项 | 硬规则 |
 |---|---|
-| **严禁碰 post-convert `.bc`** | 所有 `.bc` 算子改写与 `HpcContext` 100% 限定在 `convert()` 之前的 pre-convert QAT HBIR；`convert()` 后仅允许官方端口剥离对齐与只读 `statistics()` |
+| **严禁污染纯 Pre-Convert 主干；Post-Fold IR 严格隔离至可选 Stage 3.5 (`e0_pfir`)** | 默认 Stage 1–3 主干所有 `.bc` 改写与 `HpcContext` 100% 限定在 `convert()` 之前的 pre-convert QAT HBIR（封存 `<model>__e0`）；仅当显式开启 `--enable-post-fold` 时，才在 Stage 3 封存后启动子进程隔离的 `Stage 3.5`（锚定 `hbdk-fold-ddr-compose-subview`，零硬编码 `op_idx`），独立导出 `<model>__e0_pfir` 轨道并强制 Gate G3.8 自检与 `package-compiler-gaps` 反哺 |
 | **高优 E0 → 后置独立 E1 分支** | Phase-1 主干只做 E0（全输出 `uint8` 0-byte N/N，3-Seed `101,202,303`）；E1 一律隔离至 `ako/e1-opt` 分支并单独建行过 `min_cos >= 0.999` 且不低于基线门禁；E2/E3 仅探索不验收 |
 | **默认编译搜索收敛策略（v3.4）** | ① **默认取消 L2M 搜索**，L2M 参数严格锁定与 Baseline 等同（仅 `--allow-l2m-search` 显式 opt-in）；② **`b` 层默认启用 `B1/B2/B3_gated` 编译器 Preset + 紧凑 `lg×balance` 微网格**（`local` 4 步：`B1@lg60/bal100`、`full@lg60/bal100`、`bal=90`、`lg=36`；`aidi` 产出 Wave A 6–7 臂并发 + 条件 Wave B `{85,88,91,92}`）；`build.py` 强制净化宿主 `HBDK_*/DEV_B30_*` 环境并按 env 哈希分桶缓存；③ 严格禁用 L2 负向清单（`COMPRESS_ENABLE=1`、`VPU_PREFETCH/PRELOAD=1`、`TRANS_AAE_SHARE_PORT=0`、`warp>0` 时 `NATIVE_LOAD_TO_VIEW_DDR=1`、L2M=0 时 `balance<80`）；④ 全图必开 `--cache-dir`，SHA-256 相同 HBM 不重复上板 |
 | **切片先验与不无限循环** | 内层先在 L0/L1 切片验证过门禁再回填整图（L3）；外层每轮结束后必须汇报收益并征得用户同意才开 `R+1` 轮 |
@@ -275,7 +275,8 @@ python3 ~/.claude/skills/bpu-ako-ab/scripts/ako_unified_driver.py report \
 | `scripts/kb_config.py` | 全局共享知识库解析器与多端同步引擎：按 `CLI > AKO_RECIPE_KB > ~/.ako/config.json > OE-bucket > /workspace/ako_recipes_kb > ~/.ako/recipes_kb` 自动定位，支持本地镜像与 `ssh tar` 拉推同步 |
 | `scripts/build_kb_portal.py` | 共享知识库交互式 `hviz` 管理门户生成器（配合 `scripts/kb_portal_template.py`）：整合 Layer 1 已验证配方 + Layer 2 `knowledge_cards`，内嵌 YAML/SH/JSON/bc_patch（规避 `hviz` 452）、6 大视图与零后端变更闭环；`export-recipes` 自动触发重建 |
 | `scripts/export_recipes.py` | 零 Agent 确定性配方导出器：门禁准入校验（`accepted`）、写入 6 层 `topology_fingerprint` 与紧凑 KB `signature`、支持 `--merge` 增量建库、冻结 `_shared_runtime/` |
-| `scripts/repro_runner.py` | 零外部依赖复现执行器（打包至 `assets/_shared_runtime/`）：实现 G2 清单自检、G3 工具链指纹（exit 5）、G3.5 6 层拓扑与量化 Schema 防呆（exit 7）、G4 输出 SHA 强校验（exit 6）与 G5 覆盖重验回执 |
+| `scripts/repro_runner.py` | 零外部依赖复现执行器（打包至 `assets/_shared_runtime/`）：实现 G2 清单自检、G3 工具链指纹（exit 5）、G3.5 6 层拓扑与量化 Schema 防呆（exit 7）、G3.8 子进程 Post-Fold 锚点自检（exit 8）、G4 输出 SHA 强校验（exit 6）与 G5 覆盖重验回执 |
+| `scripts/post_fold/` | AKO v3.6 可选 Stage 3.5 Post-Fold IR 引擎：`post_fold_driver.py`（子进程隔离 CAPI 锚点暂停/恢复与恒等验证）、`pfir_ir_utils.py`（N-D Guillotine ROI 几何与三大负向守卫 `PfirGuardError`）、`pfir_passes.py`（零硬编码 `PF-M1`/`PF-P7A`/`PF-H1`）、`pfir_forensics.py`（反汇编 2ms 窗口 × IR 联合规划） |
 | `scripts/topology_fingerprint.py` | 零外部依赖 6 层 MLIR 拓扑与量化 Schema 指纹 + 紧凑 KB 结构签名提取器（区分权重/校准值变化 vs 结构/量化 Schema 漂移；冻结进 `_shared_runtime/`） |
 | `scripts/recipe_matcher.py` | 多模型配方知识库路由器与安全种子剪枝器：硬过滤 + 4 层漏斗 + 4 维加权相似度 + 确定性 Tie-Breaker + 静态剪枝未命中 Region / 强制重锁新模型 Baseline L2M |
 | `scripts/toolchain_probe.py` | Python / `hbdk4` 版本与核心二进制（`hbdk-opt`/`hbdk-lld`/`_mlir*.so`）确定性 `toolchain_digest` 探测器 |

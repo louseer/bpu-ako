@@ -2155,7 +2155,7 @@ def main() -> None:
         default=None,
         help="Output directory for self-contained recipes package (default: auto-resolved global KB when omitted or 'auto')",
     )
-    p_exp.add_argument("--tier", choices=("accepted", "e0", "e1", "all"), default="accepted")
+    p_exp.add_argument("--tier", choices=("accepted", "e0", "e0_pfir", "e1", "all"), default="accepted")
     p_exp.add_argument("--allow-mock", action="store_true", default=False)
     p_exp.add_argument("--bundle-source-bc", action="store_true", default=False)
     p_exp.add_argument("--bundle-ref-hbm", action="store_true", default=False)
@@ -2249,6 +2249,7 @@ def main() -> None:
             core_num=int(a.core_num),
             allow_shared_boards=bool(a.allow_shared_boards),
             enable_e1_stage=bool(a.enable_e1_stage),
+            enable_post_fold=bool(a.enable_post_fold),
             compile_jobs=int(a.jobs),
         )
         summary = DeepExploreRunner(config=cfg).run()
@@ -2273,6 +2274,7 @@ def main() -> None:
     p_deep.add_argument("--core-num", type=int, default=1)
     p_deep.add_argument("--allow-shared-boards", action="store_true", default=False)
     p_deep.add_argument("--enable-e1-stage", action="store_true", default=False)
+    p_deep.add_argument("--enable-post-fold", action="store_true", default=False, help="Opt-in Stage 3.5 Post-Fold IR tail exploration (isolated e0_pfir track)")
     p_deep.add_argument("--jobs", type=int, default=16)
     p_deep.add_argument("--out-html", default=None)
     p_deep.add_argument("--oe-bucket-dir", default=None)
@@ -2299,7 +2301,10 @@ def main() -> None:
     def _cmd_pkg_gaps(a: argparse.Namespace) -> None:
         import compiler_gap_packager as _cgp
 
-        _cgp.main(["--mac-waterfall", a.mac_waterfall, "--out-dir", a.out_dir, "--model-name", a.model_name])
+        argv_g = ["--mac-waterfall", a.mac_waterfall, "--out-dir", a.out_dir, "--model-name", a.model_name]
+        if a.deep_explore_summary:
+            argv_g.extend(["--deep-explore-summary", a.deep_explore_summary])
+        _cgp.main(argv_g)
 
     p_gap = sub.add_parser(
         "package-compiler-gaps",
@@ -2308,6 +2313,7 @@ def main() -> None:
     p_gap.add_argument("--mac-waterfall", required=True)
     p_gap.add_argument("--out-dir", required=True)
     p_gap.add_argument("--model-name", default="model")
+    p_gap.add_argument("--deep-explore-summary", default=None)
     p_gap.set_defaults(func=_cmd_pkg_gaps)
 
     args = ap.parse_args()

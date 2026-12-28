@@ -458,8 +458,8 @@ def extract_bc_profile(bc_path: str) -> Dict[str, Any]:
     if mock_doc is not None:
         inputs = [(str(x[0]), str(x[1])) for x in (mock_doc.get("inputs") or [])]
         outputs = [(str(x[0]), str(x[1])) for x in (mock_doc.get("outputs") or [])]
-        ops_ir = list(mock_doc.get("ops") or [])
-        fp, sig, raw_mods = build_fingerprint_and_signature_from_ops(inputs, outputs, ops_ir)
+        mock_ops: List[Dict[str, Any]] = list(mock_doc.get("ops") or [])
+        fp, sig, raw_mods = build_fingerprint_and_signature_from_ops(inputs, outputs, mock_ops)
         return {"fingerprint": fp, "signature": sig, "raw_mods": raw_mods}
 
     try:

@@ -33,11 +33,14 @@ import sys
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-if SCRIPT_DIR not in sys.path:
-    sys.path.insert(0, SCRIPT_DIR)
+POST_FOLD_DIR = os.path.join(SCRIPT_DIR, "post_fold")
+for _p in (SCRIPT_DIR, POST_FOLD_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import check_gates as cg  # noqa: E402
 import kb_config as _kb_config  # noqa: E402
+import pfir_ir_utils as pfir_u  # noqa: E402
 import toolchain_probe as tp  # noqa: E402
 import topology_fingerprint as tfp  # noqa: E402
 
@@ -57,6 +60,11 @@ HPC_RUNTIME_FILES = (
     "apply_full_recipe.py",
     "qat_bc_hpc_editor.py",
     "qat_bc_graph_passes.py",
+)
+PFIR_RUNTIME_FILES = (
+    "post_fold_driver.py",
+    "pfir_ir_utils.py",
+    "pfir_passes.py",
 )
 
 
@@ -260,6 +268,14 @@ def _stage_shared_runtime(
                 raise FileNotFoundError(f"Missing bpu-qat-bc-hpc-opt script: {src}")
             shutil.copy2(src, os.path.join(hpc_dst, fn))
 
+        pfir_dst = os.path.join(rt_root, "pfir")
+        os.makedirs(pfir_dst, exist_ok=True)
+        for fn in PFIR_RUNTIME_FILES:
+            src = os.path.join(POST_FOLD_DIR, fn)
+            if not os.path.isfile(src):
+                raise FileNotFoundError(f"Missing post_fold runtime script: {src}")
+            shutil.copy2(src, os.path.join(pfir_dst, fn))
+
     return _write_sha_manifest(rt_root, "RUNTIME_MANIFEST.sha256")
 
 
@@ -346,9 +362,11 @@ def _validate_manifest_acceptance(
     base_us_f = float(base_us)
     final_us_f = float(final_us)
 
-    # For E1, net gain vs E0 sealed winner (if provided) must also exceed 2*noise
+    # For E1 or E0_PFIR, net gain vs E0 sealed winner (if provided) must also exceed 2*noise
     compare_base_us = float(acc["e0_sealed_median_us"]) if (
-        tier_l == "e1" and isinstance(acc.get("e0_sealed_median_us"), (int, float)) and acc["e0_sealed_median_us"] > 0
+        tier_l in ("e1", "e0_pfir")
+        and isinstance(acc.get("e0_sealed_median_us"), (int, float))
+        and acc["e0_sealed_median_us"] > 0
     ) else base_us_f
     raw_gain_us = round(compare_base_us - final_us_f, 2)
     noise_us = float(acc.get("noise_us") or 0.0)
@@ -367,11 +385,11 @@ def _validate_manifest_acceptance(
         e0_diff_bytes = int(acc["e0_diff_bytes"])
 
     corr_problems: List[str] = []
-    if tier_l == "e0":
+    if tier_l in ("e0", "e0_pfir"):
         e0_ok = (e0_diff_bytes == 0) or bool(acc.get("e0_bitwise_all", False))
         if not e0_ok:
             corr_problems.append(
-                f"E0 requires e0_diff_bytes==0 or e0_bitwise_all=true (got e0_diff_bytes={e0_diff_bytes})"
+                f"{tier_l.upper()} requires e0_diff_bytes==0 or e0_bitwise_all=true (got e0_diff_bytes={e0_diff_bytes})"
             )
         if e0_diff_bytes is None and e0_ok:
             e0_diff_bytes = 0
@@ -381,7 +399,7 @@ def _validate_manifest_acceptance(
         if min_cos is None or min_cos < 0.999:
             corr_problems.append(f"E1 requires min_cos >= 0.999 across 3 seeds (got min_cos={min_cos})")
     else:
-        raise RuntimeError(f"Unsupported tier '{tier_l}' (expected 'e0' or 'e1').")
+        raise RuntimeError(f"Unsupported tier '{tier_l}' (expected 'e0', 'e0_pfir', or 'e1').")
 
     cpu_hbtl = acc.get("cpu_hbtl_ops", 0)
     if isinstance(cpu_hbtl, (int, float)) and int(cpu_hbtl) > 0:
@@ -403,7 +421,7 @@ def _validate_manifest_acceptance(
             "integrity": {"status": "PASS", "source": "manifest_receipt"},
             "corr": {
                 "status": "PASS",
-                "tier": "E0_BITWISE" if tier_l == "e0" else "E1_NEAR_EXACT",
+                "tier": "E0_BITWISE" if tier_l in ("e0", "e0_pfir") else "E1_NEAR_EXACT",
                 "e0_diff_bytes": e0_diff_bytes,
                 "min_cos": min_cos,
                 "max_abs": acc.get("max_abs"),
@@ -472,14 +490,24 @@ def _select_winner_and_gate(
     parsed_rows = [(name, p, cg.parse_result(p)) for name, p in rows]
     base_row = next((r for name, _, r in parsed_rows if name.endswith("_baseline")), parsed_rows[0][2])
 
-    # Choose candidate respecting strict E0 vs E1 trajectory isolation
+    # Choose candidate respecting strict E0 vs E0_PFIR vs E1 trajectory isolation
     cand_row: Optional[Dict[str, Any]] = None
     if tier == "e1":
         tier_rows = [(name, p, r) for name, p, r in parsed_rows if "_e1-" in name or name.endswith("_e1")]
         search_rows = tier_rows if tier_rows else parsed_rows
         preferred_suffixes: Tuple[str, ...] = ("_e1-final", "_e1-best", "_final", "_best")
+    elif tier == "e0_pfir":
+        tier_rows = [(name, p, r) for name, p, r in parsed_rows if "_pfir" in name]
+        if not tier_rows and not allow_unverified:
+            raise RuntimeError(f"Workspace {ws} has no *_pfir* trajectory row for tier=e0_pfir")
+        search_rows = tier_rows if tier_rows else parsed_rows
+        preferred_suffixes = ("_pfir-final", "_pfir-best", "_pfir")
     else:
-        tier_rows = [(name, p, r) for name, p, r in parsed_rows if "_e1-" not in name and not name.endswith("_e1")]
+        tier_rows = [
+            (name, p, r)
+            for name, p, r in parsed_rows
+            if "_e1-" not in name and not name.endswith("_e1") and "_pfir" not in name
+        ]
         search_rows = tier_rows if tier_rows else parsed_rows
         preferred_suffixes = ("_final", "_best")
 
@@ -499,7 +527,7 @@ def _select_winner_and_gate(
 
     reshuffle_row = next((r for name, _, r in reversed(parsed_rows) if "reshuffle" in name), None)
     integrity = cg.verify_integrity(ws)
-    require_e0 = (tier == "e0") and bool(plan.get("require_e0_bitwise", True))
+    require_e0 = (tier in ("e0", "e0_pfir")) and bool(plan.get("require_e0_bitwise", True))
     allow_e1 = tier == "e1"
     allow_iface = bool(plan.get("allow_iface_change", False))
 
@@ -539,6 +567,7 @@ def _load_solution_snapshot(
             "solution/qat_bc_equiv_spec.json",
             "solution/qat_bc_recipe.json",
             "solution/compile_opts.json",
+            "solution/pfir_spec.json",
             "solution/solution_meta.json",
             "solution/bc_patch.py",
         ]
@@ -876,6 +905,21 @@ def export_one_tier(
                 "allow_e1_linear_shaping",
             )
         )
+        stage3_pf_section: Optional[Dict[str, Any]] = None
+        if tier_l == "e0_pfir":
+            raw_pfir = json.loads(sol_files.get("solution/pfir_spec.json") or "{}")
+            norm_pfir = pfir_u.validate_pfir_spec(raw_pfir)
+            if not pfir_u.has_active_pfir_pass(norm_pfir) and not allow_unverified:
+                raise RuntimeError(f"tier=e0_pfir requires at least one active pass in solution/pfir_spec.json ({ws_abs})")
+            with open(os.path.join(asset_abs_dir, "pfir_spec.json"), "w", encoding="utf-8") as fh:
+                json.dump(norm_pfir, fh, indent=2, ensure_ascii=False)
+            stage3_pf_section = {
+                "enabled": True,
+                "spec_file": f"{asset_rel_dir}/pfir_spec.json",
+                "anchor_pass": norm_pfir["anchor_pass"],
+                "requires_exact_toolchain_anchor": True,
+            }
+
         pipeline_section = {
             "stage1_equiv": {
                 "enabled": stage1_enabled,
@@ -900,6 +944,8 @@ def export_one_tier(
             },
             "converted_snapshot_bc": snapshot_rel,
         }
+        if stage3_pf_section is not None:
+            pipeline_section["stage3_post_fold"] = stage3_pf_section
     else:
         for rel_src, dst_name in (
             ("solution/build.py", "build.py"),
@@ -1332,6 +1378,7 @@ def export_recipes(
         eff_e0_ref = e0_ref or _resolve_latest_e0_sealed_tag(ws_abs)
 
         want_e0 = tier_filter in ("accepted", "all", "e0")
+        want_e0_pfir = tier_filter in ("accepted", "all", "e0_pfir")
         want_e1 = tier_filter in ("accepted", "all", "e1")
 
         if want_e0:
@@ -1349,6 +1396,29 @@ def export_recipes(
                     oe_source_uri=oe_source_uri,
                 )
             )
+
+        if want_e0_pfir:
+            pfir_ref: Optional[str] = "ako-e0-pfir-sealed" if _git_ref_exists(ws_abs, "ako-e0-pfir-sealed") else None
+            has_pfir_sol = os.path.isfile(os.path.join(ws_abs, "solution", "pfir_spec.json"))
+            if pfir_ref or has_pfir_sol or tier_filter == "e0_pfir":
+                try:
+                    entries.append(
+                        export_one_tier(
+                            ws=ws_abs,
+                            tier="e0_pfir",
+                            out_dir=out_dir,
+                            git_ref=pfir_ref,
+                            allow_mock=allow_mock,
+                            allow_unverified=allow_unverified,
+                            bundle_source_bc=bundle_source_bc,
+                            bundle_ref_hbm=bundle_ref_hbm,
+                            bundle_converted_bc=bundle_converted_bc,
+                            oe_source_uri=oe_source_uri,
+                        )
+                    )
+                except RuntimeError:
+                    if tier_filter == "e0_pfir":
+                        raise
 
         if want_e1:
             e1_ws_target: Optional[str] = None
@@ -1595,6 +1665,22 @@ def register_recipe_from_manifest(
                 "allow_e1_linear_shaping",
             )
         )
+        stage3_pf_manifest: Optional[Dict[str, Any]] = None
+        raw_pfir_m = _load_dict_or_file(m.get("pfir_spec") or m.get("pfir_spec_file"), ws_abs)
+        if tier_l == "e0_pfir" or raw_pfir_m:
+            norm_pfir_m = pfir_u.validate_pfir_spec(raw_pfir_m)
+            if tier_l == "e0_pfir" and not pfir_u.has_active_pfir_pass(norm_pfir_m):
+                raise RuntimeError(f"Manifest tier=e0_pfir requires an active pass in pfir_spec ({model_id})")
+            if pfir_u.has_active_pfir_pass(norm_pfir_m):
+                with open(os.path.join(asset_abs_dir, "pfir_spec.json"), "w", encoding="utf-8") as fh:
+                    json.dump(norm_pfir_m, fh, indent=2, ensure_ascii=False)
+                stage3_pf_manifest = {
+                    "enabled": True,
+                    "spec_file": f"{asset_rel_dir}/pfir_spec.json",
+                    "anchor_pass": norm_pfir_m["anchor_pass"],
+                    "requires_exact_toolchain_anchor": True,
+                }
+
         pipeline_section: Dict[str, Any] = {
             "stage1_equiv": {
                 "enabled": stage1_enabled,
@@ -1613,6 +1699,8 @@ def register_recipe_from_manifest(
             },
             "converted_snapshot_bc": None,
         }
+        if stage3_pf_manifest is not None:
+            pipeline_section["stage3_post_fold"] = stage3_pf_manifest
 
         raw_contract = m.get("contract")
         contract_in: Dict[str, Any] = raw_contract if isinstance(raw_contract, dict) else {}
@@ -1870,7 +1958,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument(
         "--tier",
-        choices=("accepted", "e0", "e1", "all"),
+        choices=("accepted", "e0", "e0_pfir", "e1", "all"),
         default="accepted",
         help="Which tier(s) to export (default: accepted — enforces hard gate PASS & non-mock)",
     )

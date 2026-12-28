@@ -52,6 +52,32 @@ GAP_TEMPLATES: Dict[str, Dict[str, Any]] = {
             "保持 `E0 0-Byte Bit-Exact` 多核同步屏障语义一致。",
         ],
     },
+    "gap-b30-nested-compose-roi-dce": {
+        "slug": "b30-nested-compose-roi-dce",
+        "title": "HbdkFoldDdrComposeSubview Recursive Multi-Level Compose & Subview ROI Store DCE",
+        "cpp_anchors": [
+            "hbdk/lib/Dialect/HBDK/Transforms/HbdkFoldDdrComposeSubviewPass.cpp:121",
+        ],
+        "design_constraints": [
+            "递归穿透多层 DDR `hbdk.compose` 树与零偏移/局部偏移透明 `hbdk.subview` 包装，将下游所有 `hbdk.load` 真实消费的 N-D ROI 逆向投影到叶子 `hbdk.store` 分片；剪除零消费者死分片写入。",
+            "绝对保护任何非 `hbdk.load` 消费者（`hbdk.native_store`、`hbdk.barrier`、`hbdk.layer_group_end`、0-result `b30.check` 等），一旦缓冲区存在不透明逃逸立即跳过该树。",
+            "严禁开启 `alloc_l2m_only_for_specified=True`；将剪枝后的块对齐 Guillotine `Compose` 子树交由后续原生 `hbdk-promote-l2m` 自动提升至 L2M，确保 `E0 0-Byte Bit-Exact`。",
+        ],
+    },
+    "gap-b30-acu-chk-hetero-window": {
+        "slug": "b30-acu-chk-hetero-window",
+        "title": "B30 ACU Check Dependency Relaxation & VPU-TAE Heterogeneous Overlap Scheduling",
+        "cpp_anchors": [
+            "hbdk/lib/Dialect/B30/IR/B30MCInstr.cpp:733",
+            "hbdk/include/hbdk/Dialect/HBDK/Transforms/HbdkPostSchedStrategy.h:43",
+            "hbdk/lib/Dialect/B30/IR/B30VpuPerf.cpp:1887",
+        ],
+        "design_constraints": [
+            "缩小 ACU `CHK` / `SET` 屏障粒度：对零跨簇 SSA 数据依赖且 8 MiB L1M 物理块生命周期完全不相交的 `conv=0` VPU 簇与紧邻纯 `TAE` 簇，允许跨簇流水重叠执行，消除 VPU 主导悬崖区 `TAE 0-TOPS` 停顿。",
+            "严禁盲目重分配已搜索完成的 `allocated_info` L1M 字节偏移（防御 `+5,100.7 us` Bank 失配负向结果）与全图擦除 `layer_group_end`（防御 `+239.8 us` Load 端口争用）。",
+            "默认通过显式环境变量门控（Opt-In）启用，并保持 `E0 0-Byte Bit-Exact` 硬件输出逐字节一致。",
+        ],
+    },
 }
 
 
@@ -112,16 +138,57 @@ AKO v3.5r2 四账合一 `mac_efficiency_waterfall` 在模型 `{model_name}` 上�
     return slug, md
 
 
+def _extract_post_fold_gaps_from_deep_summary(
+    deep_explore_summary: Optional[Mapping[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Synthesize compiler-gap entries backed by Stage 3.5 Post-Fold on-board net gains."""
+    if not isinstance(deep_explore_summary, Mapping):
+        return []
+    pf_champ = deep_explore_summary.get("post_fold_champion")
+    if not isinstance(pf_champ, Mapping):
+        return []
+    pf_spec = pf_champ.get("pfir_spec") or {}
+    net_gain = pf_champ.get("net_gain_vs_pre_convert_us")
+    trial_id = pf_champ.get("trial_id")
+    med_us = pf_champ.get("median_us")
+    out: List[Dict[str, Any]] = []
+    if pf_spec.get("enable_recursive_compose_dce"):
+        out.append({
+            "gap_id": "gap-b30-nested-compose-roi-dce",
+            "severity": "HIGH",
+            "evidence": (
+                f"Stage 3.5 trial `{trial_id}` (`PF-M1` recursive nested DDR compose ROI DCE) "
+                f"achieved -{net_gain} us net on-board gain ({med_us} us, E0 0-Byte Bit-Exact)."
+            ),
+        })
+    if pf_spec.get("enable_l1m_disjoint_cluster_interleave") or pf_spec.get("enable_intra_lg_safe_cse_bypass"):
+        out.append({
+            "gap_id": "gap-b30-acu-chk-hetero-window",
+            "severity": "HIGH",
+            "evidence": (
+                f"Stage 3.5 trial `{trial_id}` (`PF-H1`/`PF-P7A` post-fold window optimization) "
+                f"achieved -{net_gain} us net on-board gain ({med_us} us, E0 0-Byte Bit-Exact)."
+            ),
+        })
+    return out
+
+
 def package_compiler_gaps(
     *,
     mac_waterfall: Mapping[str, Any],
     out_dir: str,
     model_name: str = "model",
     date_str: Optional[str] = None,
+    deep_explore_summary: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Emit `.harness/changes/<date>-<slug>/spec.md` drafts for all detected compiler gaps."""
     d_str = date_str or _dt.date.today().strftime("%Y%m%d")
     gaps = list(mac_waterfall.get("detected_compiler_gaps") or [])
+    existing_ids = {str(g.get("gap_id") or "") for g in gaps}
+    for pf_g in _extract_post_fold_gaps_from_deep_summary(deep_explore_summary):
+        if pf_g["gap_id"] not in existing_ids:
+            gaps.append(pf_g)
+            existing_ids.add(pf_g["gap_id"])
     os.makedirs(out_dir, exist_ok=True)
     emitted: List[Dict[str, Any]] = []
 
@@ -157,11 +224,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--mac-waterfall", required=True, help="Path to mac_waterfall_<label>.json")
     ap.add_argument("--out-dir", required=True, help="Output directory for .harness/changes/<date>-<slug>/spec.md")
     ap.add_argument("--model-name", default="model")
+    ap.add_argument("--deep-explore-summary", default=None, help="Optional deep_explore_summary.json to include Stage 3.5 Post-Fold compiler gaps")
     args = ap.parse_args(argv)
 
     with open(args.mac_waterfall, encoding="utf-8") as fh:
         wf = json.load(fh)
-    res = package_compiler_gaps(mac_waterfall=wf, out_dir=args.out_dir, model_name=args.model_name)
+    deep_sum = None
+    if args.deep_explore_summary and os.path.isfile(args.deep_explore_summary):
+        with open(args.deep_explore_summary, encoding="utf-8") as dfh:
+            deep_sum = json.load(dfh)
+    res = package_compiler_gaps(
+        mac_waterfall=wf,
+        out_dir=args.out_dir,
+        model_name=args.model_name,
+        deep_explore_summary=deep_sum,
+    )
     print(json.dumps(res, indent=2, ensure_ascii=False))
     return 0
 

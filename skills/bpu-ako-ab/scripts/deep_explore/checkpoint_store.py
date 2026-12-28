@@ -37,6 +37,7 @@ class TrialSpec:
     hpc_recipe: Dict[str, Any]
     compile_opts: Dict[str, Any]
     description: str = ""
+    pfir_spec: Optional[Dict[str, Any]] = None
 
 
 class CheckpointStore:
@@ -140,6 +141,8 @@ class CheckpointStore:
         cols = {str(r[1]) for r in cur.execute("PRAGMA table_info(deep_trials);").fetchall()}
         if "error_msg" not in cols:
             cur.execute("ALTER TABLE deep_trials ADD COLUMN error_msg TEXT;")
+        if "pfir_spec_json" not in cols:
+            cur.execute("ALTER TABLE deep_trials ADD COLUMN pfir_spec_json TEXT;")
         cur.execute(
             """
             CREATE TABLE IF NOT EXISTS deep_ablation (
@@ -248,6 +251,7 @@ class CheckpointStore:
                 "equiv_spec": dict(spec.equiv_spec),
                 "hpc_recipe": dict(spec.hpc_recipe),
                 "compile_opts": dict(spec.compile_opts),
+                "pfir_spec": dict(spec.pfir_spec) if isinstance(spec.pfir_spec, dict) else None,
                 "paired_recheck": bool(prev.get("paired_recheck")) or bool(paired_recheck),
                 "updated_at": now,
             }
@@ -257,15 +261,16 @@ class CheckpointStore:
             self._flush_json()
             return
         wf_s = json.dumps(waterfall_factors) if waterfall_factors is not None else None
+        pfir_s = json.dumps(spec.pfir_spec, sort_keys=True) if isinstance(spec.pfir_spec, dict) else None
         self._conn.execute(
             """
             INSERT INTO deep_trials (
                 trial_id, stage, family, tier, parent_trial_id, status, description,
-                equiv_spec_json, hpc_recipe_json, compile_opts_json,
+                equiv_spec_json, hpc_recipe_json, compile_opts_json, pfir_spec_json,
                 hbm_path, hbm_sha256, tmp7_cycles, off_l1_bytes, sync_op_count, critical_bubble_cycles,
                 board_ip, board_median_us, board_noise_us, diff_bytes, min_cos, ddr_ratio,
                 mac_util_pct, paired_recheck, waterfall_json, error_msg, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(trial_id) DO UPDATE SET
                 stage=excluded.stage,
                 family=excluded.family,
@@ -276,6 +281,7 @@ class CheckpointStore:
                 equiv_spec_json=excluded.equiv_spec_json,
                 hpc_recipe_json=excluded.hpc_recipe_json,
                 compile_opts_json=excluded.compile_opts_json,
+                pfir_spec_json=excluded.pfir_spec_json,
                 hbm_path=COALESCE(excluded.hbm_path, deep_trials.hbm_path),
                 hbm_sha256=COALESCE(excluded.hbm_sha256, deep_trials.hbm_sha256),
                 tmp7_cycles=COALESCE(excluded.tmp7_cycles, deep_trials.tmp7_cycles),
@@ -299,6 +305,7 @@ class CheckpointStore:
                 json.dumps(spec.equiv_spec, sort_keys=True),
                 json.dumps(spec.hpc_recipe, sort_keys=True),
                 json.dumps(spec.compile_opts, sort_keys=True),
+                pfir_s,
                 hbm_path, hbm_sha256, tmp7_cycles, off_l1_bytes, sync_op_count, critical_bubble_cycles,
                 board_ip, board_median_us, board_noise_us, diff_bytes, min_cos, ddr_ratio,
                 mac_util_pct, 1 if paired_recheck else 0, wf_s, error_msg, now,
@@ -340,6 +347,8 @@ class CheckpointStore:
         d["equiv_spec"] = json.loads(d.pop("equiv_spec_json"))
         d["hpc_recipe"] = json.loads(d.pop("hpc_recipe_json"))
         d["compile_opts"] = json.loads(d.pop("compile_opts_json"))
+        pfir_raw = d.pop("pfir_spec_json", None)
+        d["pfir_spec"] = json.loads(pfir_raw) if pfir_raw else None
         wf_raw = d.pop("waterfall_json", None)
         d["waterfall_factors"] = json.loads(wf_raw) if wf_raw else None
         d["paired_recheck"] = bool(d.get("paired_recheck"))

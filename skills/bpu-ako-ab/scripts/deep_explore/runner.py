@@ -25,10 +25,15 @@ import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 SCRIPT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if SCRIPT_DIR not in sys.path:
-    sys.path.insert(0, SCRIPT_DIR)
+POST_FOLD_DIR = os.path.join(SCRIPT_DIR, "post_fold")
+for _p in (SCRIPT_DIR, POST_FOLD_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import compiler_presets as cp  # noqa: E402
+import pfir_forensics as pf_for  # noqa: E402
+import pfir_ir_utils as pfir_u  # noqa: E402
+import post_fold_driver as pf_drv  # noqa: E402
 from deep_explore.backends import (  # noqa: E402
     BaseBoardEvalBackend,
     CompileArtifact,
@@ -42,6 +47,7 @@ from deep_explore.policy_engine import (  # noqa: E402
     WaterfallUCB1Bandit,
     build_loo_ablation_specs,
     build_orthogonal_crossover_spec,
+    build_pfir_loo_ablation_specs,
     filter_candidates_l1_pareto,
     write_l2_negative_draft_yaml,
 )
@@ -70,6 +76,7 @@ CANONICAL_EQUIV_SPEC_KEYS: Set[str] = {
     "enable_layernorm_pre_transpose",
     "enable_concat_flatten",
     "enable_zero_keepalive_reassoc",
+    "enable_warp_batch_fusion",
     "enable_f16_mul_roundtrip_elim",
     "enable_token_2d_balance",
     "enable_channel_pad_align",
@@ -107,6 +114,7 @@ class DeepExploreConfig:
     core_num: int = 1
     allow_shared_boards: bool = False
     enable_e1_stage: bool = False
+    enable_post_fold: bool = False
     compile_jobs: int = 16
     rebaseline_on_board_loss: bool = True
 
@@ -256,6 +264,7 @@ class DeepExploreRunner:
         return row
 
     def _spec_from_row(self, row: Mapping[str, Any]) -> TrialSpec:
+        raw_pf = row.get("pfir_spec")
         return TrialSpec(
             trial_id=str(row["trial_id"]),
             stage=str(row["stage"]),
@@ -266,12 +275,13 @@ class DeepExploreRunner:
             hpc_recipe=dict(row["hpc_recipe"]),
             compile_opts=dict(row["compile_opts"]),
             description=str(row.get("description") or ""),
+            pfir_spec=dict(raw_pf) if isinstance(raw_pf, Mapping) else None,
         )
 
     def _passes_accuracy_gate(self, tier: str, diff_bytes: Optional[int], min_cos: Optional[float]) -> bool:
         if diff_bytes is None or min_cos is None:
             return False
-        if tier.strip().upper() == "E0":
+        if tier.strip().upper() in ("E0", "E0_PFIR"):
             return int(diff_bytes) == 0
         return float(min_cos) >= E1_MIN_COS_GATE
 
@@ -662,11 +672,165 @@ class DeepExploreRunner:
                 and float(r["board_median_us"]) <= champ_us + 0.5 * champ_noise
             ):
                 self.store.set_state("champion_trial_id", loo_spec.trial_id)
+        self.store.set_state("stage3_pre_convert_champion", str(self._champion_row()["trial_id"]))
+
+    def _locate_latest_timeline_docs(self) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        dec_cands = sorted(glob.glob(os.path.join(self.ws, "build", "*", "decoded", "*", "*.json")))
+        occ_cands = sorted(
+            glob.glob(os.path.join(self.ws, "build", "*", "occ*.json"))
+            + glob.glob(os.path.join(self.state_dir, "occ*.json"))
+        )
+        dec_doc = _read_json_if_exists(dec_cands[-1]) if dec_cands else None
+        occ_doc = _read_json_if_exists(occ_cands[-1]) if occ_cands else None
+        return (dec_doc or None), (occ_doc or None)
+
+    def _prepare_stage3p5_snapshot(self, pre_champ: Mapping[str, Any]) -> Tuple[bool, Optional[str], Optional[str]]:
+        """Run Gate G3.8 + identity replay check when running on a live `hbdk4` workspace."""
+        if not isinstance(self.compile_backend, WorkspaceLocalCompileBackend):
+            return True, None, None
+        champ_id = str(pre_champ["trial_id"])
+        conv_bc = os.path.join(self.ws, "build", f"deep_{champ_id}", "model_convert.bc")
+        ref_hbm = str(pre_champ.get("hbm_path") or "")
+        if not os.path.isfile(conv_bc) or not os.path.isfile(ref_hbm):
+            return False, None, "missing_champion_convert_bc_or_hbm"
+
+        plan_doc = _read_json_if_exists(os.path.join(self.ws, "plan.json"))
+        march = str(plan_doc.get("march_perf") or "nash-p")
+        proc_sc = pf_drv.run_isolated_subcommand(["self-check", "--march", march])
+        if proc_sc.returncode != 0:
+            return False, None, f"anchor_self_check_failed(rc={proc_sc.returncode})"
+
+        opts = pre_champ.get("compile_opts") or {}
+        snap_bc = os.path.join(self.state_dir, "stage3p5_post_fold_snapshot.bc")
+        id_hbm = os.path.join(self.state_dir, "stage3p5_identity_check.hbm")
+        common = [
+            "--march", march,
+            "--opt", str(int(opts.get("opt", 2))),
+            "--balance", str(int(opts.get("balance", 100))),
+            "--jobs", str(int(self.cfg.compile_jobs)),
+            "--enable-hpc" if opts.get("enable_hpc") is not False else "--disable-hpc",
+            "--no-debug" if opts.get("debug") is False else "--debug",
+        ]
+        if opts.get("max_layer_group_size") is not None:
+            common.extend(["--max-lg-size", str(int(opts["max_layer_group_size"]))])
+        if opts.get("max_l2m_size") is not None:
+            common.extend(["--max-l2m-bytes", str(int(opts["max_l2m_size"]))])
+        elif opts.get("max_l2m_mb") is not None:
+            common.extend(["--max-l2m-bytes", str(int(float(opts["max_l2m_mb"]) * 1024 * 1024))])
+
+        proc_sn = pf_drv.run_isolated_subcommand(["snapshot", "--in-bc", conv_bc, "--out-bc", snap_bc, *common])
+        if proc_sn.returncode != 0 or not os.path.isfile(snap_bc):
+            return False, None, f"snapshot_failed(rc={proc_sn.returncode})"
+        proc_rs = pf_drv.run_isolated_subcommand(["resume", "--in-bc", snap_bc, "--out-hbm", id_hbm, *common])
+        if proc_rs.returncode != 0 or not os.path.isfile(id_hbm):
+            return False, None, f"identity_resume_failed(rc={proc_rs.returncode})"
+        proc_id = pf_drv.run_isolated_subcommand(["identity-verify", "--ref-hbm", ref_hbm, "--cand-hbm", id_hbm])
+        id_rep = json.loads(proc_id.stdout) if proc_id.stdout.strip().startswith("{") else {}
+        if proc_id.returncode != 0 or not id_rep.get("ok"):
+            return False, None, "identity_replay_mismatch"
+        return True, snap_bc, None
+
+    def _run_stage3p5_post_fold_tail(self) -> None:
+        if not self.cfg.enable_post_fold or self._budget_exhausted():
+            return
+        pre_champ_id = str(self.store.get_state("stage3_pre_convert_champion", "") or self._champion_row()["trial_id"])
+        pre_champ = self.store.get_trial(pre_champ_id) or self._champion_row()
+        if str(pre_champ.get("tier") or "E0").strip().upper() != "E0":
+            return
+
+        ok_prep, snap_bc, skip_reason = self._prepare_stage3p5_snapshot(pre_champ)
+        if not ok_prep:
+            self.store.set_state("stage3p5_skip_reason", skip_reason or "prep_failed")
+            return
+
+        dec_doc, occ_doc = self._locate_latest_timeline_docs()
+        ir_override = _read_json_if_exists(os.path.join(self.state_dir, "pfir_ir_scan.json")) or None
+        plan_doc = _read_json_if_exists(os.path.join(self.ws, "plan.json"))
+        freq_ghz = float(plan_doc.get("clock_ghz") or 1.375)
+
+        forensics = pf_for.run_forensics(
+            post_fold_bc=snap_bc,
+            decoded_doc=dec_doc,
+            occ_doc=occ_doc,
+            ir_scan_override=ir_override,
+            freq_ghz=freq_ghz,
+        )
+        with open(os.path.join(self.state_dir, "pfir_forensics_report.json"), "w", encoding="utf-8") as fh:
+            json.dump(forensics, fh, indent=2, ensure_ascii=False)
+
+        arms = list(forensics.get("candidate_arms") or [])
+        if not arms:
+            self.store.set_state("stage3p5_skip_reason", "no_matching_post_fold_opportunities")
+            return
+
+        pf_specs: List[TrialSpec] = []
+        for arm in arms:
+            norm_pfir = pfir_u.validate_pfir_spec(arm["pfir_spec"])
+            pf_specs.append(
+                TrialSpec(
+                    trial_id=str(arm["arm_id"]),
+                    stage="STAGE_3P5_POST_FOLD_TAIL",
+                    family=str(arm["family"]),
+                    tier="E0_PFIR",
+                    parent_trial_id=str(pre_champ["trial_id"]),
+                    equiv_spec=copy.deepcopy(pre_champ["equiv_spec"]),
+                    hpc_recipe=copy.deepcopy(pre_champ["hpc_recipe"]),
+                    compile_opts=copy.deepcopy(pre_champ["compile_opts"]),
+                    description=str(arm.get("description") or ""),
+                    pfir_spec=norm_pfir,
+                )
+            )
+        self._evaluate_wave(pf_specs)
+
+        # Sequential Post-Fold LOO ablation if a multi-pass combo won Stage 3.5
+        tested_pf_knobs: Set[str] = set()
+        pf_step = 0
+        while not self._budget_exhausted():
+            champ = self._champion_row()
+            if str(champ.get("tier") or "").upper() != "E0_PFIR":
+                break
+            cands = [
+                (k, sp) for k, sp in build_pfir_loo_ablation_specs(champion=champ, prefix=f"S3P5_LOO_{pf_step + 1:02d}")
+                if k not in tested_pf_knobs
+            ]
+            if not cands:
+                break
+            knob, loo_spec = cands[0]
+            tested_pf_knobs.add(knob)
+            pf_step += 1
+            self._evaluate_wave([loo_spec])
+            r = self.store.get_trial(loo_spec.trial_id)
+            if not r:
+                continue
+            champ_us = float(champ["board_median_us"])
+            champ_noise = float(champ["board_noise_us"] or 1.0)
+            if r["status"] == "NOOP_DEDUP" and r.get("hbm_sha256") == champ.get("hbm_sha256"):
+                self.store.record_ablation(f"abl_{loo_spec.trial_id}", str(champ["trial_id"]), f"pfir:{knob}", 0.0, False)
+                self._promote_pruned_champion_from_noop(loo_spec, champ)
+                continue
+            if r.get("board_median_us") is None:
+                continue
+            delta_us = float(r["board_median_us"]) - champ_us
+            kept = delta_us > champ_noise
+            self.store.record_ablation(f"abl_{loo_spec.trial_id}", str(champ["trial_id"]), f"pfir:{knob}", delta_us, kept)
+            if (
+                not kept
+                and self._passes_accuracy_gate(r["tier"], r.get("diff_bytes"), r.get("min_cos"))
+                and float(r["board_median_us"]) <= champ_us + 0.5 * champ_noise
+            ):
+                self.store.set_state("champion_trial_id", loo_spec.trial_id)
+
+        final_champ = self._champion_row()
+        if str(final_champ.get("tier") or "").upper() == "E0_PFIR" and final_champ.get("pfir_spec"):
+            self.store.set_state("stage3p5_post_fold_champion", str(final_champ["trial_id"]))
+            with open(os.path.join(self.state_dir, "stage3p5_winner_pfir_spec.json"), "w", encoding="utf-8") as fh:
+                json.dump(final_champ["pfir_spec"], fh, indent=2, ensure_ascii=False)
 
     def _run_stage4_e1_opt(self) -> None:
         if not self.cfg.enable_e1_stage or self._budget_exhausted():
             return
-        champ = self._champion_row()
+        pre_id = str(self.store.get_state("stage3_pre_convert_champion", "") or "")
+        champ = (self.store.get_trial(pre_id) if pre_id else None) or self._champion_row()
         merged_e1, _ = cp.resolve_pairwise_env_mutexes(
             {**(champ["compile_opts"].get("explicit_env") or {}), **cp.B_E1_SAFE_SDPA},
             core_num=self.cfg.core_num,
@@ -697,10 +861,15 @@ class DeepExploreRunner:
             self._run_stage1b_preset_grid()
             self._run_stage2_ucb1_microarch()
             self._run_stage3_crossover_and_loo()
+            self._run_stage3p5_post_fold_tail()
             self._run_stage4_e1_opt()
 
             champ = self._champion_row()
             base = self.store.get_trial("BASE") or champ
+            pre_id = str(self.store.get_state("stage3_pre_convert_champion", "") or "")
+            pre_champ = (self.store.get_trial(pre_id) if pre_id else None) or champ
+            pf_id = str(self.store.get_state("stage3p5_post_fold_champion", "") or "")
+            pf_champ = self.store.get_trial(pf_id) if pf_id else None
             trials = self.store.list_trials()
             summary = {
                 "schema_version": "ako-deep-explore-v1",
@@ -712,6 +881,30 @@ class DeepExploreRunner:
                     "median_us": base["board_median_us"],
                     "mac_util_pct": base["mac_util_pct"],
                 },
+                "pre_convert_champion": {
+                    "trial_id": pre_champ["trial_id"],
+                    "stage": pre_champ["stage"],
+                    "tier": pre_champ["tier"],
+                    "median_us": pre_champ["board_median_us"],
+                    "mac_util_pct": pre_champ["mac_util_pct"],
+                    "equiv_spec": pre_champ["equiv_spec"],
+                    "compile_opts": pre_champ["compile_opts"],
+                },
+                "post_fold_champion": (
+                    {
+                        "trial_id": pf_champ["trial_id"],
+                        "stage": pf_champ["stage"],
+                        "tier": pf_champ["tier"],
+                        "median_us": pf_champ["board_median_us"],
+                        "mac_util_pct": pf_champ["mac_util_pct"],
+                        "pfir_spec": pf_champ.get("pfir_spec"),
+                        "net_gain_vs_pre_convert_us": round(
+                            float(pre_champ["board_median_us"]) - float(pf_champ["board_median_us"]), 3
+                        ),
+                    }
+                    if pf_champ
+                    else None
+                ),
                 "champion": {
                     "trial_id": champ["trial_id"],
                     "stage": champ["stage"],
@@ -721,6 +914,7 @@ class DeepExploreRunner:
                     "speedup": round(float(base["board_median_us"]) / max(float(champ["board_median_us"]), 1e-6), 4),
                     "equiv_spec": champ["equiv_spec"],
                     "compile_opts": champ["compile_opts"],
+                    "pfir_spec": champ.get("pfir_spec"),
                 },
                 "trials": trials,
                 "ablations": self.store.list_ablations(),
@@ -746,6 +940,7 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--core-num", type=int, default=1)
     ap.add_argument("--allow-shared-boards", action="store_true", default=False)
     ap.add_argument("--enable-e1-stage", action="store_true", default=False)
+    ap.add_argument("--enable-post-fold", action="store_true", default=False, help="Opt-in Stage 3.5 Post-Fold IR tail exploration (isolated e0_pfir track)")
     ap.add_argument("--no-rebaseline-on-board-loss", action="store_true", default=False)
     ap.add_argument("--jobs", type=int, default=16)
     ap.add_argument("--out-html", default=None, help="Optional output path for interactive Deep-Explore HTML report")
@@ -761,6 +956,7 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
         core_num=args.core_num,
         allow_shared_boards=bool(args.allow_shared_boards),
         enable_e1_stage=bool(args.enable_e1_stage),
+        enable_post_fold=bool(args.enable_post_fold),
         compile_jobs=args.jobs,
         rebaseline_on_board_loss=not bool(args.no_rebaseline_on_board_loss),
     )

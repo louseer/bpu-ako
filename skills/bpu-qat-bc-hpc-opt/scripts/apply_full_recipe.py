@@ -411,7 +411,12 @@ def cmd_apply(args: argparse.Namespace) -> None:
     )
 
     # 5. Optional compile (with top-level max_layer_group_size + load-aware jobs + HBM size check)
-    if args.out_hbm:
+    stop_before_compile = bool(getattr(args, "stop_before_compile", False))
+    if stop_before_compile and not args.out_conv:
+        raise ValueError("--stop-before-compile requires --out-conv so aligned converted .bc is persisted")
+    report["stopped_before_compile"] = stop_before_compile
+
+    if args.out_hbm and not stop_before_compile:
         os.makedirs(os.path.dirname(os.path.abspath(args.out_hbm)), exist_ok=True)
         eff_jobs = _adaptive_compile_jobs(args.jobs)
         eff_debug = _resolve_compile_debug_flag(getattr(args, "debug", None), args.ref_hbm)
@@ -455,7 +460,8 @@ def cmd_apply(args: argparse.Namespace) -> None:
         if args.cache_dir:
             eff_cache_dir = os.path.abspath(args.cache_dir)
             if eff_cache_dir.startswith("/horizon-bucket/"):
-                import hashlib, tempfile
+                import hashlib
+                import tempfile
                 h_tag = hashlib.sha256(eff_cache_dir.encode()).hexdigest()[:10]
                 eff_cache_dir = os.path.join(tempfile.gettempdir(), f"hbdk_cache_{os.getuid()}_{h_tag}")
             lg_tag = f"lg{args.max_layer_group_size}" if args.max_layer_group_size is not None else "lgdef"
@@ -522,7 +528,8 @@ def cmd_apply(args: argparse.Namespace) -> None:
                 os.makedirs(eff_cache_dir, exist_ok=True)
             ckw["cache_mode"] = "enable"
             ckw["cache_path"] = eff_cache_dir
-        import shutil as _shutil, tempfile as _tempfile
+        import shutil as _shutil
+        import tempfile as _tempfile
         prev_cwd = os.getcwd()
         compile_log_path = os.path.splitext(os.path.abspath(args.out_hbm))[0] + "_compile.log"
         with _tempfile.TemporaryDirectory(prefix="hbdk_scratch_") as scratch_dir:
@@ -966,6 +973,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_app.add_argument("--out-hbm", default=None, help="Optional compiled .hbm path")
     sp_app.add_argument("--skip-regions", default=None, help="Comma-separated region names to skip for Leave-One-Out marginal ablation")
     sp_app.add_argument("--mac-shaped-prefixes", default=None, help="Optional mac_shaped_prefixes.json from E-TOKEN-2D-BALANCE (R-06)")
+    sp_app.add_argument("--stop-before-compile", action="store_true", default=False, help="Stop right after HpcContext + convert() + ref IO alignment + 0-hbtl check (persists --out-conv without running hbdk4.compile)")
     sp_app.add_argument("--out-report", default=None, help="Optional integration JSON report")
     _add_common_compile_args(sp_app)
     sp_app.set_defaults(func=cmd_apply)

@@ -234,6 +234,46 @@ def build_loo_ablation_specs(
     return out
 
 
+def build_pfir_loo_ablation_specs(
+    *,
+    champion: Mapping[str, Any],
+    prefix: str = "S3P5_LOO",
+) -> List[Tuple[str, TrialSpec]]:
+    """Build Leave-One-Out ablation specs for multi-pass Stage 3.5 `pfir_spec` winners."""
+    raw_pfir = champion.get("pfir_spec")
+    if not isinstance(raw_pfir, Mapping):
+        return []
+    pf_keys = [
+        k
+        for k in (
+            "enable_recursive_compose_dce",
+            "enable_intra_lg_safe_cse_bypass",
+            "enable_l1m_disjoint_cluster_interleave",
+        )
+        if bool(raw_pfir.get(k))
+    ]
+    if len(pf_keys) <= 1:
+        return []
+    out: List[Tuple[str, TrialSpec]] = []
+    for idx, knob in enumerate(pf_keys, start=1):
+        new_pfir = dict(raw_pfir)
+        new_pfir[knob] = False
+        spec = TrialSpec(
+            trial_id=f"{prefix}_{idx:02d}_drop_{knob.replace('enable_', '')[:22]}",
+            stage="STAGE_3P5_POST_FOLD_TAIL",
+            family="pfir_loo_ablation",
+            tier="E0_PFIR",
+            parent_trial_id=str(champion["trial_id"]),
+            equiv_spec=copy.deepcopy(champion["equiv_spec"]),
+            hpc_recipe=copy.deepcopy(champion["hpc_recipe"]),
+            compile_opts=copy.deepcopy(champion["compile_opts"]),
+            description=f"Stage 3.5 Post-Fold LOO dropping {knob}",
+            pfir_spec=new_pfir,
+        )
+        out.append((knob, spec))
+    return out
+
+
 def write_l2_negative_draft_yaml(
     *,
     out_dir: str,
