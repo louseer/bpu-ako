@@ -33,6 +33,10 @@ if SCRIPT_DIR not in sys.path:
 
 TAE_GAP_MIN_US = 30.0
 TAE_GAP_CLUSTER_DIST_US = 200.0
+TAE_CLIFF_MIN_IDLE_US = 220.0
+TAE_CLIFF_SINGLE_GAP_US = 180.0
+WARP_FRAG_LAUNCH_TRIGGER = 48
+WARP2D_KERNEL_TRIGGER_US = 800.0
 L1M_LOW_WATERMARK_MB = 5.5
 L1M_CAP_MB = 8.0
 AAE_SKEW_TRIGGER_RATIO = 2.0
@@ -101,25 +105,67 @@ def _subtract_intervals(
     return out
 
 
-def _extract_exposed_and_aae_from_decoded(decoded_doc: Dict[str, Any]) -> Tuple[Dict[str, float], Dict[str, float], float, float]:
+def _extract_timeline_events(
+    decoded_doc: Optional[Dict[str, Any]],
+    occ_doc: Optional[Dict[str, Any]] = None,
+) -> Tuple[List[Tuple[str, str, float, float]], str]:
+    """Extract `(norm_unit, raw_unit, start_us, end_us)` intervals from `decoded_doc["details"][0]`,
+    seamlessly falling back to `occ_doc["events"]` (1:1 ACU `--enable-log` disassembly) when
+    deployment HBMs are compiled with `debug=False` (`details[0] == []`)."""
+    details = (decoded_doc or {}).get("details") or []
+    if details and isinstance(details[0], list) and len(details[0]) > 0:
+        out: List[Tuple[str, str, float, float]] = []
+        for r in details[0]:
+            a = r.get("start_time (us)", r.get("start_time"))
+            w = r.get("working_time (us)", r.get("working_time"))
+            if a is None or w is None:
+                continue
+            s, e = float(a), float(a) + float(w)
+            if e <= s:
+                continue
+            raw_u = str(r.get("inst_type") or "").strip()
+            norm_u = _UNIT_NORM.get(raw_u.upper(), raw_u.upper())
+            out.append((norm_u, raw_u, s, e))
+        if out:
+            return out, "decoded_details"
+
+    occ_events = (occ_doc or {}).get("events") or []
+    occ_units = (occ_doc or {}).get("units") or []
+    if isinstance(occ_events, list) and len(occ_events) > 0:
+        out_occ: List[Tuple[str, str, float, float]] = []
+        for item in occ_events:
+            if not isinstance(item, (list, tuple)) or len(item) < 4:
+                continue
+            u_idx = item[0]
+            raw_u = (
+                str(occ_units[u_idx])
+                if isinstance(u_idx, int) and 0 <= u_idx < len(occ_units)
+                else str(u_idx)
+            ).strip()
+            s, e = float(item[2]), float(item[3])
+            if e <= s:
+                continue
+            norm_u = _UNIT_NORM.get(raw_u.upper(), raw_u.upper())
+            out_occ.append((norm_u, raw_u, s, e))
+        if out_occ:
+            return out_occ, "occ_acu_events"
+
+    return [], "none"
+
+
+def _extract_exposed_and_aae_from_decoded(
+    decoded_doc: Dict[str, Any],
+    occ_doc: Optional[Dict[str, Any]] = None,
+) -> Tuple[Dict[str, float], Dict[str, float], float, float]:
     """Fallback calculation of `exposed_us` (`unit \\ TAE`) and 6-core AAE skew directly from
-    decoded hwperf JSON when older `prof_summary.json` files lack v3.4 fields."""
-    details = decoded_doc.get("details") or []
-    if not details or not isinstance(details[0], list):
+    decoded hwperf JSON or `debug=False` ACU `occ.json` events."""
+    ev_rows, _ = _extract_timeline_events(decoded_doc, occ_doc=occ_doc)
+    if not ev_rows:
         return {}, {}, 0.0, 0.0
     unit_ivs: Dict[str, List[Tuple[float, float]]] = {}
     aae_sub_ivs: Dict[str, List[Tuple[float, float]]] = {}
-    for r in details[0]:
-        a = r.get("start_time (us)", r.get("start_time"))
-        w = r.get("working_time (us)", r.get("working_time"))
-        if a is None or w is None:
-            continue
-        s, e = float(a), float(a) + float(w)
-        if e <= s:
-            continue
-        raw_u = str(r.get("inst_type") or "").strip()
-        u = _UNIT_NORM.get(raw_u.upper(), raw_u.upper())
-        unit_ivs.setdefault(u, []).append((s, e))
+    for norm_u, raw_u, s, e in ev_rows:
+        unit_ivs.setdefault(norm_u, []).append((s, e))
         m = _AAE_SUB_RE.match(raw_u)
         if m:
             aae_sub_ivs.setdefault(f"AAE{m.group(1)}", []).append((s, e))
@@ -156,33 +202,30 @@ def _read_json(path: Optional[str]) -> Dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def _find_tae_gap_clusters(decoded_doc: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Scan core 0 decoded hwperf JSON for TAE idle gaps >= 30 us, cluster within < 200 us,
-    and score each cluster by `idle_us * concurrent_non_tae_busy_ratio`."""
-    details = decoded_doc.get("details") or []
-    if not details or not isinstance(details[0], list):
+def _find_tae_gap_clusters(
+    decoded_doc: Dict[str, Any],
+    occ_doc: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """Scan core 0 decoded hwperf JSON (or `occ_doc["events"]` when `debug=False`) for TAE idle
+    gaps >= 30 us, cluster within < 200 us, and score each cluster WITHOUT penalizing severe
+    `0-TOPS` scheduling cliffs where tile barriers stall non-TAE units as well."""
+    ev_rows, ev_source = _extract_timeline_events(decoded_doc, occ_doc=occ_doc)
+    if not ev_rows:
         return []
-    rows = details[0]
     tae_ivs: List[Tuple[float, float]] = []
     other_ivs: List[Tuple[float, float]] = []
     other_by_unit: Dict[str, List[Tuple[float, float]]] = {}
+    launches_by_unit: Dict[str, List[float]] = {}
     max_end = 0.0
-    for r in rows:
-        a = r.get("start_time (us)", r.get("start_time"))
-        w = r.get("working_time (us)", r.get("working_time"))
-        if a is None or w is None:
-            continue
-        s, e = float(a), float(a) + float(w)
-        if e <= s:
-            continue
+    for norm_u, _, s, e in ev_rows:
         if e > max_end:
             max_end = e
-        u = str(r.get("inst_type") or "").upper()
-        if u == "TAE":
+        if norm_u == "TAE":
             tae_ivs.append((s, e))
         else:
             other_ivs.append((s, e))
-            other_by_unit.setdefault(u, []).append((s, e))
+            other_by_unit.setdefault(norm_u, []).append((s, e))
+            launches_by_unit.setdefault(norm_u, []).append(s)
     if max_end <= 0.0:
         return []
 
@@ -209,24 +252,48 @@ def _find_tae_gap_clusters(decoded_doc: Dict[str, Any]) -> List[Dict[str, Any]]:
     ranked: List[Dict[str, Any]] = []
     for cl in clusters:
         c_lo, c_hi = cl[0][0], cl[-1][1]
+        win_span = max(c_hi - c_lo, 1e-6)
         idle_us = sum(e - s for s, e in cl)
+        max_single_gap = max(e - s for s, e in cl)
         conc_us = _overlap_len(other_ivs, c_lo, c_hi)
         unit_shares = {
             u: round(_overlap_len(ivs, c_lo, c_hi), 2)
             for u, ivs in other_by_unit.items()
         }
         dom_unit = max(unit_shares.items(), key=lambda kv: kv[1])[0] if unit_shares else "IDLE"
-        score = idle_us * max(0.1, conc_us / max(c_hi - c_lo, 1e-6))
+        aae_launches = sum(1 for st in launches_by_unit.get("AAE", []) if c_lo <= st < c_hi)
+        vpu_launches = sum(1 for st in launches_by_unit.get("VPU", []) if c_lo <= st < c_hi)
+        trans_launches = sum(1 for st in launches_by_unit.get("TRANS", []) if c_lo <= st < c_hi)
+
+        # Preserve direct wall-clock stall weight on 0-TOPS cliffs (`idle_us >= 220` or single gap >= 180):
+        # tile-barriered warp/memory cliffs often have moderate concurrent duty cycle yet burn 100% wall-clock!
+        conc_ratio = conc_us / win_span
+        is_cliff = (idle_us >= TAE_CLIFF_MIN_IDLE_US and idle_us / win_span >= 0.60) or (
+            max_single_gap >= TAE_CLIFF_SINGLE_GAP_US
+        )
+        frag_bonus = 1.15 if (aae_launches >= 16 or (vpu_launches >= 12 and trans_launches >= 16)) else 1.0
+        if is_cliff:
+            score = idle_us * max(0.75, conc_ratio) * frag_bonus
+        else:
+            score = idle_us * max(0.1, conc_ratio) * frag_bonus
+
         ranked.append({
             "window_us": [round(c_lo, 2), round(c_hi, 2)],
             "gap_count": len(cl),
+            "max_single_gap_us": round(max_single_gap, 2),
             "tae_idle_us": round(idle_us, 2),
             "concurrent_busy_us": round(conc_us, 2),
             "dominant_unit": dom_unit,
+            "unit_shares_us": {k: v for k, v in unit_shares.items() if v > 0.0},
+            "aae_launches": aae_launches,
+            "vpu_launches": vpu_launches,
+            "trans_launches": trans_launches,
+            "is_0tops_cliff": is_cliff,
+            "timeline_source": ev_source,
             "score": round(score, 2),
         })
     ranked.sort(key=lambda x: -x["score"])
-    return ranked[:5]
+    return ranked[:8]
 
 
 def identify_opportunities(
@@ -256,9 +323,30 @@ def identify_opportunities(
     aae_sub_us = dict(c0.get("aae_sub_us") or {})
     aae_total_us = float(c0.get("aae_total_us") or (c0.get("other_unit_busy_us") or {}).get("AAE") or 0.0)
     aae_skew_ratio = float(c0.get("aae_skew_ratio") or 0.0)
-    if (not exposed_us or not aae_sub_us) and decoded_doc:
-        dec_exp, dec_sub, dec_aae_tot, dec_skew = _extract_exposed_and_aae_from_decoded(decoded_doc)
-        if not exposed_us:
+    occ_sum = (occ_doc or {}).get("summary") or {}
+    occ_segs = (occ_doc or {}).get("segments") or []
+    occ_unit_us = occ_sum.get("unit_busy_us") or {}
+    if span_us <= 0.0 and occ_sum.get("latency_us"):
+        span_us = float(occ_sum["latency_us"])
+    if not unit_us and occ_unit_us:
+        unit_us = {
+            "LDDR": float(occ_unit_us.get("LDDR", occ_unit_us.get("LOAD", 0.0)) or 0.0),
+            "STORE": float(occ_unit_us.get("STORE", 0.0) or 0.0),
+            "TAE": float(occ_unit_us.get("TAE", 0.0) or 0.0),
+            "VAE": float(occ_unit_us.get("VAE", 0.0) or 0.0),
+            "VPU": float(occ_unit_us.get("VPU", 0.0) or 0.0),
+            "TRANS": float(occ_unit_us.get("TRANS", 0.0) or 0.0),
+        }
+    if not unit_pct and unit_us and span_us > 0.0:
+        unit_pct = {k: round(100.0 * float(v) / span_us, 2) for k, v in unit_us.items()}
+    if aae_total_us <= 0.0 and occ_unit_us.get("AAE"):
+        aae_total_us = float(occ_unit_us["AAE"])
+
+    if (not exposed_us or not aae_sub_us) and (decoded_doc or occ_doc):
+        dec_exp, dec_sub, dec_aae_tot, dec_skew = _extract_exposed_and_aae_from_decoded(
+            decoded_doc or {}, occ_doc=occ_doc
+        )
+        if not exposed_us and dec_exp:
             exposed_us = dec_exp
         if not aae_sub_us and dec_sub:
             aae_sub_us = dec_sub
@@ -266,9 +354,6 @@ def identify_opportunities(
             aae_total_us = dec_aae_tot
         if aae_skew_ratio <= 0.0 and dec_skew > 0.0:
             aae_skew_ratio = dec_skew
-
-    occ_sum = (occ_doc or {}).get("summary") or {}
-    occ_segs = (occ_doc or {}).get("segments") or []
 
     tae_pct = float(unit_pct.get("TAE") or 0.0)
     tae_idle_pct = max(0.0, 100.0 - tae_pct)
@@ -378,8 +463,87 @@ def identify_opportunities(
             "aae_skew_ratio": aae_skew_ratio,
         })
 
-    # 1. TAE-idle
-    gap_clusters = _find_tae_gap_clusters(decoded_doc or {})
+    # 1. TAE-idle & 0-TOPS Cliff / Fragmented Warp Detection (debug=True & debug=False ACU-aware)
+    gap_clusters = _find_tae_gap_clusters(decoded_doc or {}, occ_doc=occ_doc)
+    cliff_clusters = [c for c in gap_clusters if c.get("is_0tops_cliff")]
+
+    # Inspect VPU kernel breakdown (`Warp2dSI16` etc.) & total fragmented AAE launches from `occ_doc` / timeline
+    vpu_bd = (occ_doc or {}).get("vpu_breakdown") or []
+    warp2d_union_us = 0.0
+    warp2d_calls = 0
+    for kb in vpu_bd:
+        if isinstance(kb, dict) and "warp" in str(kb.get("kernel") or "").lower():
+            warp2d_union_us += float(kb.get("union_us") or 0.0)
+            warp2d_calls += int(kb.get("calls") or 0)
+    ev_all, _ = _extract_timeline_events(decoded_doc or {}, occ_doc=occ_doc)
+    total_aae_launches = sum(1 for u, _, _, _ in ev_all if u == "AAE")
+
+    has_warp_frag_signal = (
+        total_aae_launches >= WARP_FRAG_LAUNCH_TRIGGER
+        or warp2d_union_us >= WARP2D_KERNEL_TRIGGER_US
+        or any(int(c.get("aae_launches") or 0) >= 16 for c in cliff_clusters)
+    )
+    if cliff_clusters and has_warp_frag_signal:
+        cliff_idle_total = round(sum(float(c["tae_idle_us"]) for c in cliff_clusters), 1)
+        cliff_idle_top = round(sum(float(c["tae_idle_us"]) for c in cliff_clusters[:4]), 1)
+        # Ensure both top-duration cliffs AND the most AAE-fragmented cliff (e.g. [12.68~13.23ms]) appear
+        shown = list(cliff_clusters[:3])
+        most_aae_cl = max(cliff_clusters, key=lambda c: int(c.get("aae_launches") or 0))
+        if int(most_aae_cl.get("aae_launches") or 0) >= 8 and most_aae_cl not in shown:
+            shown.append(most_aae_cl)
+        win_desc = ", ".join(
+            f"[{c['window_us'][0]/1000.0:.2f}~{c['window_us'][1]/1000.0:.2f}ms]({c['tae_idle_us']:.0f}us, dom={c['dominant_unit']}"
+            + (f", aae_n={c['aae_launches']}" if c.get("aae_launches") else "")
+            + ")"
+            for c in shown
+        )
+        warp_desc_parts = []
+        if total_aae_launches > 0:
+            warp_desc_parts.append(f"AAE_launches={total_aae_launches} ({aae_total_us:.0f}us)")
+        if warp2d_union_us > 0.0:
+            warp_desc_parts.append(f"Warp2dSI16={warp2d_union_us:.0f}us/{warp2d_calls}calls")
+        warp_desc = (", " + ", ".join(warp_desc_parts)) if warp_desc_parts else ""
+        est_cliff_gain = round(
+            min(
+                max(span_us * 0.20, 350.0),
+                max(cliff_idle_total * 0.65, (cliff_idle_top + warp2d_union_us) * 0.55),
+            ),
+            1,
+        )
+        raw_opps.append({
+            "type": "TAE-cliff-0tops",
+            "location": f"0-TOPS cliff windows {win_desc}",
+            "metric_before": (
+                f"0-TOPS_cliffs={len(cliff_clusters)} (tae_idle={cliff_idle_total:.1f}us: {win_desc}"
+                f"{warp_desc}) [measured]"
+            ),
+            "evidence": ", ".join(f"{k}={v}" for k, v in ev.items() if v) or "occ.json / decoded.json",
+            "hypothesis": (
+                "Isolated 0-TOPS TAE cliffs caused by fragmented single-frame hbir.warp / Warp2dSI16 "
+                "chains and adjacent activation spill: (1) apply pure-E0 E-WARP-BATCH to batch multi-frame "
+                "sibling warps into a single B-frame hbir.warp (never spatial-row-split warp or split Conv1x1); "
+                "(2) wrap warp-adjacent pure-Conv sub-prefixes (*.extra_encoder) in L1M HpcContext with LOO ablation."
+            ),
+            "candidate_layers": (
+                [
+                    "d (BC_EQUIV E-WARP-BATCH + E-HOMOG-1D)",
+                    "c (Warp-Adjacent Sub-Prefix L1M HpcContext + LOO Ablation)",
+                    "b (Compiler Preset B1: WARP_SPLIT_AT_HW=0 + Warp2dSI16 Fast)",
+                ]
+                if is_qat
+                else [
+                    "a (PyTorch B-frame grid_sample batching)",
+                    "d (BC_EQUIV E-WARP-BATCH)",
+                    "c (Warp-Adjacent L1M HpcContext + LOO)",
+                ]
+            ),
+            "estimated_gain_us": est_cliff_gain,
+            "confidence": 0.92,
+            "cost": 0.65,
+            "exposed_us": cliff_idle_total,
+            "cliff_clusters": cliff_clusters[:6],
+        })
+
     if span_us > 0 and (tae_idle_pct >= 35.0 or gap_clusters):
         top_cl_desc = (
             f"; top gap cluster {gap_clusters[0]['window_us']} ({gap_clusters[0]['tae_idle_us']} us, dom={gap_clusters[0]['dominant_unit']})"
@@ -592,8 +756,8 @@ def main(argv: Optional[List[str]] = None) -> None:
             )
             if cands:
                 prof_path = cands[-1]
-    if not prof_path or not os.path.isfile(prof_path):
-        raise SystemExit("No prof_summary.json found; pass --prof-json or run scripts/bench.sh baseline first")
+    if (not prof_path or not os.path.isfile(prof_path)) and not (args.occ_json and os.path.isfile(args.occ_json)):
+        raise SystemExit("No prof_summary.json or --occ-json found; pass --prof-json/--occ-json or run scripts/bench.sh baseline first")
 
     prof_summary = _read_json(prof_path)
     occ_doc = _read_json(args.occ_json)
@@ -609,7 +773,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         round_num=args.round,
         backend=str(plan.get("backend") or "qat_bc"),
         evidence_paths={
-            "prof": prof_path,
+            "prof": prof_path or "",
             "occ": args.occ_json or "",
             "decoded": args.decoded_json or "",
             "mac_waterfall": args.mac_waterfall or "",

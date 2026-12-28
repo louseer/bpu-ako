@@ -45,6 +45,9 @@ PLATFORM_ALIASES = {
 
 # Mapping from AKO opportunity types -> KB bottleneck / tag keywords
 OPP_TYPE_KEYWORDS: Dict[str, Tuple[str, ...]] = {
+    "TAE-cliff-0tops": (
+        "vpu_warp", "warp", "gridsample", "warp2d", "e-warp-batch", "bc_equiv", "hpc", "l1m", "spill", "0-tops",
+    ),
     "TAE-idle": ("large_lg_fusion", "post_dp_coalesce", "schedule_balance", "tae", "idle", "coalesce"),
     "TAE-efficiency": ("bc_equiv", "attention_layout", "sdpa", "gemm", "conv", "linear", "fusion"),
     "memory-occupancy": ("memory_l2m", "l1m", "l2m", "spill", "ddr", "hpc", "layout"),
@@ -143,19 +146,24 @@ def infer_family_and_group(
 
     # 2) Heuristic keyword match from model_name / signals
     joined = " ".join(probes).lower()
+    fam_res: Optional[str]
     if any(k in joined for k in ("dt_3in1", "dt3in1", "dt_stage12", "dt_stage3", "dt_stage1", "1204t1", "1215a1")):
-        fam = "dt_family"
+        fam_res = "dt_family"
     elif any(k in joined for k in ("stage3", "road_head", "traffic_light", "parking_base", "god_stage2")):
-        fam = "transformer_sdpa"
+        fam_res = "transformer_sdpa"
     elif any(k in joined for k in ("warp", "park", "all_stage1")) or int((signals or {}).get("warp_count") or 0) > 0:
-        fam = "bev_warp"
+        fam_res = "bev_warp"
     elif any(k in joined for k in ("stage2", "masking", "quality", "backbone")):
-        fam = "cnn_backbone"
+        fam_res = "cnn_backbone"
     else:
-        fam = "generic_bpu" if "generic_bpu" in families_map else (next(iter(families_map), None))
+        fam_res = (
+            "generic_bpu"
+            if "generic_bpu" in families_map
+            else (list(families_map.keys())[0] if families_map else None)
+        )
 
-    rel = list((families_map.get(fam) or {}).get("related_families") or []) if fam else []
-    return fam, None, rel
+    rel = list((families_map.get(fam_res) or {}).get("related_families") or []) if fam_res else []
+    return fam_res, None, rel
 
 
 def _card_blob(card: Mapping[str, Any]) -> str:

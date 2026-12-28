@@ -482,6 +482,17 @@ class TestAuditFixesCriticalAndHigh(unittest.TestCase):
         self.assertNotIn("HBDK_DEV_B30_STORE_BURST_LEN", resolved)
         self.assertTrue(any(n["rule"] == "mutex_arb_priority_vs_dma_burst" for n in notes))
 
+        # Standalone `HBDK_DEV_B30_LOAD/STORE_BURST_LEN=15` or `8` (even without `DEV_B30_SET_ARBITRATION_PRIORITY=1`)
+        # triggers J6P BPU exception 557 + `arm-smmu-v3 CMD_SYNC timeout` hardware hang (`dt_stage1_r12` ta_be_019/020);
+        # `validate_explicit_env` MUST block non-default burst overrides and return user-visible `violations`!
+        vios, cleaned = cp.validate_explicit_env(
+            {"HBDK_DEV_B30_LOAD_BURST_LEN": "15", "HBDK_DEV_B30_STORE_BURST_LEN": "8", "CODEGEN_MAX_TILING_NUM": "12000"},
+            tier="E0",
+        )
+        self.assertEqual(cleaned, {"CODEGEN_MAX_TILING_NUM": "12000"})
+        self.assertEqual({v["env"] for v in vios}, {"HBDK_DEV_B30_LOAD_BURST_LEN", "HBDK_DEV_B30_STORE_BURST_LEN"})
+        self.assertTrue(all("CMD_SYNC timeout" in v["reason"] for v in vios))
+
         # Empirical `dt_3in1` w1_e1_hist_r11_r05mem finding (-2481.3us / -257.1MB DDR):
         # `HBDK_I16F_FFN_SPLIT_K_SIZE=2048` conflicts with `HBDK_I16F_CONV_WEIGHT_REUSE=1`;
         # `e1-max-speed` & `e1-safe` presets MUST drop `HBDK_I16F_FFN_SPLIT_K_SIZE` when weight reuse is active!

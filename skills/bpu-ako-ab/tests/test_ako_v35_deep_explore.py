@@ -199,7 +199,7 @@ class TestPhase2ParetoFilterAndEndToEndRunner(unittest.TestCase):
             #   d-layer `enable_sibling_fusion`: -400 us
             #   b-layer `B1+B2+B3` + `lg=60, bal=90`: -900 us
             #   Stage-2 `CODEGEN_MAX_TILING_NUM=12000`: -350 us
-            #   Stage-2 `HBDK_DEV_B30_LOAD_BURST_LEN=15`: +750 us REGRESSION (triggers L2 negative draft!)
+            #   Stage-2 `CODEGEN_KEEP_PARTIAL_SIZE=65536`: +750 us REGRESSION (triggers L2 negative draft!)
             #   Stage-2 `DEV_B30_SET_ARBITRATION_PRIORITY=1`: 0 us NO-OP (different HBM sha, 0 us gain -> stripped by LOO!)
             def synth_compile(spec: TrialSpec) -> CompileArtifact:
                 payload = repr((sorted(spec.equiv_spec.items()), spec.compile_opts)).encode("utf-8")
@@ -238,7 +238,7 @@ class TestPhase2ParetoFilterAndEndToEndRunner(unittest.TestCase):
                     lat -= 300.0
                 if env.get("CODEGEN_MAX_TILING_NUM") == "12000":
                     lat -= 350.0
-                if env.get("HBDK_DEV_B30_LOAD_BURST_LEN") == "15":
+                if env.get("CODEGEN_KEEP_PARTIAL_SIZE") == "65536":
                     lat += 750.0  # > +500 us severe regression -> L2 negative draft!
                 # DEV_B30_SET_ARBITRATION_PRIORITY=1 intentionally gives 0.0 us gain so LOO strips it!
                 mac_pct = round(100.0 * (3200.0 / lat), 2)
@@ -312,6 +312,102 @@ class TestPhase2ParetoFilterAndEndToEndRunner(unittest.TestCase):
             self.assertIn("UnitTest Deep Explore", html_txt)
             self.assertIn("data-theme", html_txt)
             self.assertIn("<table", html_txt)
+            self.assertEqual(rep_info["metric_warnings"], [])
+
+            # 5. Verify zero-MAC / zero-TOPS metric integrity warning fires when mac_util_pct == 0
+            zero_db = os.path.join(td, "state", "zero_metrics.sqlite")
+            with CheckpointStore(zero_db) as zstore:
+                zstore.upsert_trial(
+                    TrialSpec(
+                        trial_id="BASE",
+                        stage="STAGE_0",
+                        family="BASE",
+                        tier="E0",
+                        parent_trial_id="",
+                        equiv_spec={},
+                        hpc_recipe={"regions": []},
+                        compile_opts={},
+                    ),
+                    status="DONE",
+                    board_median_us=12000.0,
+                    mac_util_pct=0.0,
+                )
+            zero_html = os.path.join(td, "zero_dashboard.html")
+            zero_info = bder.generate_deep_explore_html(
+                db_path=zero_db,
+                out_html=zero_html,
+                title="Zero MAC Warning Check",
+            )
+            self.assertGreaterEqual(len(zero_info["metric_warnings"]), 1)
+            self.assertTrue(any("0 TOPS" in w or "0%" in w for w in zero_info["metric_warnings"]))
+
+    def test_same_board_pinning_and_failover_rebaseline_on_board_loss(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            os.makedirs(os.path.join(td, "solution"), exist_ok=True)
+            os.makedirs(os.path.join(td, "state"), exist_ok=True)
+            board_a = "10.64.32.229"
+            board_b = "10.64.32.232"
+            board_a_alive = {"ok": True}
+            eval_calls = []
+
+            def fake_compile(spec: TrialSpec) -> CompileArtifact:
+                hbm_p = os.path.join(td, f"{spec.trial_id}.hbm")
+                with open(hbm_p, "wb") as fh:
+                    fh.write(spec.trial_id.encode("utf-8"))
+                return CompileArtifact(
+                    trial_id=spec.trial_id,
+                    family=spec.family,
+                    hbm_path=hbm_p,
+                    hbm_sha256=f"sha_{spec.trial_id}",
+                    tmp7_cycles=1000.0,
+                    off_l1_bytes=1024,
+                )
+
+            def fake_measure(trial_id: str, ip: str) -> BoardEvalResult:
+                eval_calls.append((trial_id, ip))
+                if ip == board_a and not board_a_alive["ok"]:
+                    raise RuntimeError(f"SSH connection timed out to {board_a}")
+                # Board B runs at slightly different ambient offset (+50 us) to verify same-board rebaseline
+                offset = 0.0 if ip == board_a else 50.0
+                lat = (5000.0 if trial_id == "BASE" else 4600.0) + offset
+                if trial_id == "S1A_CSE_REDUND":
+                    board_a_alive["ok"] = False  # Simulate board A going offline right after S1A_CSE_REDUND
+                    lat = 4700.0 + offset
+                return BoardEvalResult(
+                    trial_id=trial_id,
+                    board_ip=ip,
+                    median_us=lat,
+                    noise_us=10.0,
+                    diff_bytes=0,
+                    min_cos=1.0,
+                    ddr_ratio=0.35,
+                    mac_util_pct=42.0,
+                )
+
+            cfg = DeepExploreConfig(
+                workspace=td,
+                budget_hours=1.0,
+                max_trials=3,
+                chip="j6p",
+                core_num=1,
+            )
+            runner = DeepExploreRunner(
+                config=cfg,
+                compile_backend=MockCompileBackend(fake_compile),
+                board_backend=MockBoardEvalBackend(measure_fn=fake_measure),
+            )
+            runner.boards = [{"ip": board_a, "chip_key": "j6p"}, {"ip": board_b, "chip_key": "j6p"}]
+            summary = runner.run()
+
+            # BASE and S1A_CSE_REDUND ran on board_a (same-board pinning, not round-robin);
+            # when board_a died before S1A_FULL_EQUIV, runner failed over to board_b,
+            # re-measured champion S1A_CSE_REDUND on board_b first, then measured S1A_FULL_EQUIV on board_b!
+            self.assertEqual(eval_calls[0], ("BASE", board_a))
+            self.assertEqual(eval_calls[1], ("S1A_CSE_REDUND", board_a))
+            self.assertIn(("S1A_CSE_REDUND", board_b), eval_calls)
+            self.assertIn(("S1A_FULL_EQUIV", board_b), eval_calls)
+            self.assertEqual(summary["champion"]["trial_id"], "S1A_FULL_EQUIV")
+            self.assertGreaterEqual(len(summary.get("board_failovers") or []), 1)
 
 
 if __name__ == "__main__":

@@ -319,6 +319,7 @@ def generate_candidates_from_scan(
         "enable_layernorm_pre_transpose": False,
         "enable_concat_flatten": False,
         "enable_zero_keepalive_reassoc": False,
+        "enable_warp_batch_fusion": False,
         "enable_f16_mul_roundtrip_elim": False,
         "fuse_conv": True,
         "fuse_linear": True,
@@ -348,6 +349,7 @@ def generate_candidates_from_scan(
     seed_covered_sibling_fuse = False
     seed_covered_qkv_fuse = False
     seed_covered_bev = False
+    seed_covered_warp_batch = False
     seed_covered_env = False
 
     if seed_recipe_doc:
@@ -477,8 +479,10 @@ def generate_candidates_from_scan(
                 "enable_layernorm_pre_transpose",
                 "enable_concat_flatten",
                 "enable_zero_keepalive_reassoc",
+                "enable_warp_batch_fusion",
             )
         )
+        seed_covered_warp_batch = bool(seed_eq.get("enable_warp_batch_fusion") or seed_eq.get("enable_bc_patch"))
 
     # =========================================================================
     # LAYER d: Pre-Convert QAT .bc Equivalence Passes (`BC_EQUIV`, pure E0)
@@ -499,6 +503,8 @@ def generate_candidates_from_scan(
                 cur_equiv["enable_layernorm_pre_transpose"] = bool(bev_info.get("layernorm_pre_transpose_count"))
                 cur_equiv["enable_concat_flatten"] = bool(bev_info.get("concat_flatten_count"))
                 cur_equiv["enable_zero_keepalive_reassoc"] = bool(bev_info.get("zero_keepalive_adds_saved"))
+            if bool(bev_info.get("warp_batch_fusion_count")) and not seed_covered_warp_batch:
+                cur_equiv["enable_warp_batch_fusion"] = True
             bev_tag = f" + E-BEV ({bev_hits} structural hits)" if bev_hits > 0 else ""
             steps.append({
                 "step_id": len(steps) + 1,
@@ -511,6 +517,29 @@ def generate_candidates_from_scan(
                 "hypothesis": (
                     f"Apply pre-convert E0 equivalence passes E-REDUND ({red_cnt} rewrites) "
                     f"+ E-CSE ({cse_cnt} duplicate ops){bev_tag}"
+                ),
+                "equiv_spec": copy.deepcopy(cur_equiv),
+                "recipe": copy.deepcopy(cur_recipe),
+                "compile_opts_patch": {},
+            })
+        elif bool(bev_info.get("warp_batch_fusion_count")) and not seed_covered_warp_batch:
+            # Even when an earlier seed recipe already covered E-CSE + E-REDUND (e.g. a 45ms E0/E1
+            # champion BC), emit a dedicated single-variable E0 step for unlocked E-WARP-BATCH!
+            cur_equiv = copy.deepcopy(cur_equiv)
+            cur_equiv["enable_warp_batch_fusion"] = True
+            wb_cnt = int(bev_info.get("warp_batch_fusion_count") or 0)
+            wb_saved = int(bev_info.get("warp_batch_branches_saved") or 0)
+            steps.append({
+                "step_id": len(steps) + 1,
+                "name": "e0_warp_batch_fusion",
+                "layer": "d",
+                "path_kind": "ir-only",
+                "opp_id": "O-R1-01",
+                "levels": ["BC_EQUIV"],
+                "target_metric": "span_us",
+                "hypothesis": (
+                    f"Apply pure-E0 Pass E-WARP-BATCH ({wb_cnt} multi-frame hbir.warp concat group(s), "
+                    f"saving {wb_saved} fragmented single-frame warp launches & 0-TOPS cliff spills)"
                 ),
                 "equiv_spec": copy.deepcopy(cur_equiv),
                 "recipe": copy.deepcopy(cur_recipe),
@@ -730,9 +759,45 @@ def generate_candidates_from_scan(
         scan_doc, occ_doc=occ_doc, force_hpc=force_hpc, no_hpc=no_hpc
     )
     if enable_hpc_layer:
-        eligible_cands = [m for m in candidates_raw if m.get("eligible", True) is not False]
+        # Expand any `CONTAINS_WARP_HOIST_REQUIRED` parent candidates into their clean
+        # warp-adjacent pure-Conv subregions (e.g. `*.extra_encoder`) so `hbir.warp` is never
+        # wrapped inside `HpcContext` while adjacent pure-Conv spill blocks are still captured!
+        expanded_cands: List[Dict[str, Any]] = []
+        seen_pfxs: set = set()
+        for m in candidates_raw:
+            if m.get("eligible", True) is False:
+                continue
+            m_flags = list(m.get("flags") or [])
+            w_subs = m.get("warp_adjacent_pure_conv_subregions") or []
+            if "CONTAINS_WARP_HOIST_REQUIRED" in m_flags and w_subs:
+                for ws in w_subs:
+                    wp = ws.get("mod_prefix")
+                    if wp and wp not in seen_pfxs:
+                        seen_pfxs.add(wp)
+                        expanded_cands.append({
+                            "prefix": wp,
+                            "conv_count": int(ws.get("conv2d") or 4),
+                            "flags": ["WARP_ADJACENT_SUBPREFIX_LOO_REQUIRED"],
+                            "eligible": True,
+                        })
+                continue
+            mp = m.get("prefix") or m.get("mod_prefix") or m.get("module") or m.get("name")
+            if mp and mp not in seen_pfxs:
+                seen_pfxs.add(mp)
+                expanded_cands.append(m)
+        for ws in (scan_doc.get("warp_adjacent_pure_conv_subregions") or []):
+            wp = ws.get("mod_prefix")
+            if wp and wp not in seen_pfxs:
+                seen_pfxs.add(wp)
+                expanded_cands.append({
+                    "prefix": wp,
+                    "conv_count": int(ws.get("conv2d") or 4),
+                    "flags": ["WARP_ADJACENT_SUBPREFIX_LOO_REQUIRED"],
+                    "eligible": True,
+                })
+
         ordered_cands = sorted(
-            eligible_cands,
+            expanded_cands,
             key=lambda m: ("BARRIER_RISK_OVERLAP" in (m.get("flags") or []),),
         )
         # Keep top-2 by default (up to 4 if --force-hpc) to stay surgical & low-overhead
@@ -747,7 +812,8 @@ def generate_candidates_from_scan(
                 continue
             flags = list(mod.get("flags") or [])
             has_barrier_risk = "BARRIER_RISK_OVERLAP" in flags
-            if conv_cnt <= 8 or (baseline_l2m_mb is not None and baseline_l2m_mb <= 0.0):
+            is_warp_adj = "WARP_ADJACENT_SUBPREFIX_LOO_REQUIRED" in flags
+            if is_warp_adj or conv_cnt <= 8 or (baseline_l2m_mb is not None and baseline_l2m_mb <= 0.0):
                 mem_space = "L1M"
             else:
                 mem_space = "Adaptive"
@@ -769,6 +835,8 @@ def generate_candidates_from_scan(
             rec_i = copy.deepcopy(cur_recipe)
             rec_i["regions"] = copy.deepcopy(added_regions)
             barrier_note = " [BARRIER_RISK_OVERLAP: fine block_partition<=8]" if has_barrier_risk else ""
+            if is_warp_adj:
+                barrier_note += " [WARP-ADJACENT sub-prefix: verify marginal gain via loo-ablate]"
             steps.append({
                 "step_id": len(steps) + 1,
                 "name": f"hpc_region_{reg_entry['name']}_{mem_space}",

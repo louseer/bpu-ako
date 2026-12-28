@@ -108,6 +108,7 @@ class DeepExploreConfig:
     allow_shared_boards: bool = False
     enable_e1_stage: bool = False
     compile_jobs: int = 16
+    rebaseline_on_board_loss: bool = True
 
 
 def _read_json_if_exists(path: str) -> Dict[str, Any]:
@@ -142,13 +143,105 @@ class DeepExploreRunner:
             self.store.close()
             raise RuntimeError(f"No eligible boards found for chip={config.chip}")
         self._start_ts = time.time()
-        self._board_cursor = 0
         self._probe_cache = os.path.join(self.state_dir, "compiler_env_probe.json")
 
-    def _next_board_ip(self) -> str:
-        ip = str(self.boards[self._board_cursor % len(self.boards)]["ip"])
-        self._board_cursor += 1
-        return ip
+    def _active_board_ip(self) -> str:
+        """Pin to the active champion's board IP for strict same-board A/B comparison."""
+        champ_id = self.store.get_state("champion_trial_id", "")
+        if champ_id:
+            row = self.store.get_trial(champ_id)
+            if row and row.get("board_ip"):
+                return str(row["board_ip"])
+        return str(self.boards[0]["ip"])
+
+    def _record_board_failover(self, event: Dict[str, Any]) -> None:
+        raw = self.store.get_state("board_failovers_json", "[]")
+        try:
+            events = json.loads(raw) if raw else []
+        except ValueError:
+            events = []
+        updated = [*events, event]
+        self.store.set_state("board_failovers_json", json.dumps(updated, ensure_ascii=False))
+
+    def _list_board_failovers(self) -> List[Dict[str, Any]]:
+        raw = self.store.get_state("board_failovers_json", "[]")
+        try:
+            parsed = json.loads(raw) if raw else []
+            return parsed if isinstance(parsed, list) else []
+        except ValueError:
+            return []
+
+    def _rebaseline_row_on_board(self, row: Mapping[str, Any], target_ip: str) -> Dict[str, Any]:
+        row_spec = self._spec_from_row(row)
+        if hasattr(self.board_backend, "register_spec"):
+            self.board_backend.register_spec(row_spec)  # type: ignore[attr-defined]
+        ev = self.board_backend.measure_single(row_spec.trial_id, target_ip, spec=row_spec)
+        self.store.upsert_trial(
+            row_spec,
+            status="DONE",
+            hbm_path=row.get("hbm_path"),
+            hbm_sha256=row.get("hbm_sha256"),
+            tmp7_cycles=float(row.get("tmp7_cycles") or 0.0),
+            off_l1_bytes=int(row.get("off_l1_bytes") or 0),
+            sync_op_count=int(row.get("sync_op_count") or 0),
+            critical_bubble_cycles=float(row.get("critical_bubble_cycles") or 0.0),
+            board_ip=ev.board_ip,
+            board_median_us=ev.median_us,
+            board_noise_us=ev.noise_us,
+            diff_bytes=ev.diff_bytes,
+            min_cos=ev.min_cos,
+            ddr_ratio=ev.ddr_ratio,
+            mac_util_pct=ev.mac_util_pct,
+            paired_recheck=bool(row.get("paired_recheck")),
+            waterfall_factors=ev.waterfall_factors_us,
+        )
+        return self.store.get_trial(row_spec.trial_id) or dict(row)
+
+    def _try_failover_eval(
+        self,
+        *,
+        spec: TrialSpec,
+        failed_ip: str,
+        primary_err: str,
+    ) -> Optional[Tuple[Any, Dict[str, Any]]]:
+        """Fail over to a healthy peer board, re-anchor BASE & Champion on it first, then evaluate `spec`."""
+        alt_ips = [str(b["ip"]) for b in self.boards if str(b["ip"]) != failed_ip]
+        for alt_ip in alt_ips:
+            try:
+                base_row = self.store.get_trial("BASE")
+                champ_before = self._champion_row()
+                old_champ_us = float(champ_before["board_median_us"])
+                if base_row and str(base_row["trial_id"]) != str(champ_before["trial_id"]):
+                    self._rebaseline_row_on_board(base_row, alt_ip)
+                champ_reanchored = self._rebaseline_row_on_board(champ_before, alt_ip)
+                champ_spec = self._spec_from_row(champ_reanchored)
+                ev = self.board_backend.evaluate_with_grey_zone_recheck(
+                    cand_trial_id=spec.trial_id,
+                    champ_trial_id=str(champ_reanchored["trial_id"]),
+                    champ_median_us=float(champ_reanchored["board_median_us"]),
+                    champ_noise_us=float(champ_reanchored["board_noise_us"] or 1.0),
+                    board_ip=alt_ip,
+                    cand_spec=spec,
+                    champ_spec=champ_spec,
+                )
+                self._record_board_failover(
+                    {
+                        "from_board": failed_ip,
+                        "to_board": alt_ip,
+                        "trigger_trial": spec.trial_id,
+                        "rebaselined_champion": str(champ_reanchored["trial_id"]),
+                        "old_champion_us": old_champ_us,
+                        "new_champion_us": float(champ_reanchored["board_median_us"]),
+                        "reason": primary_err,
+                    }
+                )
+                return ev, champ_reanchored
+            except Exception as alt_exc:
+                print(
+                    f"[deep-explore WARN] Failover attempt on {alt_ip} failed: {type(alt_exc).__name__}: {alt_exc}",
+                    file=sys.stderr,
+                )
+        return None
 
     def _budget_exhausted(self) -> bool:
         elapsed_h = (time.time() - self._start_ts) / 3600.0
@@ -238,7 +331,7 @@ class DeepExploreRunner:
             self.board_backend.register_spec(champ_spec)  # type: ignore[attr-defined]
             self.board_backend.register_spec(spec)  # type: ignore[attr-defined]
 
-        board_ip = self._next_board_ip()
+        board_ip = self._active_board_ip()
         self.store.upsert_trial(
             spec, status="BOARD_EVAL", hbm_path=art.hbm_path, hbm_sha256=art.hbm_sha256, board_ip=board_ip
         )
@@ -254,12 +347,19 @@ class DeepExploreRunner:
             )
         except Exception as exc:
             err_txt = f"{type(exc).__name__}: {exc}"
-            print(f"[deep-explore WARN] Board eval failed for {spec.trial_id} on {board_ip}: {err_txt}", file=sys.stderr)
-            self.store.upsert_trial(
-                spec, status="EVAL_FAILED", hbm_path=art.hbm_path, hbm_sha256=art.hbm_sha256,
-                board_ip=board_ip, error_msg=err_txt,
+            recovered = (
+                self._try_failover_eval(spec=spec, failed_ip=board_ip, primary_err=err_txt)
+                if self.cfg.rebaseline_on_board_loss
+                else None
             )
-            return False
+            if recovered is None:
+                print(f"[deep-explore WARN] Board eval failed for {spec.trial_id} on {board_ip}: {err_txt}", file=sys.stderr)
+                self.store.upsert_trial(
+                    spec, status="EVAL_FAILED", hbm_path=art.hbm_path, hbm_sha256=art.hbm_sha256,
+                    board_ip=board_ip, error_msg=err_txt,
+                )
+                return False
+            ev, champ = recovered
 
         self.store.upsert_trial(
             spec, status="DONE", hbm_path=art.hbm_path, hbm_sha256=art.hbm_sha256,
@@ -357,7 +457,18 @@ class DeepExploreRunner:
         art = self.compile_backend.compile_batch([base_spec])[0]
         if hasattr(self.board_backend, "register_spec"):
             self.board_backend.register_spec(base_spec)  # type: ignore[attr-defined]
-        ev = self.board_backend.measure_single("BASE", self._next_board_ip(), spec=base_spec)
+        ev = None
+        last_err: Optional[Exception] = None
+        for b in self.boards:
+            cand_ip = str(b["ip"])
+            try:
+                ev = self.board_backend.measure_single("BASE", cand_ip, spec=base_spec)
+                break
+            except Exception as exc:
+                last_err = exc
+                print(f"[deep-explore WARN] Stage-0 baseline failed on {cand_ip}: {exc}", file=sys.stderr)
+        if ev is None:
+            raise RuntimeError(f"All eligible boards failed Stage-0 baseline; last error: {last_err}")
         self.store.upsert_trial(
             base_spec, status="DONE", hbm_path=art.hbm_path, hbm_sha256=art.hbm_sha256,
             tmp7_cycles=art.tmp7_cycles, off_l1_bytes=art.off_l1_bytes,
@@ -430,9 +541,9 @@ class DeepExploreRunner:
                 ("S2_TILING_24K", {"CODEGEN_MAX_TILING_NUM": "24000"}),
             ],
             "b4_burst_arb": [
-                ("S2_BURST_15", {"HBDK_DEV_B30_LOAD_BURST_LEN": "15"}),
+                ("S2_KEEP_PARTIAL_64K", {"CODEGEN_KEEP_PARTIAL_SIZE": "65536"}),
                 ("S2_ARB_PRIO_1", {"DEV_B30_SET_ARBITRATION_PRIORITY": "1"}),
-                ("S2_BURST_8", {"HBDK_DEV_B30_LOAD_BURST_LEN": "8", "HBDK_DEV_B30_STORE_BURST_LEN": "8"}),
+                ("S2_REDUCE_SLICE_1", {"DEV_B30_ENABLE_REDUCE_SLICE_LAYOUT": "1"}),
             ],
             "b_large_lg": [
                 ("S2_ADAPTIVE_L1M", cp.build_large_lg_fusion_envs(signals)),
@@ -454,11 +565,22 @@ class DeepExploreRunner:
             tid, env_patch = action_queue[fam].pop(0)
             if not env_patch:
                 continue
-            merged_env, _ = cp.resolve_pairwise_env_mutexes(
+            merged_env, mutex_notes = cp.resolve_pairwise_env_mutexes(
                 {**(champ["compile_opts"].get("explicit_env") or {}), **env_patch},
                 core_num=self.cfg.core_num,
             )
-            _, clean_env = cp.validate_explicit_env(merged_env, tier="E0")
+            violations, clean_env = cp.validate_explicit_env(merged_env, tier="E0")
+            for mn in mutex_notes:
+                print(
+                    f"[AKO-POISON-SHIELD] trial={tid} dropped={mn['dropped']} reason={mn['reason']}",
+                    flush=True,
+                )
+            for vio in violations:
+                print(
+                    f"[AKO-POISON-SHIELD] trial={tid} blocked {vio['env']}={vio['value']} "
+                    f"({vio['severity']}): {vio['reason']}",
+                    flush=True,
+                )
             spec = TrialSpec(
                 trial_id=tid, stage="STAGE_2_UCB1_MICROARCH", family=fam, tier="E0",
                 parent_trial_id=str(champ["trial_id"]),
@@ -603,6 +725,7 @@ class DeepExploreRunner:
                 "trials": trials,
                 "ablations": self.store.list_ablations(),
                 "l2_negative_drafts": self.store.list_l2_drafts(),
+                "board_failovers": self._list_board_failovers(),
             }
             out_json = os.path.join(self.state_dir, "deep_explore_summary.json")
             with open(out_json, "w", encoding="utf-8") as fh:
@@ -623,6 +746,7 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--core-num", type=int, default=1)
     ap.add_argument("--allow-shared-boards", action="store_true", default=False)
     ap.add_argument("--enable-e1-stage", action="store_true", default=False)
+    ap.add_argument("--no-rebaseline-on-board-loss", action="store_true", default=False)
     ap.add_argument("--jobs", type=int, default=16)
     ap.add_argument("--out-html", default=None, help="Optional output path for interactive Deep-Explore HTML report")
     args = ap.parse_args(argv)
@@ -638,6 +762,7 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
         allow_shared_boards=bool(args.allow_shared_boards),
         enable_e1_stage=bool(args.enable_e1_stage),
         compile_jobs=args.jobs,
+        rebaseline_on_board_loss=not bool(args.no_rebaseline_on_board_loss),
     )
     runner = DeepExploreRunner(config=cfg)
     summary = runner.run()

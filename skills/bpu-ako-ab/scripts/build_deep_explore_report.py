@@ -97,6 +97,7 @@ th{color:var(--muted);font-weight:600;background:var(--bg)}
       <button id="btnPattern" type="button">切换 CVD 纹理</button>
     </div>
   </div>
+  <div id="warnBanner"></div>
   <div class="kpis" id="kpiGrid"></div>
   <div class="card">
     <h2 style="margin:0 0 10px;font-size:16px">1. 冠军延迟与有效 MAC 利用率收敛轨迹</h2>
@@ -152,6 +153,12 @@ th{color:var(--muted);font-weight:600;background:var(--bg)}
     const dedupCnt = data.trials.filter(t => t.status === 'NOOP_DEDUP').length;
     const prunedCnt = data.trials.filter(t => t.status === 'PARETO_PRUNED').length;
 
+    const warns = data.warnings || [];
+    document.getElementById('warnBanner').innerHTML = warns.length
+      ? `<div class="card" style="border-color:var(--warn);color:var(--warn)"><b>⚠ 报告指标完整性告警（发布前请核查）：</b><ul style="margin:6px 0 0">` +
+        warns.map(w => `<li>${esc(w)}</li>`).join('') + `</ul></div>`
+      : '';
+
     document.getElementById('kpiGrid').innerHTML = [
       ['基线延迟', `${(base.median_us||0).toFixed(1)} us`, `MAC ${(base.mac_util_pct||0).toFixed(1)}%`],
       ['冠军延迟', `${(champ.median_us||0).toFixed(1)} us`, `${esc(champ.trial_id||'-')} (-${gainPct}%)`],
@@ -194,7 +201,11 @@ th{color:var(--muted);font-weight:600;background:var(--bg)}
       ? `<div style="margin-top:10px"><b>自动沉淀 L2 负向经验草稿 (${data.l2_drafts.length} 条 UNVERIFIED_DRAFT):</b><ul>` +
         data.l2_drafts.map(d => `<li><code>${esc(d.draft_id)}</code> (trial=${esc(d.trial_id)}, 回退 +${d.regression_us.toFixed(1)} us) → <code>${esc(d.yaml_path)}</code></li>`).join('') + `</ul></div>`
       : '';
-    document.getElementById('looSection').innerHTML = ablHtml + draftHtml;
+    const failoverHtml = (data.board_failovers || []).length
+      ? `<div style="margin-top:10px"><b>掉板自动故障转移与同板重定标记录 (${data.board_failovers.length} 次):</b><ul>` +
+        data.board_failovers.map(f => `<li><code>${esc(f.from_board)}</code> → <code>${esc(f.to_board)}</code> (触发=${esc(f.trigger_trial)}, 重测冠军=${esc(f.rebaselined_champion)}: ${Number(f.old_champion_us||0).toFixed(1)} → ${Number(f.new_champion_us||0).toFixed(1)} us)</li>`).join('') + `</ul></div>`
+      : '';
+    document.getElementById('looSection').innerHTML = ablHtml + draftHtml + failoverHtml;
 
     document.querySelector('#trialTable tbody').innerHTML = data.trials.map(t => `<tr>
       <td><b>${esc(t.trial_id)}</b></td><td>${esc(t.stage)}</td><td>${esc(t.family)}</td>
@@ -229,6 +240,20 @@ def generate_deep_explore_html(
         base = store.get_trial("BASE") or (trials[0] if trials else {})
         ablations = store.list_ablations()
         l2_drafts = store.list_l2_drafts()
+        raw_failovers = store.get_state("board_failovers_json", "[]")
+        try:
+            board_failovers = json.loads(raw_failovers) if raw_failovers else []
+        except ValueError:
+            board_failovers = []
+
+    metric_warnings: List[str] = []
+    if trials:
+        if not (base.get("board_median_us") or 0) > 0:
+            metric_warnings.append("Baseline 实测延迟缺失或为 0 us，请检查板端 hwperf 采集结果。")
+        if not (base.get("mac_util_pct") or 0) > 0:
+            metric_warnings.append("Baseline 有效 MAC 利用率为 0%（或有效算力 0 TOPS），请检查 mac_efficiency_waterfall 输入。")
+        if not (champ.get("mac_util_pct") or 0) > 0:
+            metric_warnings.append(f"Champion ({champ.get('trial_id')}) 有效 MAC 利用率为 0%，微架构归因未生效。")
 
     payload = {
         "baseline": {
@@ -241,9 +266,11 @@ def generate_deep_explore_html(
             "median_us": champ.get("board_median_us"),
             "mac_util_pct": champ.get("mac_util_pct"),
         },
+        "warnings": metric_warnings,
         "trials": trials,
         "ablations": ablations,
         "l2_drafts": l2_drafts,
+        "board_failovers": board_failovers if isinstance(board_failovers, list) else [],
     }
     rendered = (
         _HTML_TEMPLATE.replace("__TITLE__", html.escape(title))
@@ -258,7 +285,16 @@ def generate_deep_explore_html(
         _write_juicefs_safe(dst_p, rendered)
         hviz_url = build_hviz_url(dst_p)
 
-    return {"out_html": os.path.abspath(out_html), "bytes": len(rendered), "hviz_url": hviz_url}
+    if metric_warnings:
+        for w in metric_warnings:
+            print(f"[WARN] {w}", file=sys.stderr)
+
+    return {
+        "out_html": os.path.abspath(out_html),
+        "bytes": len(rendered),
+        "hviz_url": hviz_url,
+        "metric_warnings": metric_warnings,
+    }
 
 
 def main(argv: Optional[List[str]] = None) -> int:

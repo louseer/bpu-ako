@@ -488,6 +488,70 @@ def cmd_scan(args: argparse.Namespace) -> None:
                 reverse=True,
             )[:6]
 
+        # Auto-drilldown into pure-Conv sub-prefixes when a parent module contains `hbir.warp`!
+        # (`dt_3in1` empirical lesson: `temporal_fusion.{dynamic,god,road_structure}` contains
+        # `hbir.warp` which cannot be wrapped inside `HpcContext`, hiding pure-Conv sub-modules
+        # like `*.extra_encoder` that save -39.5 MB/run DDR spill when wrapped in L1M HpcContext.)
+        warp_adj_subregions: List[Dict[str, Any]] = []
+        if "hbir.warp" in forbidden:
+            w_sub_map: Dict[str, Dict[str, Any]] = {}
+            w_sub_depth = args.depth + 1
+            for s_idx in g["op_indices"]:
+                s_op = ops[s_idx]
+                s_mod = parse_mod_name(s_op)
+                s_key = _mod_group_key(s_mod, w_sub_depth)
+                if s_key in ("<no_mod>", key):
+                    continue
+                wsb = w_sub_map.setdefault(
+                    s_key,
+                    {
+                        "mod_prefix": s_key,
+                        "op_indices": [],
+                        "ops_list": [],
+                        "conv2d": 0,
+                        "transpose_4d": 0,
+                        "forbidden_ops": collections.Counter(),
+                        "max_act_elems": 0,
+                    },
+                )
+                wsb["op_indices"].append(s_idx)
+                wsb["ops_list"].append(s_op)
+                if s_op.name in ("hbir.conv", "hbir.conv2d", "hbir.convtranspose"):
+                    wsb["conv2d"] += 1
+                elif s_op.name == "hbir.transpose" and s_op.results and _is_4d_tensor(s_op.results[0]):
+                    wsb["transpose_4d"] += 1
+                if s_op.name in FORBIDDEN_IN_HPC_OPS:
+                    wsb["forbidden_ops"][s_op.name] += 1
+                for sr in s_op.results:
+                    if _is_4d_tensor(sr):
+                        elems = 1
+                        for dm in sr.type.shape:
+                            if dm > 0:
+                                elems *= int(dm)
+                        if elems > wsb["max_act_elems"]:
+                            wsb["max_act_elems"] = elems
+
+            for wsb in w_sub_map.values():
+                if (
+                    wsb["conv2d"] >= 2
+                    and not wsb["forbidden_ops"]
+                    and not is_decomposed_sdpa_region(wsb["ops_list"])
+                    and not is_swiglu_or_linear_mlp_region(wsb["ops_list"])
+                ):
+                    w_clusters = QatBcHpcEditor.split_into_contiguous_clusters(wsb["op_indices"], ops)
+                    if len(w_clusters) == 1:
+                        warp_adj_subregions.append({
+                            "mod_prefix": wsb["mod_prefix"],
+                            "parent_prefix": key,
+                            "conv2d": wsb["conv2d"],
+                            "transpose_4d": wsb["transpose_4d"],
+                            "op_count": len(wsb["op_indices"]),
+                            "slice_range": [w_clusters[0][0], w_clusters[0][-1] + 1],
+                            "max_act_elems": wsb["max_act_elems"],
+                            "recommended_memory": "L1M",
+                        })
+            warp_adj_subregions.sort(key=lambda v: (v["conv2d"], v["max_act_elems"]), reverse=True)
+
         ranked.append({
             "mod_prefix": key,
             "eligible": eligible,
@@ -508,6 +572,7 @@ def cmd_scan(args: argparse.Namespace) -> None:
             "perf": p,
             "mem": m_hit,
             "sub_region_drilldown": sub_drilldown,
+            "warp_adjacent_pure_conv_subregions": warp_adj_subregions,
         })
 
     ranked.sort(key=lambda x: (x["eligible"], x["score"]), reverse=True)
@@ -586,6 +651,10 @@ def cmd_scan(args: argparse.Namespace) -> None:
             "then evaluate fine-grained L1M/L2M Block HpcContext (`tiling=None` & `tiling=[(1,1)]`) + full-graph LOO ablation."
         )
 
+    warp_adj_all: List[Dict[str, Any]] = []
+    for item in ranked:
+        warp_adj_all.extend(item.get("warp_adjacent_pure_conv_subregions") or [])
+
     summary = {
         "bc_path": os.path.abspath(args.bc),
         "total_ops": len(ops),
@@ -603,6 +672,7 @@ def cmd_scan(args: argparse.Namespace) -> None:
         "inputs": [(x.name, str(x.type)) for x in fn.flatten_inputs],
         "outputs": [(x.name, str(x.type)) for x in fn.flatten_outputs],
         "top_candidates": ranked[: args.top],
+        "warp_adjacent_pure_conv_subregions": warp_adj_all[:12],
         "shared_4d_fanout_tensors": shared_4d_fanout[:20],
     }
 
@@ -630,6 +700,17 @@ def cmd_scan(args: argparse.Namespace) -> None:
             f"{item['cluster_count']:4d} {item['recommended_l1m_block_count']:3d} "
             f"{item['conv2d']:5d} {item['transpose_4d']:5d} {us:8.1f} {sp:7.2f} {item['mod_prefix']} | {fl}"
         )
+
+    if warp_adj_all:
+        print(
+            f"\nWarp-Adjacent Pure-Conv Sub-Prefixes ({len(warp_adj_all)} found — safe L1M HpcContext targets without hbir.warp; require full-graph LOO ablation):"
+        )
+        for wsb in warp_adj_all[:8]:
+            wrng = f"[{wsb['slice_range'][0]},{wsb['slice_range'][1]})"
+            print(
+                f"  {wrng:>13s} conv={wsb['conv2d']:3d} tr4d={wsb['transpose_4d']:3d} "
+                f"mem={wsb['recommended_memory']} {wsb['mod_prefix']} (inside {wsb['parent_prefix']})"
+            )
 
     if shared_4d_fanout:
         print(f"\nShared 4D fanout tensors needing hoist_shared_nhwc_view ({len(shared_4d_fanout)} found, top 8):")

@@ -29,9 +29,19 @@ Built-in E0 Passes (0-Byte Bit-Exact, IEEE-754 verified):
      Reassociate chained `((X + s0) + s1) + s2` where `s_i` are tiny/broadcast `0.0`-mul
      keep-alive placeholders (`numel(s_i) << numel(X)`) into `X + ((s0 + s1) + s2)`, removing
      redundant full-tensor `X` VAE passes while preserving input liveness and exact bit value.
+  6. `E-WARP-BATCH` (`enable_warp_batch_fusion`):
+     Pure-E0 multi-frame `hbir.warp` batch fusion: detects `B >= 2` sibling single-frame
+     `hbir.warp([1, H, W, C], [1, H, W, 2])` chains concatenated along `dim=1` (`[1, *, H, W]`),
+     where the `B` feature inputs are contiguous channel slices `[k*C : (k+1)*C]` of a common
+     `[1, >=B*C, H, W]` source tensor, the `B` grid inputs are contiguous batch slices `[k : k+1]`
+     of a common `[>=B, H, W, 2]` grid tensor, and all `B` branches share identical `feat_fq`,
+     `grid_fq`, `out_fq`, and `hbir.warp` interpolation/expansion attributes. Rewrites the `B`
+     fragmented single-frame warps into a single batched `hbir.warp([B, H, W, C], [B, H, W, 2])`
+     with foldable `hbir.reshape` entry/exit, eliminating `B-1` warp launches, upstream duplicate
+     activation copies, and `0-TOPS` TAE scheduling cliffs (`-352 us` / `-33.8 MB` on `dt_3in1`).
 
 Built-in Opt-In E1-Eligible Pass (scanned by default, OFF on E0 trunk unless opted in):
-  6. `E-POSTNORM-F16` (`enable_f16_mul_roundtrip_elim`):
+  7. `E-POSTNORM-F16` (`enable_f16_mul_roundtrip_elim`):
      Fold `cast_type(f16->f32)` + `hbir.mul(f32)` + `cast_type(f32->f16)` -> native `hbir.mul(f16)`.
      Bit-exact on some subgraphs (`post_mod_norm_attn.out_mul`) and E1-safe on others; therefore
      kept opt-in (`False` by default on E0 trunk, auto-surfaced in `scan` & E1 probe).
@@ -50,9 +60,12 @@ from equiv_passes_cse_redund import (
 
 try:
     from hbdk4.compiler._mlir_libs._mlir.ir import (
+        ArrayAttr,
+        BoolAttr,
         FloatAttr,
         InsertionPoint,
         IntegerAttr,
+        IntegerType,
         Operation,
         RankedTensorType,
         Value,
@@ -60,7 +73,7 @@ try:
     from hbdk4.compiler.dialects import hbir as hbir_dialect
     from hbdk4.compiler.ops import hbir
 except ImportError:  # allow pure-Python unit tests without hbdk4 installed
-    FloatAttr = InsertionPoint = IntegerAttr = Operation = RankedTensorType = Value = Any  # type: ignore
+    ArrayAttr = BoolAttr = FloatAttr = InsertionPoint = IntegerAttr = IntegerType = Operation = RankedTensorType = Value = Any  # type: ignore
     hbir_dialect = None  # type: ignore
     hbir = None  # type: ignore
 
@@ -417,6 +430,273 @@ def _match_f16_mul_roundtrip_sites(block: Any) -> List[Tuple[Any, Any, Any, Any]
 
 
 # ---------------------------------------------------------------------------
+# Pass 6: `E-WARP-BATCH` (Pure-E0 0-Byte Bit-Exact Multi-Frame `hbir.warp` Batching)
+# ---------------------------------------------------------------------------
+def verify_contiguous_warp_batch_group(
+    feat_slices: Sequence[Tuple[Sequence[int], Sequence[int], Sequence[int]]],
+    grid_slices: Sequence[Tuple[Sequence[int], Sequence[int], Sequence[int]]],
+    feat_src_shape: Sequence[int],
+    grid_src_shape: Sequence[int],
+    branch_c: int,
+    h: int,
+    w: int,
+    quant_and_warp_sigs: Sequence[str],
+) -> Optional[Dict[str, int]]:
+    """Pure-Python verifier (directly unit-testable without `hbdk4`) proving that `B >= 2`
+    sibling single-frame `hbir.warp([1, H, W, C], [1, H, W, 2])` branches are 100% 0-Byte
+    Bit-Exact equivalent to a single batched `hbir.warp([B, H, W, C], [B, H, W, 2])`.
+
+    Exact E0 algebraic invariants checked:
+      1. `B >= 2` branches, all sharing identical `feat_fq`, `grid_fq`, `out_fq`, and `warp`
+         attributes (`len(set(quant_and_warp_sigs)) == 1`, per-tensor scale/bits).
+      2. Common feature source has shape `[1, C_total, H, W]` and branch `k` slices contiguous
+         channels `[c0 + k*C : c0 + (k+1)*C]` with unit step `[1, 1, 1, 1]`.
+      3. Common grid source has shape `[B_total, H, W, 2]` and branch `k` slices contiguous
+         batch frames `[g0 + k : g0 + k + 1]` with unit step `[1, 1, 1, 1]`.
+    """
+    b = len(feat_slices)
+    if b < 2 or len(grid_slices) != b or len(quant_and_warp_sigs) != b:
+        return None
+    if branch_c <= 0 or h <= 0 or w <= 0:
+        return None
+    if len(set(quant_and_warp_sigs)) != 1:
+        return None
+    if len(feat_src_shape) != 4 or int(feat_src_shape[0]) != 1:
+        return None
+    if int(feat_src_shape[2]) != h or int(feat_src_shape[3]) != w:
+        return None
+    if len(grid_src_shape) != 4 or int(grid_src_shape[1]) != h or int(grid_src_shape[2]) != w or int(grid_src_shape[3]) != 2:
+        return None
+
+    c_start0: Optional[int] = None
+    g_start0: Optional[int] = None
+    for k in range(b):
+        fb, fe, fs = [int(x) for x in feat_slices[k][0]], [int(x) for x in feat_slices[k][1]], [int(x) for x in feat_slices[k][2]]
+        gb, ge, gs = [int(x) for x in grid_slices[k][0]], [int(x) for x in grid_slices[k][1]], [int(x) for x in grid_slices[k][2]]
+        if len(fb) != 4 or len(fe) != 4 or fs != [1, 1, 1, 1]:
+            return None
+        if len(gb) != 4 or len(ge) != 4 or gs != [1, 1, 1, 1]:
+            return None
+        if fb[0] != 0 or fe[0] != 1 or fb[2] != 0 or fe[2] != h or fb[3] != 0 or fe[3] != w:
+            return None
+        if gb[1] != 0 or ge[1] != h or gb[2] != 0 or ge[2] != w or gb[3] != 0 or ge[3] != 2:
+            return None
+        if c_start0 is None or g_start0 is None:
+            c_start0 = fb[1]
+            g_start0 = gb[0]
+        if fb[1] != c_start0 + k * branch_c or fe[1] != c_start0 + (k + 1) * branch_c:
+            return None
+        if gb[0] != g_start0 + k or ge[0] != g_start0 + k + 1:
+            return None
+
+    assert c_start0 is not None and g_start0 is not None
+    c_end = c_start0 + b * branch_c
+    g_end = g_start0 + b
+    if c_start0 < 0 or c_end > int(feat_src_shape[1]):
+        return None
+    if g_start0 < 0 or g_end > int(grid_src_shape[0]):
+        return None
+
+    return {
+        "B": b,
+        "C": branch_c,
+        "H": h,
+        "W": w,
+        "feat_c_begin": c_start0,
+        "feat_c_end": c_end,
+        "feat_full_source": int(c_start0 == 0 and c_end == int(feat_src_shape[1])),
+        "grid_b_begin": g_start0,
+        "grid_b_end": g_end,
+        "grid_full_source": int(g_start0 == 0 and g_end == int(grid_src_shape[0])),
+    }
+
+
+def _static_shape_of(val: Any) -> Optional[Tuple[int, ...]]:
+    ty = getattr(val, "type", None)
+    if ty is not None and hasattr(ty, "shape"):
+        try:
+            sh = tuple(int(d) for d in ty.shape)
+            return sh if all(d > 0 for d in sh) else None
+        except Exception:
+            return None
+    return None
+
+
+def _unwrap_barrier_bwd(val: Any) -> Any:
+    ow = getattr(val, "owner", None)
+    if ow is not None and str(getattr(ow, "name", "")) == "qnt.barrier" and len(ow.operands) == 1:
+        return ow.operands[0]
+    return val
+
+
+def _canonical_attr_sig(op: Any, ignore_keys: Sequence[str] = ("_xq_info",)) -> str:
+    ig = set(ignore_keys)
+    items = sorted((str(na.name), str(na.attr)) for na in op.attributes if str(na.name) not in ig)
+    return "|".join(f"{k}={v}" for k, v in items)
+
+
+def _match_single_frame_warp_branch(val: Any) -> Optional[Dict[str, Any]]:
+    v = _unwrap_barrier_bwd(val)
+    out_fq = getattr(v, "owner", None)
+    if out_fq is None or str(getattr(out_fq, "name", "")) != "qnt.const_fake_quant" or len(out_fq.operands) != 1:
+        return None
+    if "axis" in _attr_map(out_fq):  # per-channel axis quant not allowed across reshaped batch/channel
+        return None
+    out_tr = getattr(_unwrap_barrier_bwd(out_fq.operands[0]), "owner", None)
+    if out_tr is None or str(getattr(out_tr, "name", "")) != "hbir.transpose" or len(out_tr.operands) != 1:
+        return None
+    if _int_list(out_tr, "dims") != [0, 3, 1, 2]:
+        return None
+    warp = getattr(_unwrap_barrier_bwd(out_tr.operands[0]), "owner", None)
+    if warp is None or str(getattr(warp, "name", "")) != "hbir.warp" or len(warp.operands) != 2:
+        return None
+    in_tr = getattr(_unwrap_barrier_bwd(warp.operands[0]), "owner", None)
+    grid_fq = getattr(_unwrap_barrier_bwd(warp.operands[1]), "owner", None)
+    if in_tr is None or str(getattr(in_tr, "name", "")) != "hbir.transpose" or len(in_tr.operands) != 1:
+        return None
+    if _int_list(in_tr, "dims") != [0, 2, 3, 1]:
+        return None
+    if grid_fq is None or str(getattr(grid_fq, "name", "")) != "qnt.const_fake_quant" or len(grid_fq.operands) != 1:
+        return None
+    if "axis" in _attr_map(grid_fq):
+        return None
+    feat_fq = getattr(_unwrap_barrier_bwd(in_tr.operands[0]), "owner", None)
+    grid_slice = getattr(_unwrap_barrier_bwd(grid_fq.operands[0]), "owner", None)
+    if feat_fq is None or str(getattr(feat_fq, "name", "")) != "qnt.const_fake_quant" or len(feat_fq.operands) != 1:
+        return None
+    if "axis" in _attr_map(feat_fq):
+        return None
+    if grid_slice is None or str(getattr(grid_slice, "name", "")) != "hbir.slice" or len(grid_slice.operands) < 1:
+        return None
+    feat_slice = getattr(_unwrap_barrier_bwd(feat_fq.operands[0]), "owner", None)
+    if feat_slice is None or str(getattr(feat_slice, "name", "")) != "hbir.slice" or len(feat_slice.operands) < 1:
+        return None
+
+    w_sh = _static_shape_of(warp.results[0])
+    g_sh = _static_shape_of(grid_fq.results[0])
+    if w_sh is None or g_sh is None or len(w_sh) != 4 or len(g_sh) != 4:
+        return None
+    if w_sh[0] != 1 or g_sh[0] != 1 or g_sh[3] != 2 or w_sh[1] != g_sh[1] or w_sh[2] != g_sh[2]:
+        return None
+
+    feat_fq_sig = _canonical_attr_sig(feat_fq)
+    out_fq_sig = _canonical_attr_sig(out_fq)
+    grid_fq_sig = _canonical_attr_sig(grid_fq)
+    warp_sig = _canonical_attr_sig(warp)
+    sig = f"ffq({feat_fq_sig})|gfq({grid_fq_sig})|ofq({out_fq_sig})|w({warp_sig})"
+    return {
+        "feat_slice": feat_slice,
+        "feat_fq": feat_fq,
+        "in_tr": in_tr,
+        "grid_slice": grid_slice,
+        "grid_fq": grid_fq,
+        "warp": warp,
+        "out_tr": out_tr,
+        "out_fq": out_fq,
+        "H": w_sh[1],
+        "W": w_sh[2],
+        "C": w_sh[3],
+        "sig": sig,
+    }
+
+
+def _match_warp_batch_sites(block: Any) -> List[Dict[str, Any]]:
+    """Scan `hbir.concat(dim=1)` ops for contiguous siblingruns of `B >= 2` single-frame
+    `hbir.warp` chains slicing a common `[1, *, H, W]` feature tensor and `[*, H, W, 2]` grid."""
+    sites: List[Dict[str, Any]] = []
+    for op in list(block.operations):
+        if str(op.name) != "hbir.concat" or len(op.operands) < 2 or len(op.results) != 1:
+            continue
+        if len(list(op.results[0].uses)) == 0:
+            continue
+        attrs = _attr_map(op)
+        if "dim" not in attrs:
+            continue
+        try:
+            dim = int(IntegerAttr(attrs["dim"]).value)
+        except Exception:
+            continue
+        if dim != 1:
+            continue
+        out_sh = _static_shape_of(op.results[0])
+        if out_sh is None or len(out_sh) != 4 or out_sh[0] != 1:
+            continue
+
+        n_ops = len(op.operands)
+        parsed = [_match_single_frame_warp_branch(op.operands[i]) for i in range(n_ops)]
+        i = 0
+        runs_in_concat: List[Dict[str, Any]] = []
+        while i < n_ops:
+            br0 = parsed[i]
+            if br0 is None:
+                i += 1
+                continue
+            feat_src = _unwrap_barrier_bwd(br0["feat_slice"].operands[0])
+            grid_src = _unwrap_barrier_bwd(br0["grid_slice"].operands[0])
+            feat_src_sh = _static_shape_of(feat_src)
+            grid_src_sh = _static_shape_of(grid_src)
+            if feat_src_sh is None or grid_src_sh is None:
+                i += 1
+                continue
+
+            j = i + 1
+            while j < n_ops and parsed[j] is not None:
+                brj = parsed[j]
+                assert brj is not None
+                if (
+                    _unwrap_barrier_bwd(brj["feat_slice"].operands[0]) != feat_src
+                    or _unwrap_barrier_bwd(brj["grid_slice"].operands[0]) != grid_src
+                    or brj["C"] != br0["C"]
+                    or brj["H"] != br0["H"]
+                    or brj["W"] != br0["W"]
+                    or brj["sig"] != br0["sig"]
+                ):
+                    break
+                j += 1
+
+            if j - i >= 2:
+                run_brs = [parsed[k] for k in range(i, j)]
+                f_slices = [
+                    (_int_list(b["feat_slice"], "begin"), _int_list(b["feat_slice"], "end"), _int_list(b["feat_slice"], "step"))
+                    for b in run_brs
+                    if b is not None
+                ]
+                g_slices = [
+                    (_int_list(b["grid_slice"], "begin"), _int_list(b["grid_slice"], "end"), _int_list(b["grid_slice"], "step"))
+                    for b in run_brs
+                    if b is not None
+                ]
+                sigs = [b["sig"] for b in run_brs if b is not None]
+                meta = verify_contiguous_warp_batch_group(
+                    f_slices, g_slices, feat_src_sh, grid_src_sh, br0["C"], br0["H"], br0["W"], sigs
+                )
+                if meta is not None:
+                    runs_in_concat.append({
+                        "start_operand_idx": i,
+                        "end_operand_idx": j,
+                        "branches": run_brs,
+                        "feat_src": feat_src,
+                        "grid_src": grid_src,
+                        "meta": meta,
+                    })
+                    i = j
+                    continue
+            i += 1
+
+        if runs_in_concat:
+            mod = (
+                parse_mod_from_loc(runs_in_concat[0]["branches"][0]["warp"])
+                or parse_mod_from_loc(op)
+            )
+            sites.append({
+                "concat_op": op,
+                "runs": runs_in_concat,
+                "mod": mod,
+            })
+    return sites
+
+
+# ---------------------------------------------------------------------------
 # Public Scan & Apply Entrypoints
 # ---------------------------------------------------------------------------
 def scan_bev_patterns(module) -> Dict[str, Any]:
@@ -429,14 +709,20 @@ def scan_bev_patterns(module) -> Dict[str, Any]:
     ln_tr_pairs = _match_ln_pre_transpose_pairs(block)
     cat_flat_cnt = _match_concat_flatten_ops(block)
     keepalive_chains = _match_zero_keepalive_chains(block)
+    warp_batch_sites = _match_warp_batch_sites(block)
     f16_mul_sites = _match_f16_mul_roundtrip_sites(block)
 
+    warp_branches_saved = sum(
+        sum(int(r["meta"]["B"]) - 1 for r in s["runs"])
+        for s in warp_batch_sites
+    )
     total_e0 = (
         len(homog_sites)
         + len(sat_clips)
         + len(ln_tr_pairs)
         + cat_flat_cnt
         + sum(len(ch) - 1 for ch in keepalive_chains)
+        + warp_branches_saved
     )
 
     return {
@@ -449,6 +735,15 @@ def scan_bev_patterns(module) -> Dict[str, Any]:
         "concat_flatten_count": cat_flat_cnt,
         "zero_keepalive_chain_count": len(keepalive_chains),
         "zero_keepalive_adds_saved": sum(len(ch) - 1 for ch in keepalive_chains),
+        "warp_batch_fusion_count": len(warp_batch_sites),
+        "warp_batch_branches_saved": warp_branches_saved,
+        "warp_batch_fusion_sites": [
+            {
+                "mod": s["mod"],
+                "runs": [dict(r["meta"]) for r in s["runs"]],
+            }
+            for s in warp_batch_sites
+        ],
         "total_e0_pattern_hits": total_e0,
         "e1_f16_mul_roundtrip_count": len(f16_mul_sites),
         "e1_f16_mul_roundtrip_mods": sorted({parse_mod_from_loc(s[0]) for s in f16_mul_sites if parse_mod_from_loc(s[0])})[:20],
@@ -463,6 +758,7 @@ def apply_bev_patterns(
     enable_layernorm_pre_transpose: bool = True,
     enable_concat_flatten: bool = True,
     enable_zero_keepalive_reassoc: bool = True,
+    enable_warp_batch_fusion: bool = True,
     enable_f16_mul_roundtrip_elim: bool = False,
     allow_mod_prefixes: Sequence[str] = (),
     deny_mod_prefixes: Sequence[str] = (),
@@ -488,6 +784,8 @@ def apply_bev_patterns(
         "layernorm_pre_transpose": 0,
         "concat_flatten": 0,
         "zero_keepalive_adds_saved": 0,
+        "warp_batch_fusion_groups": 0,
+        "warp_batch_branches_saved": 0,
         "f16_mul_roundtrip_elim": 0,
         "dce_erased": 0,
     }
@@ -606,7 +904,175 @@ def apply_bev_patterns(
                 tail_op.results[0].replace_all_uses_with(_val_of(new_add))
                 stats["zero_keepalive_adds_saved"] += len(chain) - 1
 
-        # 6. E-POSTNORM-F16 (opt-in; OFF on E0 trunk by default)
+        # 6. E-WARP-BATCH (pure-E0 0-Byte multi-frame `hbir.warp` batch fusion)
+        if enable_warp_batch_fusion:
+            ctx = module.module.context
+            i64_ty = IntegerType.get_signless(64, ctx)
+
+            def _i64_arr(vals: Sequence[int]) -> Any:
+                return ArrayAttr.get([IntegerAttr.get(i64_ty, int(v)) for v in vals], ctx)
+
+            reshape_proto = next(
+                (o for o in block.operations if str(o.name) == "hbir.reshape" and "foldable" in _attr_map(o)),
+                None,
+            )
+            foldable_attr = (
+                reshape_proto.attributes["foldable"]
+                if reshape_proto is not None
+                else BoolAttr.get(True, ctx)
+            )
+
+            for site in _match_warp_batch_sites(block):
+                cat_op = site["concat_op"]
+                first_warp = site["runs"][0]["branches"][0]["warp"]
+                if not (_mod_permitted(first_warp) or _mod_permitted(cat_op)):
+                    continue
+                elem_ty = cat_op.results[0].type.element_type
+
+                def _rt(sh: Sequence[int]) -> Any:
+                    return RankedTensorType.get([int(x) for x in sh], elem_ty)
+
+                new_cat_operands = list(cat_op.operands)
+                # Replace runs from right to left so operand indices stay valid
+                for run in reversed(site["runs"]):
+                    s_idx = int(run["start_operand_idx"])
+                    e_idx = int(run["end_operand_idx"])
+                    meta = run["meta"]
+                    b_dim = int(meta["B"])
+                    c_dim = int(meta["C"])
+                    h_dim = int(meta["H"])
+                    w_dim = int(meta["W"])
+                    br0 = run["branches"][0]
+                    feat_val = run["feat_src"]
+                    grid_val = run["grid_src"]
+
+                    with InsertionPoint(cat_op):
+                        if not meta["feat_full_source"]:
+                            cb, ce = int(meta["feat_c_begin"]), int(meta["feat_c_end"])
+                            f_sl = Operation.create(
+                                "hbir.slice",
+                                results=[_rt([1, b_dim * c_dim, h_dim, w_dim])],
+                                operands=[feat_val],
+                                attributes={
+                                    "begin": _i64_arr([0, cb, 0, 0]),
+                                    "end": _i64_arr([1, ce, h_dim, w_dim]),
+                                    "step": _i64_arr([1, 1, 1, 1]),
+                                    "foldable": foldable_attr,
+                                },
+                                loc=br0["feat_slice"].location,
+                            )
+                            feat_val = f_sl.results[0]
+
+                        if not meta["grid_full_source"]:
+                            gb, ge = int(meta["grid_b_begin"]), int(meta["grid_b_end"])
+                            g_sl = Operation.create(
+                                "hbir.slice",
+                                results=[_rt([b_dim, h_dim, w_dim, 2])],
+                                operands=[grid_val],
+                                attributes={
+                                    "begin": _i64_arr([gb, 0, 0, 0]),
+                                    "end": _i64_arr([ge, h_dim, w_dim, 2]),
+                                    "step": _i64_arr([1, 1, 1, 1]),
+                                    "foldable": foldable_attr,
+                                },
+                                loc=br0["grid_slice"].location,
+                            )
+                            grid_val = g_sl.results[0]
+
+                        feat_qnt = Operation.create(
+                            "qnt.const_fake_quant",
+                            results=[feat_val.type],
+                            operands=[feat_val],
+                            attributes=_attr_map(br0["feat_fq"]),
+                            loc=br0["feat_fq"].location,
+                        )
+                        feat_res = Operation.create(
+                            "hbir.reshape",
+                            results=[_rt([b_dim, c_dim, h_dim, w_dim])],
+                            operands=[feat_qnt.results[0]],
+                            attributes={
+                                "shape": _i64_arr([b_dim, c_dim, h_dim, w_dim]),
+                                "foldable": foldable_attr,
+                            },
+                            loc=br0["feat_slice"].location,
+                        )
+                        feat_tr = Operation.create(
+                            "hbir.transpose",
+                            results=[_rt([b_dim, h_dim, w_dim, c_dim])],
+                            operands=[feat_res.results[0]],
+                            attributes=_attr_map(br0["in_tr"]),
+                            loc=br0["in_tr"].location,
+                        )
+                        grid_qnt = Operation.create(
+                            "qnt.const_fake_quant",
+                            results=[grid_val.type],
+                            operands=[grid_val],
+                            attributes=_attr_map(br0["grid_fq"]),
+                            loc=br0["grid_fq"].location,
+                        )
+                        warp_batched = Operation.create(
+                            "hbir.warp",
+                            results=[_rt([b_dim, h_dim, w_dim, c_dim])],
+                            operands=[feat_tr.results[0], grid_qnt.results[0]],
+                            attributes=_attr_map(br0["warp"]),
+                            loc=br0["warp"].location,
+                        )
+                        out_tr = Operation.create(
+                            "hbir.transpose",
+                            results=[_rt([b_dim, c_dim, h_dim, w_dim])],
+                            operands=[warp_batched.results[0]],
+                            attributes=_attr_map(br0["out_tr"]),
+                            loc=br0["out_tr"].location,
+                        )
+                        out_res = Operation.create(
+                            "hbir.reshape",
+                            results=[_rt([1, b_dim * c_dim, h_dim, w_dim])],
+                            operands=[out_tr.results[0]],
+                            attributes={
+                                "shape": _i64_arr([1, b_dim * c_dim, h_dim, w_dim]),
+                                "foldable": foldable_attr,
+                            },
+                            loc=br0["out_fq"].location,
+                        )
+                        out_qnt = Operation.create(
+                            "qnt.const_fake_quant",
+                            results=[_rt([1, b_dim * c_dim, h_dim, w_dim])],
+                            operands=[out_res.results[0]],
+                            attributes=_attr_map(br0["out_fq"]),
+                            loc=br0["out_fq"].location,
+                        )
+
+                    new_cat_operands[s_idx:e_idx] = [out_qnt.results[0]]
+                    stats["warp_batch_fusion_groups"] += 1
+                    stats["warp_batch_branches_saved"] += b_dim - 1
+
+                if len(new_cat_operands) == 1:
+                    # Preserve outer concat `_xq_info` if any before bypassing 1-input concat
+                    cat_attrs = _attr_map(cat_op)
+                    if "_xq_info" in cat_attrs:
+                        with InsertionPoint(cat_op):
+                            new_cat = Operation.create(
+                                "hbir.concat",
+                                results=[cat_op.results[0].type],
+                                operands=new_cat_operands,
+                                attributes=cat_attrs,
+                                loc=cat_op.location,
+                            )
+                        cat_op.results[0].replace_all_uses_with(new_cat.results[0])
+                    else:
+                        cat_op.results[0].replace_all_uses_with(new_cat_operands[0])
+                else:
+                    with InsertionPoint(cat_op):
+                        new_cat = Operation.create(
+                            "hbir.concat",
+                            results=[cat_op.results[0].type],
+                            operands=new_cat_operands,
+                            attributes=_attr_map(cat_op),
+                            loc=cat_op.location,
+                        )
+                    cat_op.results[0].replace_all_uses_with(new_cat.results[0])
+
+        # 7. E-POSTNORM-F16 (opt-in; OFF on E0 trunk by default)
         if enable_f16_mul_roundtrip_elim:
             for mul_op, a_val, b_val, cast_out in _match_f16_mul_roundtrip_sites(block):
                 if not _mod_permitted(mul_op):

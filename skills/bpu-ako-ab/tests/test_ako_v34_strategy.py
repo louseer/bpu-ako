@@ -397,6 +397,114 @@ class TestModule4E1ProbeIntegration(unittest.TestCase):
             ["head.god"],
         )
 
+    def test_debug_false_occ_0tops_cliff_and_warp_batch_and_adj_subprefix(self) -> None:
+        # 1) Arrange: debug=False decoded_doc (`details=[[]]`) + ACU occ_doc with a 557 us 0-TOPS
+        #    TAE cliff at [12676, 13233] us and 60 fragmented AAE micro-launches (total AAE < 400 us!)
+        decoded_empty = {"details": [[]]}
+        occ_events = [
+            [2, 0, 0.0, 12676.0, 1],       # TAE busy before cliff
+            [2, 0, 13233.0, 45755.0, 2],   # TAE busy after cliff
+            [0, 0, 12680.0, 12980.0, 3],   # LOAD during cliff
+            [5, 0, 12700.0, 13150.0, 4],   # TRANS during cliff
+        ]
+        for k in range(60):
+            st = 12685.0 + k * 8.0
+            occ_events.append([6, 0, st, st + 3.0, 100 + k])  # 60 tiny AAE launches (180 us total < 300 us!)
+        occ_doc = {
+            "units": ["LOAD", "STORE", "TAE", "VAE", "VPU", "TRANS", "AAE"],
+            "events": occ_events,
+            "vpu_breakdown": [{"kernel": "Warp2dSI16", "calls": 34, "union_us": 2022.8}],
+            "summary": {
+                "latency_us": 45754.8,
+                "l1m_avg_mb": 3.32,
+                "l1m_peak_mb": 7.61,
+                "ddr_st_act_mb": 144.2,
+                "unit_busy_us": {
+                    "LOAD": 11000.0,
+                    "STORE": 3679.0,
+                    "TAE": 28985.0,
+                    "VAE": 21084.0,
+                    "VPU": 18383.0,
+                    "TRANS": 9288.0,
+                    "AAE": 180.0,
+                },
+            },
+            "segments": [],
+        }
+
+        # Act: run outer-loop triage with empty prof_summary + debug=False decoded + occ_doc
+        opps = so.identify_opportunities(
+            prof_summary={},
+            occ_doc=occ_doc,
+            decoded_doc=decoded_empty,
+            backend="qat_bc",
+        )
+        cliff_opps = [o for o in opps if o["type"] == "TAE-cliff-0tops"]
+        self.assertEqual(len(cliff_opps), 1)
+        self.assertIn("12.68~13.23ms", cliff_opps[0]["location"])
+        self.assertTrue(any("E-WARP-BATCH" in lv for lv in cliff_opps[0]["candidate_layers"]))
+
+        # 2) Arrange & Act: plan-qat-bc candidate generation with seeded CSE/REDUND + E-WARP-BATCH +
+        #    CONTAINS_WARP_HOIST_REQUIRED parent drilled down to pure-Conv `*.extra_encoder`
+        scan_doc = {
+            "regime": "REGIME_1",
+            "ref_hbm_info": {"l2m_mib": 12.0},
+            "top_candidates": [
+                {
+                    "mod_prefix": "task_bev_encoder.temporal_fusion.dynamic",
+                    "eligible": True,
+                    "conv2d": 7,
+                    "flags": ["CONTAINS_WARP_HOIST_REQUIRED"],
+                    "warp_adjacent_pure_conv_subregions": [
+                        {
+                            "mod_prefix": "task_bev_encoder.temporal_fusion.dynamic.extra_encoder",
+                            "conv2d": 4,
+                            "recommended_memory": "L1M",
+                        }
+                    ],
+                }
+            ],
+        }
+        eq_scan = {
+            "live_op_counts": {"hbir.conv": 350, "hbir.warp": 6},
+            "e_cse": {"total_cse_eliminated": 0},
+            "e_redund": {"bypassed_redundant_fqs": 0},
+            "e_bev_patterns": {
+                "homog_separable_1d_count": 0,
+                "f16_sat_clip_count": 0,
+                "layernorm_pre_transpose_count": 0,
+                "concat_flatten_count": 0,
+                "zero_keepalive_adds_saved": 0,
+                "warp_batch_fusion_count": 1,
+                "warp_batch_branches_saved": 3,
+                "total_e0_pattern_hits": 3,
+            },
+            "e_fuse_unlocked_after_cse": {"conv1x1_group_count": 0, "linear_group_count": 0},
+        }
+        seed_recipe = {
+            "source_model_id": "prior_champ",
+            "source_tier": "e0",
+            "equiv_spec": {"enable_cse": True, "enable_redundancy_elim": True},
+            "hpc_recipe": {"regions": []},
+            "compile_opts_patch": {},
+        }
+        steps = aud.generate_candidates_from_scan(
+            scan_doc=scan_doc,
+            base_compile_opts={"opt": 2},
+            equiv_scan_doc=eq_scan,
+            seed_recipe_doc=seed_recipe,
+            occ_doc=occ_doc,
+        )
+        d_warp = [s for s in steps if s["name"] == "e0_warp_batch_fusion"]
+        self.assertEqual(len(d_warp), 1)
+        self.assertTrue(d_warp[0]["equiv_spec"]["enable_warp_batch_fusion"])
+
+        c_steps = [s for s in steps if s["layer"] == "c"]
+        self.assertEqual(len(c_steps), 1)
+        reg0 = c_steps[0]["recipe"]["regions"][0]
+        self.assertEqual(reg0["prefix"], "task_bev_encoder.temporal_fusion.dynamic.extra_encoder")
+        self.assertEqual(reg0["memory"], "L1M")
+
 
 if __name__ == "__main__":
     unittest.main()

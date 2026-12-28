@@ -22,6 +22,7 @@ import numpy as np
 try:
     from hbdk4.compiler._mlir_libs._mlir.ir import (
         ArrayAttr,
+        DenseElementsAttr,
         FloatAttr,
         InsertionPoint,
         IntegerAttr,
@@ -32,6 +33,7 @@ try:
     from hbdk4.compiler.ops import hbir
 except ModuleNotFoundError:  # Allow offline unit tests on hosts without hbdk4
     ArrayAttr: Any = object
+    DenseElementsAttr: Any = object
     FloatAttr: Any = object
     InsertionPoint: Any = object
     IntegerAttr: Any = object
@@ -555,8 +557,22 @@ def _sink_scalar_binary_into_const_concat(block, ctx) -> int:
                     if folded is None:
                         possible = False
                         break
-                    c_new = hbir.constant(folded.reshape(list(br_ty.shape)).astype(np_dt))
-                    new_branches.append(getattr(c_new, "value", c_new))
+                    folded_arr = np.ascontiguousarray(folded.reshape(list(br_ty.shape)).astype(np_dt))
+                    if np_dt == np.float16:
+                        # hbdk4 `hbir.constant(fp16_arr)` returns an f32 result type on an f16 DenseElementsAttr
+                        # which fails MLIR verify; construct via DenseElementsAttr so attr & result stay f16.
+                        c_attr = DenseElementsAttr.get(folded_arr)
+                        c_op = Operation.create(
+                            "hbir.constant",
+                            results=[c_attr.type],
+                            operands=[],
+                            attributes={"values": c_attr},
+                            loc=op.location,
+                        )
+                        new_branches.append(c_op.results[0])
+                    else:
+                        c_new = hbir.constant(folded_arr)
+                        new_branches.append(getattr(c_new, "value", c_new))
                 else:
                     ops_pair = [br, scalar_val] if cat_on_lhs else [scalar_val, br]
                     sub_op = Operation.create(

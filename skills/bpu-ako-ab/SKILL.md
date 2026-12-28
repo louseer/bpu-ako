@@ -270,7 +270,7 @@ python3 ~/.claude/skills/bpu-ako-ab/scripts/ako_unified_driver.py report \
 | `references/aidi-setup.md` | 配置 AIDI 开发机 venv、4 板公钥与 `aidi-inf-cli` 远程批量编译时 |
 | `scripts/compiler_presets.py` | AKO v3.4 编译器 `explicit_env` 分层预设（`B1_SAFE_CORE` / `B2_GRAPH_CLEANUP` / 信号门控 `B3_CONDITIONAL`）、硬禁列表与宿主 env 净化器 |
 | `scripts/l2_kb_advisor.py` | AKO v3.4 Layer-2 `knowledge_cards` 检索器与可执行负向守卫过滤引擎（`advise-kb`，自动接入 `triage` 与 `plan-qat-bc`） |
-| `scripts/summarize_opportunities.py` | 外层循环自动识别 5 类瓶颈机会（含 `AAE-skew` 6 核偏斜、`exposed_us` 临界路径暴露时间、TAE gap ≥30 us 聚类与 L2 知识卡片关联） |
+| `scripts/summarize_opportunities.py` | 外层循环自动识别瓶颈机会（含 **`TAE-cliff-0tops` 0-TOPS 算力悬崖 × 碎片化 `AAE`/`Warp2dSI16` 联合检测，支持 `debug=False` ACU `occ.json` 时间线回退**、`AAE-skew` 6 核偏斜、`exposed_us` 临界路径暴露时间、TAE gap ≥30 us 聚类与 L2 知识卡片关联） |
 | `scripts/ako_unified_driver.py` | 统一驱动：`triage`、`plan-qat-bc`（v3.4 `d→b→c` + Preset + micro-grid + AIDI Wave A + L2 守卫）、`plan-balance-refine`（Wave B）、`advise-kb`、`probe-e1`（编译前 3-Seed E1 敏感度预筛）、`apply-step`、`init-e1-branch`、`match-recipe`、`export-recipes`、`register-recipe`、`sync-kb`、`kb-portal`、`report` |
 | `scripts/kb_config.py` | 全局共享知识库解析器与多端同步引擎：按 `CLI > AKO_RECIPE_KB > ~/.ako/config.json > OE-bucket > /workspace/ako_recipes_kb > ~/.ako/recipes_kb` 自动定位，支持本地镜像与 `ssh tar` 拉推同步 |
 | `scripts/build_kb_portal.py` | 共享知识库交互式 `hviz` 管理门户生成器（配合 `scripts/kb_portal_template.py`）：整合 Layer 1 已验证配方 + Layer 2 `knowledge_cards`，内嵌 YAML/SH/JSON/bc_patch（规避 `hviz` 452）、6 大视图与零后端变更闭环；`export-recipes` 自动触发重建 |

@@ -111,13 +111,13 @@ B2_MULTICORE_SYNC_FA: Dict[str, str] = {
 }
 
 # Stage-2 Micro-architectural search space for `deep-explore` (strictly E0 bit-exact)
+# Note: `HBDK_DEV_B30_LOAD_BURST_LEN` and `HBDK_DEV_B30_STORE_BURST_LEN` non-default overrides (`8`, `15`)
+# are excluded because they trigger J6P BPU exception 557 + `arm-smmu-v3 CMD_SYNC timeout` hardware hangs!
 B4_MICROARCH_SPACE: Dict[str, Tuple[str, ...]] = {
     "CODEGEN_MAX_TILING_NUM": ("6000", "12000", "24000"),
     "CODEGEN_KEEP_PARTIAL_SIZE": ("0", "65536", "262144"),
     "DEV_B30_ENABLE_REDUCE_SLICE_LAYOUT": ("0", "1"),
     "DEV_B30_SET_ARBITRATION_PRIORITY": ("0", "1"),
-    "HBDK_DEV_B30_LOAD_BURST_LEN": ("-1", "15"),
-    "HBDK_DEV_B30_STORE_BURST_LEN": ("-1", "15"),
 }
 
 # E1-only SDPA stacks (strictly restricted to `ako/e1-opt` branch; R-02 split for `neg-ef34a73290ad`)
@@ -568,6 +568,12 @@ def _check_numeric_guard(key: str, val: str, allow_large_dp_search: bool) -> Opt
                 return f"neg-seed-dp-max-lg-over-100: MAX_LAYER_GROUP_SIZE={val} > {MAX_AUTO_LAYER_GROUP_SIZE} compile blowup"
         except ValueError:
             return f"Invalid integer for {key}: {val}"
+    if key in ("HBDK_DEV_B30_LOAD_BURST_LEN", "HBDK_DEV_B30_STORE_BURST_LEN"):
+        if val.strip() not in ("", "-1"):
+            return (
+                f"neg-ota22-b30-burst-smmu-hang: {key}={val} (non-default RDMA/WDMA burst override) "
+                "triggers J6P BPU exception 557 + arm-smmu-v3 CMD_SYNC timeout hardware hang; keep default -1"
+            )
     return None
 
 

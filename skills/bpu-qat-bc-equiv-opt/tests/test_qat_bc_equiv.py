@@ -174,19 +174,64 @@ class TestQatBcEquivDecoupled(unittest.TestCase):
         self.assertEqual(iso["toxic_deny_prefixes"], ["head.god"])
         self.assertEqual(iso["combined_verdict"], "PASS_HIGH_CONF")
 
-        # Verify v3.4 CLI flags exist on run_qat_bc_equiv.py
+        # Verify v3.4+ CLI flags exist on run_qat_bc_equiv.py (including E-WARP-BATCH)
         parser = cli_mod.build_parser()
         ns_bev = parser.parse_args([
             "apply", "--bc", "in.bc", "--out-bc", "out.bc",
             "--enable-homog-separable-1d", "--enable-f16-sat-clip-bypass",
             "--enable-layernorm-pre-transpose", "--enable-concat-flatten",
-            "--enable-zero-keepalive-reassoc",
+            "--enable-zero-keepalive-reassoc", "--enable-warp-batch-fusion",
         ])
         self.assertTrue(ns_bev.enable_homog_separable_1d)
         self.assertTrue(ns_bev.enable_f16_sat_clip_bypass)
         self.assertTrue(ns_bev.enable_layernorm_pre_transpose)
         self.assertTrue(ns_bev.enable_concat_flatten)
         self.assertTrue(ns_bev.enable_zero_keepalive_reassoc)
+        self.assertTrue(ns_bev.enable_warp_batch_fusion)
+
+    def test_e_warp_batch_fusion_contiguous_verifier_and_rejections(self):
+        # Arrange: B=4 road_structure pattern ([1, 128, 512, 256] sliced into 4x [1, 32, 512, 256],
+        # grid [4, 512, 256, 2] sliced into 4x [1, 512, 256, 2], identical quant/warp sigs)
+        f_slices = [([0, k * 32, 0, 0], [1, (k + 1) * 32, 512, 256], [1, 1, 1, 1]) for k in range(4)]
+        g_slices = [([k, 0, 0, 0], [k + 1, 512, 256, 2], [1, 1, 1, 1]) for k in range(4)]
+        sigs = ["ffq(q8)|gfq(q16)|ofq(q8)|w(bilinear)"] * 4
+
+        # Act & Assert: full-source B=4 match
+        meta = ep_bev.verify_contiguous_warp_batch_group(
+            f_slices, g_slices, (1, 128, 512, 256), (4, 512, 256, 2), 32, 512, 256, sigs
+        )
+        self.assertIsNotNone(meta)
+        assert meta is not None
+        self.assertEqual(meta["B"], 4)
+        self.assertEqual(meta["C"], 32)
+        self.assertEqual(meta["feat_full_source"], 1)
+        self.assertEqual(meta["grid_full_source"], 1)
+
+        # Partial contiguous sub-slice (e.g. channels 32..96 out of 128, frames 1..3 out of 4) -> valid with full=0
+        sub_meta = ep_bev.verify_contiguous_warp_batch_group(
+            f_slices[1:3], g_slices[1:3], (1, 128, 512, 256), (4, 512, 256, 2), 32, 512, 256, sigs[:2]
+        )
+        self.assertIsNotNone(sub_meta)
+        assert sub_meta is not None
+        self.assertEqual(sub_meta["B"], 2)
+        self.assertEqual(sub_meta["feat_full_source"], 0)
+        self.assertEqual(sub_meta["grid_full_source"], 0)
+
+        # Reject non-contiguous channel order (swapped frames 1 and 2)
+        swapped_f = [f_slices[0], f_slices[2], f_slices[1], f_slices[3]]
+        self.assertIsNone(
+            ep_bev.verify_contiguous_warp_batch_group(
+                swapped_f, g_slices, (1, 128, 512, 256), (4, 512, 256, 2), 32, 512, 256, sigs
+            )
+        )
+
+        # Reject mismatched per-branch quant scale signature (strict E0 guard)
+        bad_sigs = ["ffq(q8)|gfq(q16)|ofq(q8)|w(bilinear)"] * 3 + ["ffq(q8_alt)|gfq(q16)|ofq(q8)|w(bilinear)"]
+        self.assertIsNone(
+            ep_bev.verify_contiguous_warp_batch_group(
+                f_slices, g_slices, (1, 128, 512, 256), (4, 512, 256, 2), 32, 512, 256, bad_sigs
+            )
+        )
 
 
 if __name__ == "__main__":

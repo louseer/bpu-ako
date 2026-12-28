@@ -61,6 +61,7 @@ description: 'Export-free Horizon BPU (J6P / nash-p & S6P / nash-starry-p) HpcCo
 3. **严防 7 大硬禁区与百层 Mega-HPC 反模式**：
    - 自动拦截：① 包裹 `hbir.warp`；② 跨边界拆断 6D `pixel_shuffle`；③ 3×3/halo 卷积强加真实空间切分 `tiling`（`num > 1`，如 `(-3, 32)` / `(1, 2)`）或 `vpuPrefetch`（非切分哨兵 `tiling=[(1, 1)]` 安全放行）；④ 包裹 `hbir.softmax` / 分解态 Attention SDPA；⑤ 融合出口悬空 `activation_pre_process`；⑥ 包裹无 Conv2d 的纯 Linear / SwiGLU MLP；⑦ 3D token 区域套 Generic `HpcContext`（`Codegen Failed`）。
    - 对 `>16` Conv 的模块优先采用细粒度块级切分（每块 `<=12` Conv），并在全图整合时用 `loo-ablate` / `--skip-regions` 剔除边际负收益区域。
+   - **含 `hbir.warp` 父模块的邻域纯卷积子模块下钻（`warp_adjacent_pure_conv_subregions`）+ 33-env IO-Aligned 切片先验**：当父前缀（如 `temporal_fusion.{dynamic,god,road_structure}`）含 `hbir.warp`（`CONTAINS_WARP_HOIST_REQUIRED`）时，`scan_and_slice_bc.py scan` 自动下钻识别无禁区纯卷积子模块（如 `*.extra_encoder`，推荐 `L1M`）；切片验证务必继承全图完整 `explicit_env` 与 `--ref-hbm` 端口对齐以防符号翻转，且多个邻域子区回填全图后**必须经 `apply_full_recipe.py loo-ablate` 实测剔除跨层组争用回吐项**（如 `dt_3in1` 中 `dyn.extra_encoder` 保留 `-39.5 MB`，而 `god.extra_encoder` 因全图回吐 `+55 us` 由 LOO 剔除）。
 4. **共用开发机与共用开发板安全红线**：
    - 编译端：脚本内置宿主机 `loadavg` 自适应降并发，且 `--cache-dir` 自动采用 **Warm-Cache-First** 两阶段桶预热，严禁在冷缓存上同时并发多个相同配置的整网编译造成 CPU 争用与重复编译。
    - 板卡端：严禁 `RemoteBPU`；只用授权空闲板卡（跑前验 `bpu0..3/ratio == 0`），手动 SSH+SCP 至独立 `/tmp/oe_hpc_*` 并在 `finally` 中彻底清理。

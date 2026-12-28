@@ -158,7 +158,8 @@ def cmd_scan(args: argparse.Namespace) -> None:
         f"E-REDUND={sum(redund_sim.values())} rewrites | "
         f"E-BEV[homog={bev_raw['homog_separable_1d_count']}, sat_clip={bev_raw['f16_sat_clip_count']}, "
         f"ln_tr={bev_raw['layernorm_pre_transpose_count']}, cat_flat={bev_raw['concat_flatten_count']}, "
-        f"keepalive={bev_raw['zero_keepalive_adds_saved']}] | "
+        f"keepalive={bev_raw['zero_keepalive_adds_saved']}, "
+        f"warp_batch={bev_raw.get('warp_batch_fusion_count', 0)}(-{bev_raw.get('warp_batch_branches_saved', 0)} warps)] | "
         f"E-FUSE Conv1x1={fuse_after_cse['conv1x1_group_count']} groups "
         f"Linear(strict)={fuse_after_cse['linear_group_count']} groups "
         f"Linear(qkv-norm-isolated)={fuse_after_cse_relaxed_qkv['linear_group_count']} groups | "
@@ -211,6 +212,7 @@ def cmd_apply(args: argparse.Namespace) -> None:
     enable_ln_pre_tr = bool(getattr(args, "enable_layernorm_pre_transpose", False) or spec.get("enable_layernorm_pre_transpose", False))
     enable_cat_flat = bool(getattr(args, "enable_concat_flatten", False) or spec.get("enable_concat_flatten", False))
     enable_keepalive = bool(getattr(args, "enable_zero_keepalive_reassoc", False) or spec.get("enable_zero_keepalive_reassoc", False))
+    enable_warp_batch = bool(getattr(args, "enable_warp_batch_fusion", False) or spec.get("enable_warp_batch_fusion", False))
     enable_f16_mul_rt = bool(getattr(args, "enable_f16_mul_roundtrip_elim", False) or spec.get("enable_f16_mul_roundtrip_elim", False))
     enable_tok_2d = bool(getattr(args, "enable_token_2d_balance", False) or spec.get("enable_token_2d_balance", False))
     enable_ch_pad = bool(getattr(args, "enable_channel_pad_align", False) or spec.get("enable_channel_pad_align", False))
@@ -251,7 +253,7 @@ def cmd_apply(args: argparse.Namespace) -> None:
         report["passes_applied"]["bc_patch"] = patch_stats or {"applied": True}
 
     # 1.5. Built-in reusable E0 structural BEV/DiT/Transformer passes (zero hardcoded Mod names)
-    if any((enable_homog_1d, enable_sat_clip, enable_ln_pre_tr, enable_cat_flat, enable_keepalive)):
+    if any((enable_homog_1d, enable_sat_clip, enable_ln_pre_tr, enable_cat_flat, enable_keepalive, enable_warp_batch)):
         report["passes_applied"]["e_bev_patterns"] = apply_bev_patterns(
             mod,
             enable_homog_separable_1d=enable_homog_1d,
@@ -259,6 +261,7 @@ def cmd_apply(args: argparse.Namespace) -> None:
             enable_layernorm_pre_transpose=enable_ln_pre_tr,
             enable_concat_flatten=enable_cat_flat,
             enable_zero_keepalive_reassoc=enable_keepalive,
+            enable_warp_batch_fusion=enable_warp_batch,
             enable_f16_mul_roundtrip_elim=False,
         )
 
@@ -340,6 +343,7 @@ def cmd_apply(args: argparse.Namespace) -> None:
             enable_layernorm_pre_transpose=False,
             enable_concat_flatten=False,
             enable_zero_keepalive_reassoc=False,
+            enable_warp_batch_fusion=False,
             enable_f16_mul_roundtrip_elim=True,
             allow_mod_prefixes=m_allow,
             deny_mod_prefixes=m_deny,
@@ -419,6 +423,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_app.add_argument("--enable-layernorm-pre-transpose", action="store_true", default=False, help="Enable E0 Pass E-LN-PRE-TR (hoist param-free layernorm before invariant-axis transpose)")
     sp_app.add_argument("--enable-concat-flatten", action="store_true", default=False, help="Enable E0 Pass E-CAT-FLATTEN (flatten single-use same-axis nested concats)")
     sp_app.add_argument("--enable-zero-keepalive-reassoc", action="store_true", default=False, help="Enable E0 Pass E-ZERO-KEEPALIVE (reassociate *0.0 keepalive add chains)")
+    sp_app.add_argument("--enable-warp-batch-fusion", action="store_true", default=False, help="Enable E0 Pass E-WARP-BATCH (batch contiguous multi-frame hbir.warp sibling slices into a single B-frame warp)")
     sp_app.add_argument("--enable-f16-mul-roundtrip-elim", action="store_true", default=False, help="Enable opt-in Pass E-POSTNORM-F16 (fold f16->f32->mul->f16 -> native f16 mul)")
     sp_app.add_argument("--enable-token-2d-balance", action="store_true", default=False, help="Enable E0 Pass E-TOKEN-2D-BALANCE (2D spatial factorization for [B,1,N,C] token convs and E0-safe 3D linears)")
     sp_app.add_argument("--enable-channel-pad-align", action="store_true", default=False, help="Enable E0 Pass E-CHANNEL-PAD-ALIGN (K32 zero-slice paired channel alignment)")

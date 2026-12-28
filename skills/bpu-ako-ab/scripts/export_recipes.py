@@ -305,6 +305,7 @@ def _extract_recipe_hints(
             "enable_layernorm_pre_transpose",
             "enable_concat_flatten",
             "enable_zero_keepalive_reassoc",
+            "enable_warp_batch_fusion",
             "enable_f16_mul_roundtrip_elim",
             "enable_token_2d_balance",
             "enable_channel_pad_align",
