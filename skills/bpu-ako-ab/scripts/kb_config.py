@@ -25,6 +25,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -246,28 +247,54 @@ def sync_via_ssh_tar(
 
     if direction == "pull":
         os.makedirs(local_abs, exist_ok=True)
-        excl_str = " ".join(excludes)
-        remote_cmd = f"tar -C {remote_dir} {excl_str} -cf - ."
+        rsync_bin = shutil.which("rsync")
+        if rsync_bin:
+            proc_rs = subprocess.run(
+                [rsync_bin, "-az", "--delete", *excludes, f"{remote_host}:{remote_dir.rstrip('/')}/", f"{local_abs.rstrip('/')}/"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+            if proc_rs.returncode == 0:
+                idx_p = os.path.join(local_abs, "index.json")
+                return {
+                    "mode": "rsync_pull",
+                    "src": f"{remote_host}:{remote_dir}",
+                    "dst": local_abs,
+                    "index_sha256": sha256_file(idx_p) if os.path.isfile(idx_p) else None,
+                    "remote_host": remote_host,
+                    "remote_dir": remote_dir,
+                }
+        excl_str = " ".join(shlex.quote(x) for x in excludes)
+        remote_cmd = f"tar -C {shlex.quote(remote_dir)} {excl_str} -czf - ."
         with tempfile.TemporaryDirectory(prefix="ako_kb_pull_") as stage:
-            p_ssh = subprocess.Popen(
-                ["ssh", remote_host, remote_cmd],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-            p_tar = subprocess.Popen(
-                ["tar", "-C", stage, "-xf", "-"],
-                stdin=p_ssh.stdout,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-            assert p_ssh.stdout is not None
-            p_ssh.stdout.close()
-            _, tar_err = p_tar.communicate()
-            _, ssh_err = p_ssh.communicate()
-            if p_ssh.returncode != 0 or p_tar.returncode != 0:
+            archive_p = os.path.join(stage, "_pull_bundle.tar.gz")
+            with open(archive_p, "wb") as out_fh:
+                proc_ssh = subprocess.run(
+                    ["ssh", "-n", "-o", "ControlPath=none", remote_host, remote_cmd],
+                    stdout=out_fh,
+                    stderr=subprocess.PIPE,
+                    check=False,
+                )
+            if proc_ssh.returncode != 0:
                 raise RuntimeError(
-                    f"SSH pull failed (ssh_rc={p_ssh.returncode}, tar_rc={p_tar.returncode}): "
-                    f"ssh={ssh_err.decode(errors='replace').strip()} tar={tar_err.decode(errors='replace').strip()}"
+                    f"SSH pull failed (ssh_rc={proc_ssh.returncode}): "
+                    f"{proc_ssh.stderr.decode(errors='replace').strip()}"
+                )
+            proc_tar = subprocess.run(
+                ["tar", "-C", stage, "-xzf", archive_p],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+            try:
+                os.unlink(archive_p)
+            except OSError:
+                pass
+            if proc_tar.returncode != 0:
+                raise RuntimeError(
+                    f"SSH pull tar extract failed (tar_rc={proc_tar.returncode}): "
+                    f"{proc_tar.stderr.decode(errors='replace').strip()}"
                 )
             res = sync_local_mirror(stage, local_abs, include_heavy_sidecars=include_heavy_sidecars, delete_stale=True)
             res["mode"] = "ssh_pull"
@@ -284,7 +311,7 @@ def sync_via_ssh_tar(
             "import fcntl, json, os, shutil, sys, tempfile; "
             "rdir = sys.argv[1]; os.makedirs(rdir, exist_ok=True); "
             "stage = tempfile.mkdtemp(prefix='ako_kb_push_stage_'); "
-            "import subprocess; subprocess.run(['tar', '-C', stage, '-xf', '-'], check=True); "
+            "import subprocess; subprocess.run(['tar', '-C', stage, '-xzf', '-'], check=True); "
             "lk_fd = os.open('/tmp/.ako_kb_cas_merge.lock', os.O_CREAT | os.O_RDWR, 0o666); "
             "fcntl.flock(lk_fd, fcntl.LOCK_EX); "
             "s_idx = os.path.join(stage, 'index.json'); r_idx = os.path.join(rdir, 'index.json'); "
@@ -301,7 +328,7 @@ def sync_via_ssh_tar(
         )
         remote_cmd = f"python3 -c {json.dumps(remote_py)} {json.dumps(remote_dir)}"
         p_tar = subprocess.Popen(
-            ["tar", "-C", local_abs, *excludes, "-cf", "-", "."],
+            ["tar", "-C", local_abs, *excludes, "-czf", "-", "."],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )

@@ -49,8 +49,13 @@ if _THIS_DIR not in sys.path:
 
 import kb_config as _kb_config  # noqa: E402
 import kb_portal_template as _tpl  # noqa: E402
+from substrate.agentic_hbdk_bridge import (  # noqa: E402
+    FORBIDDEN_MULTICORE_ENV_KEYS,
+    FORBIDDEN_SEARCH_OPT_KEYS,
+    load_agentic_hbdk_modules,
+)
 
-PORTAL_SCHEMA_VERSION = "ako-kb-portal-v1"
+PORTAL_SCHEMA_VERSION = "ako-kb-portal-v2"
 DEFAULT_PORTAL_FILENAME = "kb_portal.html"
 PORTAL_LATEST_MANIFEST = "portal_latest.json"
 PORTAL_LOADER_FILENAME = "kb_portal_latest.html"
@@ -260,10 +265,17 @@ def _load_recipe_bundle(kb_dir: str, entry: Dict[str, Any]) -> Dict[str, Any]:
     if isinstance(base_us, (int, float)) and isinstance(final_us, (int, float)):
         delta_us = round(float(final_us) - float(base_us), 2)
 
+    lifecycle_status = str(entry.get("status") or "active").strip().lower()
+    engine = str(entry.get("engine") or resolved.get("engine") or "python_hbdk4")
+
     return {
         "id": stem,
         "model_id": model_id,
         "tier": tier,
+        "status": lifecycle_status,
+        "superseded_by": str(entry.get("superseded_by") or ""),
+        "quarantine_reason": str(entry.get("quarantine_reason") or ""),
+        "engine": engine,
         "backend": entry.get("backend") or "qat_bc",
         "chip": entry.get("chip") or contract.get("chip") or "J6P",
         "march": entry.get("march") or contract.get("march") or "nash-p",
@@ -317,6 +329,184 @@ def _load_recipe_bundle(kb_dir: str, entry: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+_MULTICORE_CARD_MARKERS = (
+    "multicore",
+    "splitinfo",
+    "dev_splitinfo_path",
+    "post-scg-sync",
+    "scg-internal",
+    "scg_sync",
+    "task-parallel-core",
+    "core-placement",
+)
+_L2M_SEARCH_CARD_MARKERS = (
+    "cand-seed-l2m-budget",
+    "cand-seed-l2m-smart-budget",
+    "l2m_budget_sweep",
+    "search_max_l2m",
+)
+
+
+def _classify_v4_card_scope(card: Dict[str, Any]) -> str:
+    """Classify whether a card belongs to AKO v4.0 active single-core/locked-L2M scope.
+
+    Negative guardrail cards (`negative_patterns`) remain `active` because they prevent bad moves;
+    candidate/gap/repair cards proposing multi-core splitting or L2M budget search are tagged so
+    engineers see at a glance that AKO v4.0 locks baseline core count & L2M contract.
+    """
+    kind = str(card.get("kind") or "candidate_cards")
+    if kind == "negative_patterns":
+        return "active"
+    cid = str(card.get("id") or "").lower()
+    hkey = str(card.get("hint_key") or card.get("pattern_key") or "").lower()
+    payload_txt = json.dumps(card.get("payload") or {}, ensure_ascii=False).lower()
+    env_txt = json.dumps(card.get("env_values") or {}, ensure_ascii=False).lower()
+    probe = " ".join([cid, hkey, payload_txt, env_txt])
+    if any(m in probe for m in _MULTICORE_CARD_MARKERS):
+        return "excluded_multicore"
+    if any(m in probe for m in _L2M_SEARCH_CARD_MARKERS):
+        return "excluded_l2m_search"
+    return "active"
+
+
+def _collect_compiler_capabilities() -> Dict[str, Any]:
+    """Extract `agentic HBDK v0.3.1` 293-entry env visibility & 81-entry `CapabilityRegistry` when present."""
+    ag = load_agentic_hbdk_modules()
+    caps_mod = (ag.get("modules") or {}).get("capabilities")
+    if caps_mod is None:
+        return {
+            "available": False,
+            "agentic_hbdk_version": None,
+            "summary": {
+                "env_visibility_total": 0,
+                "e0_bit_exact_count": 0,
+                "e1_near_exact_count": 0,
+                "excluded_scope_count": 0,
+                "capability_entries_count": 0,
+            },
+            "env_entries": [],
+            "capabilities": [],
+        }
+
+    vis_map: Dict[str, str] = {}
+    source_commit = ""
+    try:
+        if hasattr(caps_mod, "load_compiler_env_visibility"):
+            vis_doc = caps_mod.load_compiler_env_visibility()
+            if isinstance(vis_doc, dict):
+                source_commit = str(vis_doc.get("source_commit") or "")
+                raw_ev = vis_doc.get("env_visibility")
+                if isinstance(raw_ev, dict):
+                    vis_map = {str(k): str(v) for k, v in raw_ev.items()}
+    except Exception:
+        pass
+
+    bit_exact_envs = set()
+    near_exact_envs = set()
+    quarantined_envs = set()
+    cap_dicts: List[Dict[str, Any]] = []
+    env_to_cap: Dict[str, Dict[str, Any]] = {}
+    try:
+        if hasattr(caps_mod, "get_quarantined_env_vars"):
+            quarantined_envs = {str(x) for x in (caps_mod.get_quarantined_env_vars() or ())}
+        raw_caps = caps_mod.builtin_capabilities() if hasattr(caps_mod, "builtin_capabilities") else []
+        for item in raw_caps:
+            d = item.as_dict() if hasattr(item, "as_dict") else dict(getattr(item, "__dict__", {}))
+            hk = str(d.get("hint_key") or "").lower()
+            all_envs = [str(e) for e in (d.get("all_env_vars") or [])]
+            is_mc = any(e in FORBIDDEN_MULTICORE_ENV_KEYS for e in all_envs) or any(
+                t in hk for t in ("multicore", "splitinfo", "scg")
+            )
+            is_l2m = any("L2M_SIZE" in e.upper() or e in FORBIDDEN_SEARCH_OPT_KEYS for e in all_envs) or (
+                "l2m" in hk and "budget" in hk
+            )
+            v4_status = "excluded_multicore" if is_mc else ("excluded_l2m_locked" if is_l2m else "active")
+            compact_c = {
+                "hint_key": str(d.get("hint_key") or ""),
+                "namespace": str(d.get("namespace") or ""),
+                "status": str(d.get("status") or ""),
+                "numerical_tier": str(d.get("numerical_tier") or ""),
+                "platforms": [str(p) for p in (d.get("platforms") or [])],
+                "compiler_passes": [str(p) for p in (d.get("compiler_passes") or [])],
+                "bottleneck_signals": [str(b) for b in (d.get("bottleneck_signals") or [])],
+                "all_env_vars": all_envs,
+                "quarantined": bool(d.get("quarantined", False)),
+                "summary": str(d.get("summary") or ""),
+                "v4_scope_status": v4_status,
+            }
+            cap_dicts.append(compact_c)
+            for ev in all_envs:
+                env_to_cap.setdefault(ev, compact_c)
+
+        if hasattr(caps_mod, "derive_registry_track_a_env_sets"):
+            try:
+                reg = (
+                    caps_mod.CapabilityRegistry.load_default()
+                    if hasattr(caps_mod.CapabilityRegistry, "load_default")
+                    else caps_mod.CapabilityRegistry()
+                )
+                sets = caps_mod.derive_registry_track_a_env_sets(reg)
+            except TypeError:
+                sets = caps_mod.derive_registry_track_a_env_sets()
+            if isinstance(sets, tuple) and len(sets) >= 2:
+                bit_exact_envs = {str(x) for x in sets[0]}
+                near_exact_envs = {str(x) for x in sets[1]}
+    except Exception:
+        pass
+
+    all_env_names = sorted(set(vis_map.keys()) | set(env_to_cap.keys()) | bit_exact_envs | near_exact_envs)
+    env_entries: List[Dict[str, Any]] = []
+    e0_cnt = 0
+    e1_cnt = 0
+    excl_cnt = 0
+    for env_name in all_env_names:
+        cap_ref = env_to_cap.get(env_name)
+        is_mc = env_name in FORBIDDEN_MULTICORE_ENV_KEYS or (
+            cap_ref is not None and cap_ref.get("v4_scope_status") == "excluded_multicore"
+        )
+        is_l2m = "L2M_SIZE" in env_name.upper() or (
+            cap_ref is not None and cap_ref.get("v4_scope_status") == "excluded_l2m_locked"
+        )
+        if is_mc or is_l2m:
+            v4_role = "excluded_scope"
+            excl_cnt += 1
+        elif env_name in quarantined_envs or (cap_ref and cap_ref.get("quarantined")):
+            v4_role = "quarantined"
+        elif env_name in bit_exact_envs:
+            v4_role = "e0_bit_exact"
+            e0_cnt += 1
+        elif env_name in near_exact_envs:
+            v4_role = "e1_near_exact"
+            e1_cnt += 1
+        else:
+            v4_role = "internal_or_diagnostic"
+        env_entries.append({
+            "env": env_name,
+            "visibility": vis_map.get(env_name, "unlisted"),
+            "v4_role": v4_role,
+            "hint_key": cap_ref["hint_key"] if cap_ref else "",
+            "numerical_tier": cap_ref["numerical_tier"] if cap_ref else "",
+            "compiler_passes": cap_ref["compiler_passes"] if cap_ref else [],
+            "summary": cap_ref["summary"] if cap_ref else "",
+        })
+
+    return {
+        "available": bool(vis_map or cap_dicts),
+        "agentic_hbdk_version": ag.get("version"),
+        "visibility_source_commit": source_commit,
+        "summary": {
+            "env_visibility_total": len(vis_map),
+            "indexed_env_total": len(env_entries),
+            "e0_bit_exact_count": e0_cnt,
+            "e1_near_exact_count": e1_cnt,
+            "excluded_scope_count": excl_cnt,
+            "capability_entries_count": len(cap_dicts),
+        },
+        "env_entries": env_entries,
+        "capabilities": cap_dicts,
+    }
+
+
 def _compact_card(kc_dir: str, card: Dict[str, Any]) -> Dict[str, Any]:
     """Normalize a Layer-2 knowledge card and embed its raw YAML text for offline/hviz viewing."""
     cp = str(card.get("card_path") or "")
@@ -356,6 +546,8 @@ def _compact_card(kc_dir: str, card: Dict[str, Any]) -> Dict[str, Any]:
         "recommended_when": card.get("recommended_when"),
         "avoid_when": card.get("avoid_when"),
         "guards": card.get("guards") if isinstance(card.get("guards"), list) else [],
+        "guard_rule": card.get("guard_rule") if isinstance(card.get("guard_rule"), dict) else None,
+        "v4_scope_status": _classify_v4_card_scope(card),
         "improvement_pct": card.get("improvement_pct"),
         "occurrences": card.get("occurrences"),
         "succeeded": card.get("succeeded"),
@@ -421,12 +613,15 @@ def collect_portal_data(
             "digest_md": digest_md or "",
         })
 
-    # Models registry (merge Layer-1 recipe status onto Layer-2 registered models)
+    # Models registry (merge active Layer-1 recipe status onto Layer-2 registered models)
     recipe_by_model: Dict[str, List[Dict[str, Any]]] = {}
     for r in recipes:
+        if r.get("status", "active") != "active":
+            continue
         recipe_by_model.setdefault(r["model_id"], []).append({
             "id": r["id"],
             "tier": r["tier"],
+            "status": r.get("status", "active"),
             "gain_pct": r["gain_pct"],
             "final_median_us": r["final_median_us"],
             "baseline_median_us": r["baseline_median_us"],
@@ -466,8 +661,10 @@ def collect_portal_data(
             "norm_mod_prefixes": _slice_list(sig_doc.get("norm_mod_prefixes"), 15),
         })
 
-    # Ensure any Layer-1 recipe model absent from knowledge_cards/models.json still appears
+    # Ensure any active Layer-1 recipe model absent from knowledge_cards/models.json still appears
     for r in recipes:
+        if r.get("status", "active") != "active":
+            continue
         mid = r["model_id"]
         if mid not in seen_model_ids:
             seen_model_ids.add(mid)
@@ -533,9 +730,17 @@ def collect_portal_data(
     if not card_pools and isinstance((kc_idx.get("provenance") or {}).get("card_pools"), list):
         card_pools = kc_idx["provenance"]["card_pools"]
 
+    active_recipes = [r for r in recipes if r.get("status", "active") == "active"]
+    compiler_caps = _collect_compiler_capabilities()
+
     oe_base = _infer_oe_uri_base(kb_abs, oe_uri_base)
     meta = {
         "schema_version": PORTAL_SCHEMA_VERSION,
+        "ako_version": "4.0",
+        "scope_policy": {
+            "multicore_schemes": "excluded (single/baseline core count locked)",
+            "l2m_compile_params": "locked_to_baseline_contract (removed from search space)",
+        },
         "built_at_utc": _now_utc_iso(),
         "kb_dir": kb_abs,
         "oe_uri_base": oe_base,
@@ -550,14 +755,20 @@ def collect_portal_data(
         "cards_index_generated_at": str(kc_idx.get("generated_at_utc") or ""),
         "cards_index_sha256": kc_idx_sha,
         "has_knowledge_cards": has_kc,
-        "tiers_summary": recipe_idx.get("tiers_summary") or {"e0": sum(1 for r in recipes if r["tier"] == "e0"), "e1": sum(1 for r in recipes if r["tier"] == "e1")},
+        "active_recipes_count": len(active_recipes),
+        "inactive_recipes_count": len(recipes) - len(active_recipes),
+        "tiers_summary": {
+            "e0": sum(1 for r in active_recipes if r["tier"] in ("e0", "e0_pfir")),
+            "e1": sum(1 for r in active_recipes if r["tier"] == "e1"),
+        },
         "counts": kc_idx.get("counts") or {},
         "endpoints": [
             {"name": "OE-bucket (Canonical)", "path": _kb_config.DEFAULT_OE_KB_DIR, "mode": "JuiceFS RW (Single Source of Truth)"},
-            {"name": "dev5090-034", "path": "~/.ako/recipes_kb -> OE-bucket", "mode": "Direct JuiceFS RW"},
+            {"name": "Local Mac (Control)", "path": "~/.ako/recipes_kb", "mode": "SSH Tar Mirror (ako kb sync)"},
             {"name": "rtx5090 host", "path": "~/.ako/recipes_kb -> OE-bucket", "mode": "Direct JuiceFS RW + Container Mirror"},
-            {"name": "lq-gpu-dev-5090 container", "path": "/workspace/ako_recipes_kb", "mode": "Local Bind Mirror (sync-kb pull)"},
-            {"name": "Local Mac", "path": "~/.ako/recipes_kb", "mode": "SSH Tar Mirror (sync-kb pull)"},
+            {"name": "lq-gpu-dev-5090 container", "path": "/workspace/ako_recipes_kb", "mode": "Local Bind Mirror (ako kb sync)"},
+            {"name": "dev5090-034", "path": "~/.ako/recipes_kb -> OE-bucket", "mode": "Direct JuiceFS RW"},
+            {"name": "bd4090", "path": "~/.ako/recipes_kb", "mode": "Mac-Relayed Clean Mirror (exclude .bc/.hbm/_r*.html)"},
         ],
     }
 
@@ -565,6 +776,7 @@ def collect_portal_data(
         "meta": meta,
         "recipes": recipes,
         "cards": cards,
+        "compiler_capabilities": compiler_caps,
         "families": families,
         "models": models,
         "experiments": experiments,
@@ -745,8 +957,11 @@ def build_kb_portal(
         "hviz_latest_url": data["meta"]["hviz_latest_url"],
         "sha256": html_sha,
         "recipes_count": len(data["recipes"]),
+        "active_recipes_count": data["meta"]["active_recipes_count"],
+        "inactive_recipes_count": data["meta"]["inactive_recipes_count"],
         "tiers_summary": data["meta"]["tiers_summary"],
         "cards_count": len(data["cards"]),
+        "compiler_envs_count": ((data.get("compiler_capabilities") or {}).get("summary") or {}).get("env_visibility_total", 0),
         "models_count": len(data["models"]),
     }
     _write_text_safe(latest_manifest_path, json.dumps(manifest_payload, indent=2, ensure_ascii=False) + "\n")

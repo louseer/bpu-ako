@@ -25,7 +25,7 @@ import json
 import os
 import subprocess
 import sys
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 _SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPTS_DIR not in sys.path:
@@ -201,30 +201,153 @@ def cmd_v4_explore(args: argparse.Namespace) -> None:
     _write_or_print(summary, args.out_json)
 
 
+_G1_FIXED_POLLUTED_VARS: Tuple[str, ...] = (
+    "LD_PRELOAD",
+    "PYTHONSTARTUP",
+    "PYTHONPATH",
+    "ALLOW_ANY_TRANS_LAYOUT",
+    "CODEGEN_DP_LOG_DUMP",
+    "CODEGEN_ENABLE",
+    "CODEGEN_INFO_DUMP",
+    "CODEGEN_INFO_PATH",
+    "CODEGEN_KEEP_PARTIAL_SIZE",
+    "CODEGEN_MAX_TILING_NUM",
+    "COMPRESS_ENABLE",
+    "CORE_NUM",
+    "DEV_HBM_MERGE_BPU_ENTRY_CALLS",
+    "DEV_PRINT_UTIL",
+    "DEV_SPLITINFO_DUMP",
+    "DEV_SPLITINFO_PATH",
+    "ESTIMATION_ENABLE",
+    "MAX_LAYER_GROUP_SIZE",
+    "MAX_SYNC_LAYERS",
+    "MIX_SOFTMAX_DETECT",
+    "MIX_SOFTMAX_VAE_RATIO",
+    "MIX_SOFTMAX_VPU_RATIO",
+)
+_G1_POLLUTED_PREFIXES: Tuple[str, ...] = ("HBDK_", "DEV_", "XQENGINE_", "B30_")
+_G1_WHITELIST_KEYS = frozenset({"HBDK_PYTHON", "HBDK_PYTHONPATH"})
+EXIT_G1_STRICT_CLEAN_FAIL = 3
+
+
+def _resolve_replay_recipe_and_root(
+    raw_recipe: str,
+    explicit_root: Optional[str],
+) -> Tuple[str, str]:
+    """Resolve `--recipe` (accepting `recipe_resolved.json`, `.yaml`, `.sh`, or `<model>__<tier>` slug)."""
+    cand = os.path.expanduser(raw_recipe.strip())
+    lower = cand.lower()
+    if lower.endswith((".yaml", ".yml", ".sh")):
+        abs_cand = os.path.abspath(cand)
+        base_dir = explicit_root or os.path.dirname(abs_cand)
+        stem = os.path.splitext(os.path.basename(abs_cand))[0]
+        return os.path.abspath(os.path.join(base_dir, "assets", stem, "recipe_resolved.json")), os.path.abspath(base_dir)
+    if os.path.sep not in cand and not os.path.exists(cand):
+        kb_dir = os.path.abspath(explicit_root) if explicit_root else _kb_cfg.resolve_kb_path(require_exists=True)[0]
+        return os.path.join(kb_dir, "assets", cand, "recipe_resolved.json"), kb_dir
+    recipe_p = os.path.abspath(cand)
+    recipes_root = os.path.abspath(explicit_root) if explicit_root else os.path.dirname(os.path.dirname(os.path.dirname(recipe_p)))
+    return recipe_p, recipes_root
+
+
+def _scrub_replay_host_env(base_env: Dict[str, str], strict_clean: bool) -> Tuple[Dict[str, str], List[str]]:
+    """Apply Gate G1 host environment scrubbing identical to standalone `<model>__<tier>.sh`."""
+    clean = dict(base_env)
+    polluted: List[str] = []
+    for k in _G1_FIXED_POLLUTED_VARS:
+        if clean.get(k):
+            polluted.append(k)
+            clean.pop(k, None)
+    for k in list(clean.keys()):
+        if k in _G1_WHITELIST_KEYS:
+            continue
+        if k.startswith(_G1_POLLUTED_PREFIXES) and clean.get(k):
+            polluted.append(k)
+            clean.pop(k, None)
+    if polluted:
+        joined = " ".join(polluted)
+        if strict_clean:
+            print(
+                f"[G1 FAIL] Undeclared host environment pollution detected under STRICT_CLEAN_ENV=1: {joined}",
+                file=sys.stderr,
+            )
+            raise SystemExit(EXIT_G1_STRICT_CLEAN_FAIL)
+        print(f"[G1 SCRUB] Cleared host environment variables: {joined}", file=sys.stderr)
+    return clean, polluted
+
+
+def _select_replay_python(recipe_doc: Dict[str, Any], raw_env: Dict[str, str], clean_env: Dict[str, str]) -> str:
+    """Select target Python interpreter & PYTHONPATH for zero-agent replay."""
+    tc = recipe_doc.get("toolchain") or {}
+    eff_pypath = raw_env.get("HBDK_PYTHONPATH") or str(tc.get("hbdk4_pythonpath_entry") or "")
+    if eff_pypath:
+        clean_env["PYTHONPATH"] = eff_pypath
+    user_py = raw_env.get("HBDK_PYTHON", "").strip()
+    if user_py:
+        return user_py
+    if str(recipe_doc.get("engine") or "python_hbdk4") == "frozen_hbdk_opt":
+        return sys.executable
+    try:
+        import importlib.util
+
+        if importlib.util.find_spec("hbdk4") is not None:
+            return sys.executable
+    except Exception:
+        pass
+    bound_py = str(tc.get("python_executable") or "").strip()
+    if bound_py and os.path.isfile(bound_py) and os.access(bound_py, os.X_OK):
+        return bound_py
+    return sys.executable
+
+
 def cmd_v4_replay(args: argparse.Namespace) -> None:
     """Run zero-agent deterministic recipe replay (`python_hbdk4` or `frozen_hbdk_opt`)."""
-    repro_py = os.path.join(_SCRIPTS_DIR, "repro_runner.py")
-    recipe_p = os.path.abspath(args.recipe)
-    recipes_root = args.recipes_root or os.path.dirname(os.path.dirname(os.path.dirname(recipe_p)))
+    raw_env = dict(os.environ)
+    strict_clean = bool(getattr(args, "strict_clean_env", False)) or raw_env.get("STRICT_CLEAN_ENV") == "1"
+    clean_env, _ = _scrub_replay_host_env(raw_env, strict_clean=strict_clean)
+
+    recipe_p, recipes_root = _resolve_replay_recipe_and_root(args.recipe, args.recipes_root)
+    bundled_repro = os.path.join(recipes_root, "assets", "_shared_runtime", "repro_runner.py")
+    repro_py = bundled_repro if os.path.isfile(bundled_repro) else os.path.join(_SCRIPTS_DIR, "repro_runner.py")
+
+    recipe_doc = _read_json_opt(recipe_p) or {}
+    py_bin = _select_replay_python(recipe_doc, raw_env, clean_env)
+
     cmd = [
-        sys.executable,
+        py_bin,
         repro_py,
         "--recipe-json",
         recipe_p,
         "--recipes-root",
-        os.path.abspath(recipes_root),
+        recipes_root,
+        "--repro-mode",
+        str(getattr(args, "repro_mode", None) or raw_env.get("REPRO_MODE") or "full"),
     ]
-    if args.out_hbm:
-        cmd.extend(["--out-hbm", os.path.abspath(args.out_hbm)])
-    if args.model_bc:
-        cmd.extend(["--model-bc", os.path.abspath(args.model_bc)])
-    if args.ref_hbm:
-        cmd.extend(["--ref-hbm", args.ref_hbm])
-    if args.allow_toolchain_drift:
+    eff_out = args.out_hbm
+    eff_bc = args.model_bc or raw_env.get("MODEL_BC")
+    eff_ref = args.ref_hbm or raw_env.get("REF_HBM")
+    eff_cache = getattr(args, "cache_dir", None) or raw_env.get("CACHE_DIR")
+    eff_work = getattr(args, "work_dir", None) or raw_env.get("WORK_DIR")
+    eff_jobs = getattr(args, "jobs", None) or raw_env.get("JOBS")
+    if eff_out:
+        cmd.extend(["--out-hbm", os.path.abspath(eff_out)])
+    if eff_bc:
+        cmd.extend(["--model-bc", os.path.abspath(eff_bc)])
+    if eff_ref:
+        cmd.extend(["--ref-hbm", eff_ref])
+    if eff_cache:
+        cmd.extend(["--cache-dir", os.path.abspath(eff_cache)])
+    if eff_work:
+        cmd.extend(["--work-dir", os.path.abspath(eff_work)])
+    if eff_jobs is not None and str(eff_jobs).strip():
+        cmd.extend(["--jobs", str(int(eff_jobs))])
+    if args.allow_toolchain_drift or raw_env.get("ALLOW_TOOLCHAIN_DRIFT") == "1":
         cmd.append("--allow-toolchain-drift")
+    if getattr(args, "allow_topology_drift", False) or raw_env.get("ALLOW_TOPOLOGY_DRIFT") == "1":
+        cmd.append("--allow-topology-drift")
     if args.dry_run:
         cmd.append("--dry-run")
-    proc = subprocess.run(cmd, check=False)
+    proc = subprocess.run(cmd, env=clean_env, check=False)
     if proc.returncode != 0:
         raise SystemExit(proc.returncode)
 
@@ -320,8 +443,8 @@ def sanitize_kb_index_in_place(kb_dir: str) -> Dict[str, Any]:
 
 
 def cmd_v4_kb(args: argparse.Namespace) -> None:
-    """Unified KB management subcommand (`status` | `sanitize` | `sync`)."""
-    kb_dir, src = _kb_cfg.resolve_kb_path(args.kb, require_exists=(args.action == "sanitize"))
+    """Unified KB management subcommand (`status` | `sanitize` | `sync` | `refresh-runtime`)."""
+    kb_dir, src = _kb_cfg.resolve_kb_path(args.kb, require_exists=(args.action in ("sanitize", "refresh-runtime")))
     if args.action == "status":
         idx_p = os.path.join(kb_dir, "index.json")
         doc = _read_json_opt(idx_p) or {}
@@ -346,6 +469,17 @@ def cmd_v4_kb(args: argparse.Namespace) -> None:
     elif args.action == "sync":
         res = _kb_cfg.sync_kb(direction=args.direction, local_dir=args.kb)
         _write_or_print(res, args.out_json)
+    elif args.action == "refresh-runtime":
+        rt_digest = _exp._stage_shared_runtime(kb_dir, None, None, "qat_bc")
+        manifest_p = os.path.join(kb_dir, "assets", "_shared_runtime", "RUNTIME_MANIFEST.sha256")
+        _write_or_print(
+            {
+                "kb_dir": kb_dir,
+                "runtime_manifest": manifest_p,
+                "runtime_digest": rt_digest,
+            },
+            args.out_json,
+        )
 
 
 def cmd_v4_gap_trackb(args: argparse.Namespace) -> None:
@@ -442,12 +576,18 @@ def register_v4_subcommands(
     p_exp.set_defaults(func=cmd_v4_explore)
 
     p_rpl = sub.add_parser("replay", help="AKO v4.0: Zero-agent replay (`python_hbdk4` & `frozen_hbdk_opt` dual engines)")
-    p_rpl.add_argument("--recipe", required=True, help="Path to recipe_resolved.json")
+    p_rpl.add_argument("--recipe", required=True, help="Path to recipe_resolved.json, .yaml, .sh, or <model>__<tier>")
     p_rpl.add_argument("--recipes-root", default=None)
     p_rpl.add_argument("--out-hbm", default=None)
     p_rpl.add_argument("--model-bc", default=None)
     p_rpl.add_argument("--ref-hbm", default=None)
+    p_rpl.add_argument("--repro-mode", choices=("full", "snapshot"), default=None)
+    p_rpl.add_argument("--jobs", type=int, default=None)
+    p_rpl.add_argument("--cache-dir", default=None)
+    p_rpl.add_argument("--work-dir", default=None)
     p_rpl.add_argument("--allow-toolchain-drift", action="store_true", default=False)
+    p_rpl.add_argument("--allow-topology-drift", action="store_true", default=False)
+    p_rpl.add_argument("--strict-clean-env", action="store_true", default=False)
     p_rpl.add_argument("--dry-run", action="store_true", default=False)
     p_rpl.set_defaults(func=cmd_v4_replay)
 
@@ -462,8 +602,8 @@ def register_v4_subcommands(
     p_con.add_argument("--out-json", default=None)
     p_con.set_defaults(func=lambda a: cmd_v4_consolidate(a, legacy_export_fn))
 
-    p_kb = sub.add_parser("kb", help="AKO v4.0: Unified KB lifecycle (`status` | `sanitize` | `sync`)")
-    p_kb.add_argument("action", choices=("status", "sanitize", "sync"))
+    p_kb = sub.add_parser("kb", help="AKO v4.0: Unified KB lifecycle (`status` | `sanitize` | `sync` | `refresh-runtime`)")
+    p_kb.add_argument("action", choices=("status", "sanitize", "sync", "refresh-runtime"))
     p_kb.add_argument("--kb", default=None)
     p_kb.add_argument("--direction", choices=("pull", "push"), default="pull")
     p_kb.add_argument("--out-json", default=None)

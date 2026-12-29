@@ -226,6 +226,9 @@ def probe_toolchain(include_pytorch: bool = False) -> Dict[str, Any]:
     return info
 
 
+_EXPANDED_PROBE_ONLY_BASENAMES = frozenset({"libHBDKPythonCAPI.so", "libHBDKPythonCAPI.dylib"})
+
+
 def compare_toolchains(expected: Dict[str, Any], actual: Dict[str, Any]) -> Tuple[bool, List[str]]:
     """Compare bound `expected` toolchain fingerprint against live `actual` fingerprint."""
     diffs: List[str] = []
@@ -241,6 +244,23 @@ def compare_toolchains(expected: Dict[str, Any], actual: Dict[str, Any]) -> Tupl
 
     exp_files = (expected.get("binaries") or {}).get("files") or {}
     act_files = (actual.get("binaries") or {}).get("files") or {}
+
+    # Backward-compatible digest check for v3.5 recipes exported before `libHBDKPythonCAPI.so` was added
+    if not diffs and exp_files and set(exp_files).issubset(act_files):
+        extra_keys = set(act_files) - set(exp_files)
+        if extra_keys and all(os.path.basename(k) in _EXPANDED_PROBE_ONLY_BASENAMES for k in extra_keys):
+            if all(exp_files[k] == act_files[k] for k in exp_files):
+                projected: Dict[str, Any] = {
+                    "hbdk4_version": actual.get("hbdk4_version") or "unavailable",
+                    "binaries": {k: act_files[k] for k in sorted(exp_files)},
+                }
+                if "pytorch_stack" in expected and "pytorch_stack" in actual:
+                    projected["pytorch_stack"] = actual["pytorch_stack"]
+                proj_raw = json.dumps(projected, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                proj_dig = f"sha256:{hashlib.sha256(proj_raw).hexdigest()}"
+                if exp_dig == proj_dig:
+                    return True, []
+
     for k in sorted(set(exp_files) | set(act_files)):
         if exp_files.get(k) != act_files.get(k):
             diffs.append(f"binary[{k}]: expected={exp_files.get(k)} actual={act_files.get(k)}")

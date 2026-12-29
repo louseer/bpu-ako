@@ -110,6 +110,96 @@ def _has_active_equiv_stage(equiv_spec: Dict[str, Any]) -> bool:
     )
 
 
+_ALLOWED_HBDK_COMPILE_KEYS = frozenset(
+    {
+        "opt",
+        "jobs",
+        "max_time_per_fc",
+        "debug",
+        "progress_bar",
+        "advice",
+        "balance",
+        "input_no_padding",
+        "output_no_padding",
+        "max_l2m_size",
+        "cache_mode",
+        "cache_path",
+        "enable_hpc",
+        "enable_broadcast_const_fold",
+        "enable_merge_layer",
+        "max_layer_group_size",
+        "alloc_l2m_only_for_specified",
+        "print_l2m_search_report",
+    }
+)
+
+
+def _canonical_scratch_hbm_name(recipe_doc: Dict[str, Any]) -> str:
+    """Return canonical HBM basename embedded into ELF `.strtab` STT_FILE during sealing."""
+    sp = recipe_doc.get("source_provenance") or {}
+    champ = str(sp.get("champion_label") or "").strip()
+    if champ:
+        return champ if champ.lower().endswith(".hbm") else f"{champ}.hbm"
+    return "model.hbm"
+
+
+def _build_exact_compile_kwargs(
+    contract: Dict[str, Any],
+    stage2: Dict[str, Any],
+    compile_opts: Dict[str, Any],
+    jobs: int,
+    cache_dir: Optional[str],
+    eff_debug: bool,
+    eff_l2m: Optional[int],
+) -> Dict[str, Any]:
+    """Build `hbdk4.compiler.compile` kwargs preserving `compile_opts.json` extra-key insertion order."""
+    ckw: Dict[str, Any] = {"march": str(contract.get("march") or "nash-p")}
+    for k, v in compile_opts.items():
+        if k in _ALLOWED_HBDK_COMPILE_KEYS and v is not None:
+            ckw[k] = v
+
+    ckw["opt"] = int(stage2.get("opt", compile_opts.get("opt", 2)))
+    ckw["jobs"] = int(jobs)
+    ckw["balance"] = int(stage2.get("balance", compile_opts.get("balance", 100)))
+    ckw["debug"] = bool(eff_debug)
+    if "enable_hpc" not in ckw or stage2.get("enable_hpc") is not None:
+        ckw["enable_hpc"] = bool(stage2.get("enable_hpc", compile_opts.get("enable_hpc", True)))
+    if contract.get("input_no_padding") or compile_opts.get("input_no_padding"):
+        ckw["input_no_padding"] = True
+    if contract.get("output_no_padding") or compile_opts.get("output_no_padding"):
+        ckw["output_no_padding"] = True
+    if eff_l2m is not None:
+        ckw["max_l2m_size"] = int(eff_l2m)
+
+    lg = stage2.get("max_layer_group_size", compile_opts.get("max_layer_group_size"))
+    if lg is not None:
+        ckw["max_layer_group_size"] = int(lg)
+    if cache_dir:
+        os.makedirs(cache_dir, exist_ok=True)
+        ckw["cache_mode"] = "enable"
+        ckw["cache_path"] = os.path.abspath(cache_dir)
+    return ckw
+
+
+def _is_already_converted_backend_bc(bc_path: str) -> bool:
+    """Detect whether `bc_path` is already a post-convert backend BC (`b30`/`hbdk`, no `hbir`)."""
+    try:
+        from hbdk4.compiler import load  # type: ignore
+
+        mod = load(bc_path)
+        dialects = set()
+        for fn in mod.functions:
+            for op in fn.operations:
+                op_t = str(getattr(op, "type", "") or getattr(op, "name", ""))
+                if "." in op_t:
+                    dialects.add(op_t.split(".", 1)[0])
+                if len(dialects) >= 6:
+                    break
+        return ("hbir" not in dialects) and bool(dialects & {"b30", "b30vpu", "b25", "hbdk"})
+    except Exception:
+        return False
+
+
 def _run_snapshot_compile(
     snapshot_bc: str,
     out_hbm: str,
@@ -119,11 +209,8 @@ def _run_snapshot_compile(
     cache_dir: Optional[str],
     ref_hbm: Optional[str] = None,
 ) -> None:
-    from hbdk4.compiler import compile as hbdk_compile, load  # type: ignore
-
     contract = recipe_doc.get("contract") or {}
     stage2 = (recipe_doc.get("pipeline") or {}).get("stage2_hpc_and_compile") or {}
-    # Snapshot mode: match apply_full_recipe.py defaults (debug=True unless explicitly False; inspect ref_hbm if present)
     eff_debug = contract.get("debug_info")
     if eff_debug is None:
         eff_debug = True
@@ -143,58 +230,34 @@ def _run_snapshot_compile(
         except Exception:
             pass
 
-    # Also mirror apply_full_recipe.py shared-host adaptive load throttling so snapshot & full use identical `jobs`
-    eff_jobs = int(jobs)
-    try:
-        load1 = os.getloadavg()[0]
-        ncpu = os.cpu_count() or 1
-        if load1 > 0.75 * ncpu and eff_jobs > 8:
-            eff_jobs = max(8, eff_jobs // 2)
-    except (AttributeError, OSError):
-        pass
+    ckw = _build_exact_compile_kwargs(
+        contract=contract,
+        stage2=stage2,
+        compile_opts=compile_opts,
+        jobs=int(jobs),
+        cache_dir=cache_dir,
+        eff_debug=bool(eff_debug),
+        eff_l2m=eff_l2m,
+    )
+    child_env = dict(os.environ)
+    if "max_layer_group_size" in ckw:
+        child_env["MAX_LAYER_GROUP_SIZE"] = str(int(ckw["max_layer_group_size"]))
 
-    ckw: Dict[str, Any] = {
-        "march": str(contract.get("march") or "nash-p"),
-        "opt": int(stage2.get("opt", compile_opts.get("opt", 2))),
-        "jobs": eff_jobs,
-        "balance": int(stage2.get("balance", compile_opts.get("balance", 100))),
-        "debug": bool(eff_debug),
-        "enable_hpc": bool(stage2.get("enable_hpc", True)),
-    }
-    if contract.get("input_no_padding"):
-        ckw["input_no_padding"] = True
-    if contract.get("output_no_padding"):
-        ckw["output_no_padding"] = True
-    if eff_l2m is not None:
-        ckw["max_l2m_size"] = int(eff_l2m)
-    lg = stage2.get("max_layer_group_size")
-    if lg is not None:
-        ckw["max_layer_group_size"] = int(lg)
-        os.environ["MAX_LAYER_GROUP_SIZE"] = str(int(lg))
-    if compile_opts.get("enable_merge_layer"):
-        ckw["enable_merge_layer"] = True
-    if compile_opts.get("enable_broadcast_const_fold") is False:
-        ckw["enable_broadcast_const_fold"] = False
-    if compile_opts.get("max_time_per_fc") is not None:
-        ckw["max_time_per_fc"] = float(compile_opts["max_time_per_fc"])
-    if compile_opts.get("alloc_l2m_only_for_specified"):
-        ckw["alloc_l2m_only_for_specified"] = True
-    if cache_dir:
-        os.makedirs(cache_dir, exist_ok=True)
-        ckw["cache_mode"] = "enable"
-        ckw["cache_path"] = os.path.abspath(cache_dir)
-
-    prev_cwd = os.getcwd()
+    # Run `hbdk4.compiler.compile` in a fresh subprocess so C++ `EnvVarSetup` static constructor
+    # captures `explicit_env` (parent process already imported `hbdk4` during `probe_toolchain`).
+    canon_name = _canonical_scratch_hbm_name(recipe_doc)
+    child_code = (
+        "import json, sys; "
+        "from hbdk4.compiler import compile as hb_compile, load; "
+        "cfg = json.load(open(sys.argv[1], encoding='utf-8')); "
+        "hb_compile(load(cfg['bc']), cfg['out'], **cfg['ckw'])"
+    )
     with tempfile.TemporaryDirectory(prefix="ako_repro_snap_") as scratch:
-        scratch_hbm = os.path.join(scratch, os.path.basename(out_hbm))
-        try:
-            os.chdir(scratch)
-            hbdk_compile(load(snapshot_bc), scratch_hbm, **ckw)
-        finally:
-            try:
-                os.chdir(prev_cwd)
-            except OSError:
-                pass
+        scratch_hbm = os.path.join(scratch, canon_name)
+        cfg_json = os.path.join(scratch, "_snap_compile_cfg.json")
+        with open(cfg_json, "w", encoding="utf-8") as fh:
+            json.dump({"bc": os.path.abspath(snapshot_bc), "out": scratch_hbm, "ckw": ckw}, fh)
+        subprocess.run([sys.executable, "-c", child_code, cfg_json], cwd=scratch, env=child_env, check=True)
         os.makedirs(os.path.dirname(os.path.abspath(out_hbm)), exist_ok=True)
         shutil.copyfile(scratch_hbm, out_hbm)
 
@@ -231,6 +294,14 @@ def _run_qat_bc_full(
     hpc_recipe = json.load(open(hpc_recipe_path, encoding="utf-8"))
     compile_opts = json.load(open(compile_opts_path, encoding="utf-8"))
 
+    has_stage1 = bool(stage1.get("enabled") and _has_active_equiv_stage(equiv_spec))
+    has_hpc_regions = bool(hpc_recipe.get("regions"))
+    should_probe_backend_bc = not dry_run or (os.path.isfile(src_bc) and os.path.getsize(src_bc) <= 16 * 1024 * 1024)
+    if not pf_enabled and not has_stage1 and not has_hpc_regions and should_probe_backend_bc and _is_already_converted_backend_bc(src_bc):
+        if not dry_run:
+            _run_snapshot_compile(src_bc, out_hbm, recipe_doc, compile_opts, jobs, cache_dir, ref_hbm=ref_hbm)
+        return [[f"hbdk4.compiler.compile({src_bc} -> {out_hbm})"]]
+
     equiv_cli = os.path.join(RUNTIME_DIR, "equiv", "run_qat_bc_equiv.py")
     hpc_cli = os.path.join(RUNTIME_DIR, "hpc", "apply_full_recipe.py")
     march = str(contract.get("march") or "nash-p")
@@ -238,7 +309,7 @@ def _run_qat_bc_full(
     planned_cmds: List[List[str]] = []
     stage1_bc = src_bc
 
-    if stage1.get("enabled") and _has_active_equiv_stage(equiv_spec):
+    if has_stage1:
         if not os.path.isfile(equiv_cli):
             raise RuntimeError(f"Missing frozen equiv runtime script: {equiv_cli}")
         if not equiv_spec_path or not os.path.isfile(equiv_spec_path):
@@ -266,6 +337,8 @@ def _run_qat_bc_full(
         raise RuntimeError(f"Missing frozen hpc runtime script: {hpc_cli}")
 
     conv_bc_path = os.path.join(work_dir, "model_convert.bc")
+    stage_hbm = os.path.join(work_dir, _canonical_scratch_hbm_name(recipe_doc))
+    is_manifest_mode = not pf_enabled and (recipe_doc.get("source_provenance") or {}).get("registration_mode") == "manifest"
     opt_val = int(stage2.get("opt", compile_opts.get("opt", 2)))
     bal_val = int(stage2.get("balance", compile_opts.get("balance", 100)))
     cmd_hpc = [
@@ -276,7 +349,7 @@ def _run_qat_bc_full(
         "--recipe", hpc_recipe_path,
         "--out-qat", os.path.join(work_dir, "model_opt_qat.bc"),
         "--out-conv", conv_bc_path,
-        "--out-hbm", out_hbm,
+        "--out-hbm", stage_hbm,
         "--out-report", os.path.join(work_dir, "qat_apply_report.json"),
         "--march", march,
         "--opt", str(opt_val),
@@ -284,7 +357,7 @@ def _run_qat_bc_full(
         "--jobs", str(int(jobs)),
         "--forbid-post-convert-edit",
     ]
-    if pf_enabled:
+    if pf_enabled or is_manifest_mode:
         cmd_hpc.append("--stop-before-compile")
     if cache_dir:
         os.makedirs(cache_dir, exist_ok=True)
@@ -309,8 +382,10 @@ def _run_qat_bc_full(
         cmd_hpc.append("--debug")
     elif dbg is False:
         cmd_hpc.append("--no-debug")
-    if compile_opts.get("enable_merge_layer"):
+    if compile_opts.get("enable_merge_layer") is True:
         cmd_hpc.append("--enable-merge-layer")
+    elif compile_opts.get("enable_merge_layer") is False:
+        cmd_hpc.append("--disable-merge-layer")
     if compile_opts.get("enable_broadcast_const_fold") is False:
         cmd_hpc.append("--disable-broadcast-const-fold")
     if compile_opts.get("max_time_per_fc") is not None:
@@ -387,7 +462,7 @@ def _run_qat_bc_full(
             pf_driver,
             "resume",
             "--in-bc", mut_pf_bc,
-            "--out-hbm", out_hbm,
+            "--out-hbm", stage_hbm,
             *common_pf_flags,
             "--out-report", os.path.join(work_dir, "pfir_resume_report.json"),
         ]
@@ -396,6 +471,13 @@ def _run_qat_bc_full(
     if not dry_run:
         for cmd in planned_cmds:
             subprocess.run(cmd, check=True)
+        if is_manifest_mode:
+            _run_snapshot_compile(conv_bc_path, out_hbm, recipe_doc, compile_opts, jobs, cache_dir, ref_hbm=ref_hbm)
+        elif os.path.isfile(stage_hbm):
+            os.makedirs(os.path.dirname(os.path.abspath(out_hbm)), exist_ok=True)
+            shutil.copyfile(stage_hbm, out_hbm)
+    if is_manifest_mode:
+        return [*planned_cmds, [f"hbdk4.compiler.compile({conv_bc_path} -> {out_hbm})"]]
     return planned_cmds
 
 

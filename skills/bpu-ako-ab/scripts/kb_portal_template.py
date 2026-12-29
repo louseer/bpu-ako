@@ -812,8 +812,8 @@ PORTAL_BODY = r"""
 <div class="app-shell">
   <aside class="sidebar">
     <div class="brand">
-      <div class="brand-title"><span class="brand-dot"></span>AKO Shared KB Portal</div>
-      <div class="brand-sub">Recipe KB + L2 Knowledge Cards · hviz</div>
+      <div class="brand-title"><span class="brand-dot"></span>AKO v4.0 KB Portal</div>
+      <div class="brand-sub">单核定额 · L2M 契约硬锁 · agentic HBDK</div>
     </div>
     <nav class="nav-list" id="navList">
       <button class="nav-btn active" data-view="overview"><span>1. 总览看板</span><span class="nav-count" id="nc-overview">-</span></button>
@@ -822,6 +822,7 @@ PORTAL_BODY = r"""
       <button class="nav-btn" data-view="families"><span>4. 家族与模型指纹</span><span class="nav-count" id="nc-families">0</span></button>
       <button class="nav-btn" data-view="history"><span>5. 历史契约与溯源</span><span class="nav-count" id="nc-history">0</span></button>
       <button class="nav-btn" data-view="manage"><span>6. 管理工作台</span><span class="nav-count" id="nc-manage">0</span></button>
+      <button class="nav-btn" data-view="compiler"><span>7. 编译器开关自省</span><span class="nav-count" id="nc-compiler">0</span></button>
     </nav>
     <div class="sidebar-foot" id="sidebarFoot"></div>
   </aside>
@@ -901,8 +902,8 @@ PORTAL_BODY = r"""
           <div class="panel">
             <div class="panel-head">
               <div>
-                <h2 class="panel-title">多端共享拓扑与实时同步状态</h2>
-                <div class="panel-sub">Canonical Single Source of Truth 在 OE-bucket，四端自动解析</div>
+                <h2 class="panel-title">五端共享拓扑与实时同步状态</h2>
+                <div class="panel-sub">Canonical Single Source of Truth 在 OE-bucket，五端镜像一致对齐</div>
               </div>
             </div>
             <div class="table-wrap" id="endpointsTable"></div>
@@ -923,7 +924,13 @@ PORTAL_BODY = r"""
           </div>
         </div>
         <div class="filter-row">
-          <select id="rfTier"><option value="">全部轨道 (E0/E1)</option><option value="e0">E0 (Bit-Exact)</option><option value="e1">E1 (Near-Exact)</option></select>
+          <select id="rfStatus">
+            <option value="active" selected>活跃生产配方 (Active)</option>
+            <option value="all">全部状态 (含归档/隔离)</option>
+            <option value="superseded">已取代 (Superseded)</option>
+            <option value="quarantined_test">测试隔离 (Quarantined)</option>
+          </select>
+          <select id="rfTier"><option value="">全部轨道 (E0/E1)</option><option value="e0">E0 (Bit-Exact)</option><option value="e0_pfir">E0_PFIR (Post-Fold)</option><option value="e1">E1 (Near-Exact)</option></select>
           <select id="rfHbdk"><option value="">全部 HBDK4 版本</option></select>
           <select id="rfTech">
             <option value="">全部优化手段</option>
@@ -996,6 +1003,11 @@ PORTAL_BODY = r"""
           <select id="cfFamily"><option value="">全部结构家族</option></select>
           <select id="cfEvidence"><option value="">全部证据等级</option><option value="B">证据 B</option><option value="C">证据 C</option></select>
           <select id="cfTier"><option value="">全部数值分级</option><option value="bit_exact">bit_exact (E0)</option><option value="near_exact">near_exact (E1)</option><option value="unspecified">unspecified</option></select>
+          <select id="cfScope">
+            <option value="">全部范围 (含历史多核/L2M)</option>
+            <option value="active">v4.0 单核/定额适用</option>
+            <option value="excluded">v4.0 范围外 (多核/L2M锁定拦截)</option>
+          </select>
           <select id="cfReview">
             <option value="">全部审阅标记</option>
             <option value="marked">仅已标记审阅</option>
@@ -1220,10 +1232,55 @@ PORTAL_BODY = r"""
 
         <div class="panel">
           <div class="panel-head">
-            <h2 class="panel-title">日常运维与 4 端同步命令手册</h2>
+            <h2 class="panel-title">AKO v4.0 统一 CLI 与五端同步命令手册</h2>
           </div>
           <pre class="code-block" id="opsCliBox"></pre>
           <button class="btn btn-sm" onclick="copyText(document.getElementById('opsCliBox').textContent,'已复制运维命令')">复制全部运维命令</button>
+        </div>
+      </section>
+
+      <!-- 7. Compiler Env & Capability Introspection -->
+      <section class="view-section" id="view-compiler">
+        <div class="page-head">
+          <div>
+            <h1>编译器开关可见性表与能力矩阵（agentic HBDK v0.3.1）</h1>
+            <p>内嵌 HBDK4 编译器环境变量可见性表与结构化 CapabilityRegistry；明确标识单核 E0 Bit-Exact / E1 Near-Exact 可搜旋钮，以及 AKO v4.0 硬锁定排除的多核与 L2M 编译参数。</p>
+          </div>
+        </div>
+        <div class="kpi-grid" id="compilerKpiGrid"></div>
+        <div class="filter-row">
+          <select id="envRoleFilter">
+            <option value="">全部环境变量</option>
+            <option value="e0_bit_exact">E0 Bit-Exact 可搜旋钮</option>
+            <option value="e1_near_exact">E1 Near-Exact 可搜旋钮</option>
+            <option value="excluded_scope">v4.0 范围外已锁定 (多核 / L2M)</option>
+            <option value="quarantined">已隔离禁用 (Quarantined)</option>
+            <option value="internal_or_diagnostic">内部 / 诊断开关</option>
+          </select>
+          <select id="envVisFilter">
+            <option value="">全部可见性等级</option>
+            <option value="public">public</option>
+            <option value="internal">internal</option>
+            <option value="for_internal_use">for_internal_use</option>
+          </select>
+          <span class="panel-sub" id="envCountLabel" style="margin-left:auto"></span>
+        </div>
+        <div class="panel">
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>环境变量名</th>
+                  <th>AKO v4.0 角色状态</th>
+                  <th>编译器可见性</th>
+                  <th>关联 Capability / Pass</th>
+                  <th>数值等级</th>
+                  <th>功能说明与约束</th>
+                </tr>
+              </thead>
+              <tbody id="compilerEnvTbody"></tbody>
+            </table>
+          </div>
         </div>
       </section>
     </main>
@@ -1442,26 +1499,30 @@ PORTAL_JS = r"""
   /* Sidebar & KPI Overview */
   function renderChrome() {
     const m = DATA.meta || {};
+    const activeRecCnt = (DATA.recipes || []).filter(r => (r.status || "active") === "active").length;
+    const envList = ((DATA.compiler_capabilities || {}).env_entries) || [];
     document.getElementById("nc-overview").textContent = "KPI";
-    document.getElementById("nc-recipes").textContent = String((DATA.recipes || []).length);
+    document.getElementById("nc-recipes").textContent = String(activeRecCnt);
     document.getElementById("nc-cards").textContent = String((DATA.cards || []).length);
     document.getElementById("nc-families").textContent = String((DATA.models || []).length);
     document.getElementById("nc-history").textContent = String((DATA.experiments || []).length);
+    document.getElementById("nc-compiler").textContent = String(envList.length);
     updateManageBadge();
 
     document.getElementById("sidebarFoot").innerHTML = `
+      <div class="meta-kv"><span>AKO 架构</span><span>v4.0 (单核·锁L2M)</span></div>
       <div class="meta-kv"><span>Portal 构建</span><span>${esc((m.built_at_utc || "").replace("T", " ").replace("Z", ""))}</span></div>
       <div class="meta-kv"><span>Recipe Index</span><span>${esc(shortSha(m.recipe_index_sha256, 10))}</span></div>
       <div class="meta-kv"><span>Cards Index</span><span>${esc(shortSha(m.cards_index_sha256, 10))}</span></div>
       ${m.hviz_legacy_cards_html_url ? `<a href="${esc(m.hviz_legacy_cards_html_url)}" target="_blank" rel="noopener">打开原版 Cards INDEX.html ↗</a>` : ""}
     `;
     document.getElementById("overviewSubtitle").textContent =
-      `Canonical OE-bucket: ${m.oe_uri_base || ""} · 快照生成于 ${m.built_at_utc || ""}`;
+      `Canonical OE-bucket: ${m.oe_uri_base || ""} · 范围策略：排除多核方案 / L2M 编译参数硬锁基线契约 · 快照 ${m.built_at_utc || ""}`;
   }
 
   function recipeQueryHit(r, q) {
     if (!q) return true;
-    const hay = [r.id, r.model_id, r.tier, r.champion_label, r.hbdk4_version, r.chip, r.march, r.topology_sha256,
+    const hay = [r.id, r.model_id, r.tier, r.status || "active", r.engine || "", r.champion_label, r.hbdk4_version, r.chip, r.march, r.topology_sha256,
       JSON.stringify(r.explicit_env || {}), JSON.stringify(r.equiv_active_passes || {}),
       (r.hpc_region_prefixes || []).join(" "), (r.shared_nhwc_rules || []).join(" ")].join(" ").toLowerCase();
     return hay.includes(q);
@@ -1469,9 +1530,15 @@ PORTAL_JS = r"""
 
   function cardQueryHit(c, q) {
     if (!q) return true;
-    const hay = [c.id, c.title, c.hint_key, c.bottleneck_class, c.observed_effect, c.root_cause,
-      c.guard_recommendation, c.effective_repair, JSON.stringify(c.payload || {}),
+    const hay = [c.id, c.title, c.hint_key, c.bottleneck_class, c.v4_scope_status || "", c.observed_effect, c.root_cause,
+      c.guard_recommendation, c.effective_repair, JSON.stringify(c.payload || {}), JSON.stringify(c.guard_rule || {}),
       (c.families || []).join(" "), (c.tags || []).join(" "), (c.model_groups || []).join(" ")].join(" ").toLowerCase();
+    return hay.includes(q);
+  }
+
+  function envQueryHit(ev, q) {
+    if (!q) return true;
+    const hay = [ev.env, ev.visibility, ev.v4_role, ev.hint_key, ev.numerical_tier, (ev.compiler_passes || []).join(" "), ev.summary].join(" ").toLowerCase();
     return hay.includes(q);
   }
 
@@ -1489,11 +1556,13 @@ PORTAL_JS = r"""
 
   function renderOverview() {
     const q = state.q;
-    const recipes = (DATA.recipes || []).filter(r => recipeQueryHit(r, q));
+    const allMatchingRecipes = (DATA.recipes || []).filter(r => recipeQueryHit(r, q));
+    const recipes = allMatchingRecipes.filter(r => (r.status || "active") === "active");
+    const archivedCnt = allMatchingRecipes.length - recipes.length;
     const cards = (DATA.cards || []).filter(c => cardQueryHit(c, q));
     const models = (DATA.models || []).filter(m => modelQueryHit(m, q));
     const exps = (DATA.experiments || []).filter(e => expQueryHit(e, q));
-    const e0Cnt = recipes.filter(r => r.tier === "e0").length;
+    const e0Cnt = recipes.filter(r => r.tier === "e0" || r.tier === "e0_pfir").length;
     const e1Cnt = recipes.filter(r => r.tier === "e1").length;
 
     const gains = recipes.map(r => r.gain_pct).filter(x => typeof x === "number");
@@ -1507,9 +1576,9 @@ PORTAL_JS = r"""
 
     const kpis = [
       {
-        label: "已验收确定性配方（Layer 1）",
+        label: "活跃生产配方（Layer 1 Active）",
         val: String(recipes.length),
-        sub: `E0 Bit-Exact: ${e0Cnt} · E1 Near-Exact: ${e1Cnt}`
+        sub: `E0: ${e0Cnt} · E1: ${e1Cnt}${archivedCnt > 0 ? ` · 已归档/隔离: ${archivedCnt}` : ""}`
       },
       {
         label: "最佳实板延迟降幅",
@@ -1743,7 +1812,7 @@ PORTAL_JS = r"""
       opt.textContent = v.length > 26 ? v.slice(0, 26) + "…" : v;
       sel.appendChild(opt);
     });
-    ["rfTier", "rfHbdk", "rfTech", "rfSort"].forEach(id =>
+    ["rfStatus", "rfTier", "rfHbdk", "rfTech", "rfSort"].forEach(id =>
       document.getElementById(id).addEventListener("change", renderRecipesTable)
     );
     document.getElementById("btnOpenDiff").addEventListener("click", renderRecipeDiff);
@@ -1754,10 +1823,24 @@ PORTAL_JS = r"""
     });
   }
 
+  function recipeStatusBadge(r) {
+    const st = r.status || "active";
+    if (st === "superseded") {
+      return `<span class="st-badge" title="${esc(r.superseded_by ? '已被更优配方取代: ' + r.superseded_by : '已取代')}"><span class="chip-dot st-dot-warn"></span>⚠ SUPERSEDED</span>`;
+    }
+    if (st === "quarantined_test") {
+      return `<span class="st-badge" title="${esc(r.quarantine_reason || '测试数据隔离')}"><span class="chip-dot st-dot-crit"></span>✕ QUARANTINED</span>`;
+    }
+    return `<span class="st-badge"><span class="chip-dot st-dot-good"></span>✓ ${esc(r.acceptance_status || "ACCEPTED")}</span>`;
+  }
+
   function recipeMatches(r) {
+    const statusF = document.getElementById("rfStatus").value;
     const tier = document.getElementById("rfTier").value;
     const hbdk = document.getElementById("rfHbdk").value;
     const tech = document.getElementById("rfTech").value;
+    const rStatus = r.status || "active";
+    if (statusF && statusF !== "all" && rStatus !== statusF) return false;
     if (tier && r.tier !== tier) return false;
     if (hbdk && r.hbdk4_version !== hbdk) return false;
     const hasEquiv = Object.values(r.equiv_active_passes || {}).some(Boolean);
@@ -1805,6 +1888,7 @@ PORTAL_JS = r"""
       const lg = (r.compile_opts || {}).max_layer_group_size;
       if (lg) badges.push(`<span class="chip">lg=${esc(lg)}</span>`);
 
+      if (r.engine && r.engine !== "python_hbdk4") badges.push(`<span class="chip">${esc(r.engine)}</span>`);
       const rev = state.workbench.reviews[r.id];
       const revHtml = rev && rev.status ? `<span class="st-badge"><span class="chip-dot st-dot-warn"></span>${esc(rev.status)}</span>` : "";
 
@@ -1812,7 +1896,7 @@ PORTAL_JS = r"""
         <tr data-rid="${esc(r.id)}">
           <td onclick="event.stopPropagation()"><input type="checkbox" class="diff-chk" data-rid="${esc(r.id)}" ${checked} /></td>
           <td><b>${esc(r.model_id)}</b><div style="margin-top:3px;display:flex;gap:5px;flex-wrap:wrap"><span class="chip"><span class="chip-dot" style="background:${r.tier === 'e1' ? 'var(--series-2)' : 'var(--series-1)'}"></span>${esc(r.tier.toUpperCase())}</span>${r.tier === 'e1' && typeof r.min_cos === 'number' ? `<span class="chip">cos ${r.min_cos.toFixed(4)}</span>` : ''}${revHtml}</div></td>
-          <td><span class="st-badge"><span class="chip-dot st-dot-good"></span>✓ ${esc(r.acceptance_status)}</span><div class="panel-sub">${esc(r.chip)} · ${esc(r.march)}</div></td>
+          <td>${recipeStatusBadge(r)}<div class="panel-sub">${esc(r.chip)} · ${esc(r.march)}${r.superseded_by ? ` · by ${esc(r.superseded_by)}` : ""}</div></td>
           <td class="mono" style="font-size:11.5px;max-width:170px;word-break:break-all">${esc(r.hbdk4_version)}</td>
           <td class="mono">${fmtUsShort(r.baseline_median_us)} → <b>${fmtUsShort(r.final_median_us)}</b></td>
           <td><b>${typeof r.gain_pct === "number" ? r.gain_pct.toFixed(2) + "%" : "-"}</b><div class="panel-sub">${typeof r.delta_us === "number" ? r.delta_us.toFixed(1) + " μs" : ""}</div></td>
@@ -1897,17 +1981,28 @@ PORTAL_JS = r"""
         renderCardsView();
       });
     });
-    ["cfOrigin", "cfFamily", "cfEvidence", "cfTier", "cfReview"].forEach(id =>
+    ["cfOrigin", "cfFamily", "cfEvidence", "cfTier", "cfScope", "cfReview"].forEach(id =>
       document.getElementById(id).addEventListener("change", renderCardsView)
     );
     document.getElementById("btnResetCardFilters").addEventListener("click", () => {
       state.cardKind = "";
       document.querySelectorAll("#cardFilterBar .pill-toggle").forEach(b => b.classList.toggle("active", (b.dataset.kind || "") === ""));
-      ["cfOrigin", "cfFamily", "cfEvidence", "cfTier", "cfReview"].forEach(id => { document.getElementById(id).value = ""; });
+      ["cfOrigin", "cfFamily", "cfEvidence", "cfTier", "cfScope", "cfReview"].forEach(id => { document.getElementById(id).value = ""; });
       document.getElementById("globalSearch").value = "";
       state.q = "";
       renderAllFiltered();
     });
+  }
+
+  function cardScopeBadge(c) {
+    const sc = c.v4_scope_status || "active";
+    if (sc === "excluded_multicore") {
+      return `<span class="st-badge" title="AKO v4.0 锁定基线核数，不执行多核搜索"><span class="chip-dot st-dot-warn"></span>⊘ v4.0 范围外: 多核锁定</span>`;
+    }
+    if (sc === "excluded_l2m_search") {
+      return `<span class="st-badge" title="AKO v4.0 将 L2M 编译参数移出搜索空间并硬锁基线契约"><span class="chip-dot st-dot-warn"></span>⊘ v4.0 范围外: L2M锁定</span>`;
+    }
+    return "";
   }
 
   window.setCardViewMode = function(mode) {
@@ -1940,11 +2035,15 @@ PORTAL_JS = r"""
     const fam = document.getElementById("cfFamily").value;
     const ev = document.getElementById("cfEvidence").value;
     const tier = document.getElementById("cfTier").value;
+    const scopeF = document.getElementById("cfScope").value;
     const revF = document.getElementById("cfReview").value;
     if (orig && c.origin !== orig) return false;
     if (fam && !(c.families || []).includes(fam)) return false;
     if (ev && c.evidence_level !== ev) return false;
     if (tier && c.numerical_tier !== tier) return false;
+    const sc = c.v4_scope_status || "active";
+    if (scopeF === "active" && sc !== "active") return false;
+    if (scopeF === "excluded" && sc === "active") return false;
     const rv = state.workbench.reviews[c.id];
     if (revF === "marked" && !(rv && (rv.status || rv.note))) return false;
     if (revF && revF !== "marked" && !(rv && rv.status === revF)) return false;
@@ -1982,7 +2081,7 @@ PORTAL_JS = r"""
                 return `<tr onclick="openCardDrawer('${esc(c.id)}')">
                   <td><span class="chip"><span class="chip-dot" style="background:${km.color}"></span>${km.icon} ${km.label}</span></td>
                   <td><span class="chip">${esc(c.origin)}</span></td>
-                  <td><b>${esc(c.title)}</b><div class="mono panel-sub">${esc(c.id)}</div></td>
+                  <td><b>${esc(c.title)}</b><div class="mono panel-sub">${esc(c.id)}</div>${cardScopeBadge(c)}</td>
                   <td>${(c.families || []).filter(f => f !== "generic_bpu").slice(0, 2).map(f => `<span class="chip">${esc(f)}</span>`).join(" ") || "<span class='chip'>generic_bpu</span>"}</td>
                   <td>${esc(c.bottleneck_class || c.scope || "-")}</td>
                   <td>${esc([c.evidence_level, c.numerical_tier].filter(Boolean).join(" / ") || "-")}</td>
@@ -2008,6 +2107,7 @@ PORTAL_JS = r"""
             <div style="display:flex;gap:5px;flex-wrap:wrap">
               <span class="chip">${c.origin === "staging_L2" ? "★ staging_L2" : "seed_L2"}</span>
               ${c.evidence_level ? `<span class="chip">证据 ${esc(c.evidence_level)}</span>` : ""}
+              ${cardScopeBadge(c)}
               ${rv && rv.status ? `<span class="st-badge"><span class="chip-dot st-dot-warn"></span>${esc(rv.status)}</span>` : ""}
             </div>
           </div>
@@ -2135,18 +2235,17 @@ PORTAL_JS = r"""
     const topPos = relCards.filter(c => c.kind === "candidate_cards").sort((a, b) => (a.origin === "staging_L2" ? -1 : 1)).slice(0, 5);
     const topNeg = relCards.filter(c => c.kind === "negative_patterns").sort((a, b) => (a.origin === "staging_L2" ? -1 : 1)).slice(0, 4);
 
-    const cliCmd = `# 1. 4 层配方路由（Tier 0 字节复现 / Tier 1 重训 Replay / Tier 2 热启动 / Tier 3 冷启动）
-python3 ~/.claude/skills/bpu-ako-ab/scripts/ako_unified_driver.py match-recipe \\
-  --bc "${bcPath}" --march ${march}
+    const cliCmd = `# 1. AKO v4.0 统一准入审计与 4 层配方路由（自动硬锁基线核数与 L2M 契约）
+~/.claude/skills/bpu-ako-ab/scripts/ako onboard \\
+  --bc "${bcPath}" --chip ${plat} --march ${march}
 
-# 2. 同结构家族知识卡片检索（返回正向卡 + 负例护栏 + 修复规则）
-python3 ~/.ako/recipes_kb/knowledge_cards/retrieve_knowledge.py \\
-  --bc "${bcPath}" --platform ${plat}${q ? ` --model "${q}"` : ""}
+# 2. 统一三账本 + HPM 空泡 + agentic HBDK (293 项可见性) + L2 知识卡联合诊断
+~/.claude/skills/bpu-ako-ab/scripts/ako diagnose \\
+  --chip ${plat}${q ? ` --model "${q}"` : ""}
 
-# 3. 带全局知识库热启动初始化 AKO 工作区
-python3 -I ~/.claude/skills/bpu-ako-ab/scripts/init_workspace.py \\
-  --dir ~/ako/exp_new --name exp_new --backend qat_bc \\
-  --qat-bc "${bcPath}" --recipe-kb auto --chip ${plat} --require-e0-bitwise`;
+# 3. 启动单核定额自主探索（支持 --compile-fabric aidi|lsf|local）
+~/.claude/skills/bpu-ako-ab/scripts/ako explore \\
+  --workspace ~/ako/exp_new --chip ${plat.toLowerCase()} --compile-fabric aidi`;
 
     document.getElementById("simResults").innerHTML = `
       <div class="kv-grid">
@@ -2327,16 +2426,21 @@ python3 /horizon-bucket/OE-bucket/users/qiang01.liu/ako_recipes_kb/knowledge_car
 python3 ~/.claude/skills/bpu-ako-ab/scripts/ako_unified_driver.py kb-portal --verify-hviz`;
 
     document.getElementById("opsCliBox").textContent =
-`# 1. 新模型 E0 封板后导出并自动合并进全局共享 KB（同时自动重建 kb_portal.html）：
-python3 ~/.claude/skills/bpu-ako-ab/scripts/ako_unified_driver.py export-recipes \\
-  --workspace /path/to/ako_ws --tier accepted --merge
+`# 1. AKO v4.0 七大统一 CLI 动作（单核定额 · L2M 编译参数硬锁基线契约）：
+~/.claude/skills/bpu-ako-ab/scripts/ako onboard     --bc /path/to/model_qat.bc --ref-hbm /path/to/ref.hbm --chip J6P
+~/.claude/skills/bpu-ako-ab/scripts/ako diagnose    --perf-json ./perf.json --hpm-json ./hpm.json --chip J6P
+~/.claude/skills/bpu-ako-ab/scripts/ako explore     --workspace ~/ako/exp_ws --compile-fabric aidi
+~/.claude/skills/bpu-ako-ab/scripts/ako replay      --recipe "$AKO_RECIPE_KB"/assets/<model>__e0/recipe_resolved.json --out-hbm ./out.hbm
+~/.claude/skills/bpu-ako-ab/scripts/ako consolidate --workspace ~/ako/exp_ws
+~/.claude/skills/bpu-ako-ab/scripts/ako gap-trackb  --hbdk-src-root ~/hbdk_repo/src --out-dir ./trackb_out
 
-# 2. 手动刷新 hviz 门户（带缓存穿透版本号 + HTTP 200 校验）：
-python3 ~/.claude/skills/bpu-ako-ab/scripts/ako_unified_driver.py kb-portal --bump-rev --verify-hviz
+# 2. 全局共享 KB 状态检查、非破坏性净化与五端同步：
+~/.claude/skills/bpu-ako-ab/scripts/ako kb status
+~/.claude/skills/bpu-ako-ab/scripts/ako kb sanitize
+~/.claude/skills/bpu-ako-ab/scripts/ako kb sync --direction pull
 
-# 3. 检查 4 端同步状态 & 拉取最新共享 KB 至容器/本机 Mac 镜像：
-python3 ~/.claude/skills/bpu-ako-ab/scripts/ako_unified_driver.py sync-kb --status
-python3 ~/.claude/skills/bpu-ako-ab/scripts/ako_unified_driver.py sync-kb --direction pull`;
+# 3. 刷新 hviz 门户（自动递增 _r<N>.html + 刷新 portal_latest.json + HTTP 200 校验）：
+python3 ~/.claude/skills/bpu-ako-ab/scripts/ako_unified_driver.py kb-portal --bump-rev --verify-hviz`;
   }
 
   window.removeReview = function(id) {
@@ -2424,15 +2528,19 @@ python3 ~/.claude/skills/bpu-ako-ab/scripts/ako_unified_driver.py sync-kb --dire
     const fileNames = Object.keys(r.files || {});
     const sig = r.signature || {};
     const io = sig.io_signature || {};
-    const reproStrict = `"$AKO_RECIPE_KB"/${r.script_path} ./out/${r.model_id}_${r.tier}.hbm`;
+    const reproStrict = `~/.claude/skills/bpu-ako-ab/scripts/ako replay --recipe "$AKO_RECIPE_KB"/${r.asset_dir}/recipe_resolved.json --out-hbm ./out/${r.model_id}_${r.tier}.hbm`;
     const reproRetrain = `MODEL_BC=/path/to/${r.model_id}_retrain_qat.bc REF_HBM=/path/to/ref_retrain.hbm \\\n  "$AKO_RECIPE_KB"/${r.script_path} ./out/${r.model_id}_retrain.hbm`;
     const warmStart = `python3 -I ~/.claude/skills/bpu-ako-ab/scripts/init_workspace.py \\\n  --dir ~/ako/exp_new --name exp_new --backend qat_bc \\\n  --qat-bc /path/to/new_model_qat.bc \\\n  --seed-recipe "$AKO_RECIPE_KB"/${r.yaml_path} --require-e0-bitwise`;
 
     const envEntries = Object.entries(r.explicit_env || {});
+    const statusBanner = (r.status && r.status !== "active")
+      ? `<div class="panel" style="border-color:var(--border-strong);background:var(--surface-2);margin-bottom:12px">${recipeStatusBadge(r)} &nbsp;<span>${esc(r.status === "superseded" ? `该配方已被更快的同模型配方 ${r.superseded_by || ""} 取代，默认不参与路由匹配。` : `测试隔离原因：${r.quarantine_reason || "非生产测试条目"}`)}</span></div>`
+      : "";
     const bodyHtml = `
+      ${statusBanner}
       <div class="kv-grid">
         <div class="kv-cell"><div class="k">端到端延迟 (Baseline → Final)</div><div class="v">${fmtUsShort(r.baseline_median_us)} → ${fmtUsShort(r.final_median_us)} μs (${(r.gain_pct || 0).toFixed(2)}%)</div></div>
-        <div class="kv-cell"><div class="k">Speedup / 噪声 / DDR Ratio</div><div class="v">${r.speedup ? r.speedup + "x" : "-"} · noise ${r.noise_us || "-"} μs · ddr ${r.ddr_ratio || "-"}</div></div>
+        <div class="kv-cell"><div class="k">Speedup / 噪声 / 执行引擎</div><div class="v">${r.speedup ? r.speedup + "x" : "-"} · noise ${r.noise_us || "-"} μs · ${esc(r.engine || "python_hbdk4")}</div></div>
         <div class="kv-cell"><div class="k">工具链 & 芯片</div><div class="v">${esc(r.hbdk4_version)} · ${esc(r.chip)} (${esc(r.march)})</div></div>
         <div class="kv-cell"><div class="k">Topology SHA-256 (Gate G3.5)</div><div class="v mono" style="font-size:11.5px">${esc(shortSha(r.topology_sha256, 20))}</div></div>
         <div class="kv-cell"><div class="k">Expected HBM SHA-256 (Gate G4)</div><div class="v mono" style="font-size:11.5px">${esc(shortSha(r.expected_hbm_sha256, 20))}</div></div>
@@ -2502,10 +2610,12 @@ ${esc(warmStart)}</pre>
       ["有效修复方案 (effective_repair)", c.effective_repair],
       ["错误签名 (error_signature)", c.error_signature],
       ["Payload / Env", c.payload ? JSON.stringify(c.payload, null, 2) : ""],
+      ["结构化硬守卫规则 (guard_rule)", c.guard_rule ? JSON.stringify(c.guard_rule, null, 2) : ""],
       ["Guards / 适用条件", (c.guards && c.guards.length) ? JSON.stringify(c.guards, null, 2) : ""]
     ].filter(([, v]) => v);
 
     const bodyHtml = `
+      ${cardScopeBadge(c) ? `<div style="margin-bottom:10px">${cardScopeBadge(c)}</div>` : ""}
       <div class="kv-grid">
         <div class="kv-cell"><div class="k">类型 / 来源</div><div class="v">${km.icon} ${km.label} · ${esc(c.origin)}</div></div>
         <div class="kv-cell"><div class="k">证据等级 / 数值分级 / 状态</div><div class="v">${esc([c.evidence_level || "-", c.numerical_tier || "-", c.promotion_status || "-"].join(" / "))}</div></div>
@@ -2574,6 +2684,54 @@ ${esc(warmStart)}</pre>
       ${(m.norm_mod_prefixes || []).length ? `<div style="margin-bottom:10px"><div class="panel-sub"><b>归一化模块前缀 (Top ${m.norm_mod_prefixes.length})</b></div><pre class="code-block">${esc(m.norm_mod_prefixes.join("\n"))}</pre></div>` : ""}
     `);
   };
+
+  /* 7. Compiler Env & Capability Introspection */
+  function envRoleBadge(role) {
+    if (role === "e0_bit_exact") return `<span class="st-badge"><span class="chip-dot st-dot-good"></span>✓ E0 Bit-Exact</span>`;
+    if (role === "e1_near_exact") return `<span class="st-badge"><span class="chip-dot" style="background:var(--series-2)"></span>◆ E1 Near-Exact</span>`;
+    if (role === "excluded_scope") return `<span class="st-badge"><span class="chip-dot st-dot-warn"></span>⊘ v4.0 锁定排除 (多核/L2M)</span>`;
+    if (role === "quarantined") return `<span class="st-badge"><span class="chip-dot st-dot-crit"></span>✕ Quarantined</span>`;
+    return `<span class="chip">内部 / 诊断</span>`;
+  }
+
+  function renderCompilerView() {
+    const cc = DATA.compiler_capabilities || {};
+    const sum = cc.summary || {};
+    const allEnvs = cc.env_entries || [];
+    const kpiBox = document.getElementById("compilerKpiGrid");
+    kpiBox.innerHTML = [
+      { label: "编译器环境变量可见性总表", val: String(sum.env_visibility_total || allEnvs.length), sub: `agentic HBDK v${cc.agentic_hbdk_version || "-"}` },
+      { label: "单核 E0 Bit-Exact 候选旋钮", val: String(sum.e0_bit_exact_count || 0), sub: "允许进入 Phase-1 E0 搜索" },
+      { label: "单核 E1 Near-Exact 候选旋钮", val: String(sum.e1_near_exact_count || 0), sub: "仅限独立 ako/e1-opt 分支" },
+      { label: "v4.0 范围外硬锁拦截项", val: String(sum.excluded_scope_count || 0), sub: "多核方案与 L2M 编译参数" },
+      { label: "CapabilityRegistry 能力项", val: String(sum.capability_entries_count || 0), sub: "结构化编译器 Pass 映射" }
+    ].map(k => `<div class="kpi-card"><div class="kpi-label">${esc(k.label)}</div><div class="kpi-val">${esc(k.val)}</div><div class="kpi-sub">${esc(k.sub)}</div></div>`).join("");
+
+    const roleF = document.getElementById("envRoleFilter").value;
+    const visF = document.getElementById("envVisFilter").value;
+    const list = allEnvs.filter(ev => {
+      if (roleF && ev.v4_role !== roleF) return false;
+      if (visF && ev.visibility !== visF) return false;
+      if (state.q && !envQueryHit(ev, state.q)) return false;
+      return true;
+    });
+    document.getElementById("envCountLabel").textContent = `显示 ${list.length} / ${allEnvs.length} 项编译器环境变量`;
+    const tbody = document.getElementById("compilerEnvTbody");
+    if (!list.length) {
+      tbody.innerHTML = `<tr><td colspan="6" class="panel-sub" style="text-align:center;padding:24px">${allEnvs.length ? "无匹配环境变量" : "当前离线构建未检测到 hbdk_agent_optimizer 包（在 rtx5090 构建时自动内嵌 293 项开关表）"}</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = list.map(ev => `
+      <tr>
+        <td class="mono" style="font-size:12px"><b>${esc(ev.env)}</b></td>
+        <td>${envRoleBadge(ev.v4_role)}</td>
+        <td><span class="chip mono">${esc(ev.visibility)}</span></td>
+        <td class="mono" style="font-size:11.5px">${esc(ev.hint_key || "-")}${(ev.compiler_passes || []).length ? `<div class="panel-sub">${esc(ev.compiler_passes.join(", "))}</div>` : ""}</td>
+        <td>${ev.numerical_tier ? `<span class="chip">${esc(ev.numerical_tier)}</span>` : "-"}</td>
+        <td style="max-width:340px;font-size:12px;color:var(--text-secondary)">${esc(ev.summary || "-")}</td>
+      </tr>
+    `).join("");
+  }
 
   /* Same-origin Live Check against OE-bucket index.json on hviz */
   async function checkLiveFreshness() {
@@ -2644,10 +2802,11 @@ ${esc(warmStart)}</pre>
     if (clearBtn) clearBtn.classList.toggle("show", Boolean(q));
 
     const navMap = [
-      ["nc-recipes", counts.recipes, (DATA.recipes || []).length],
+      ["nc-recipes", counts.recipes, (DATA.recipes || []).filter(r => (r.status || "active") === "active").length],
       ["nc-cards", counts.cards, (DATA.cards || []).length],
       ["nc-families", counts.models, (DATA.models || []).length],
-      ["nc-history", counts.exps, (DATA.experiments || []).length]
+      ["nc-history", counts.exps, (DATA.experiments || []).length],
+      ["nc-compiler", counts.envs || 0, (((DATA.compiler_capabilities || {}).env_entries) || []).length]
     ];
     for (const [id, hit, total] of navMap) {
       const el = document.getElementById(id);
@@ -2662,12 +2821,13 @@ ${esc(warmStart)}</pre>
       if (!q) {
         strip.classList.remove("show");
       } else {
-        const totalHits = counts.recipes + counts.cards + counts.models + counts.exps;
+        const totalHits = counts.recipes + counts.cards + counts.models + counts.exps + (counts.envs || 0);
         const pills = [
           { view: "recipes", label: `配方 ${counts.recipes}`, n: counts.recipes },
           { view: "cards", label: `知识卡片 ${counts.cards}`, n: counts.cards },
           { view: "families", label: `模型指纹 ${counts.models}`, n: counts.models },
-          { view: "history", label: `历史实验 ${counts.exps}`, n: counts.exps }
+          { view: "history", label: `历史实验 ${counts.exps}`, n: counts.exps },
+          { view: "compiler", label: `编译器开关 ${counts.envs || 0}`, n: counts.envs || 0 }
         ];
         tabs.innerHTML =
           `<span>搜索 <b>“${esc(document.getElementById("globalSearch").value.trim())}”</b> 共命中 <b>${totalHits}</b> 条：</span>` +
@@ -2693,7 +2853,8 @@ ${esc(warmStart)}</pre>
     const cardHits = (DATA.cards || []).filter(c => cardQueryHit(c, q));
     const modHits = (DATA.models || []).filter(m => modelQueryHit(m, q));
     const expHits = (DATA.experiments || []).filter(e => expQueryHit(e, q));
-    const total = recHits.length + cardHits.length + modHits.length + expHits.length;
+    const envHits = (((DATA.compiler_capabilities || {}).env_entries) || []).filter(ev => envQueryHit(ev, q));
+    const total = recHits.length + cardHits.length + modHits.length + expHits.length + envHits.length;
 
     let htmlStr = `<div class="sd-head"><span>全局匹配 <b>${total}</b> 条（点击条目直达详情，按 Enter 跳转首个命中页）</span><span>Esc 收起</span></div>`;
     if (!total) {
@@ -2750,6 +2911,18 @@ ${esc(warmStart)}</pre>
           </button>
         `).join("");
       }
+      if (envHits.length) {
+        htmlStr += `<div class="sd-group-title"><span>编译器环境变量 (${envHits.length})</span><button type="button" class="sd-more" data-jump-view="compiler">查看全部 →</button></div>`;
+        htmlStr += envHits.slice(0, 4).map(ev => `
+          <button type="button" class="sd-item" data-jump-view="compiler">
+            <div>
+              <div class="sd-item-title mono">${esc(ev.env)}</div>
+              <div class="sd-item-sub">${esc(ev.v4_role)} · ${esc(ev.visibility)} · ${esc(ev.hint_key || "")}</div>
+            </div>
+            <span class="chip">ENV</span>
+          </button>
+        `).join("");
+      }
     }
     dd.innerHTML = htmlStr;
     dd.querySelectorAll("[data-open-type]").forEach(btn => {
@@ -2780,13 +2953,15 @@ ${esc(warmStart)}</pre>
       recipes: (DATA.recipes || []).filter(r => recipeQueryHit(r, q)).length,
       cards: (DATA.cards || []).filter(c => cardQueryHit(c, q)).length,
       models: (DATA.models || []).filter(m => modelQueryHit(m, q)).length,
-      exps: (DATA.experiments || []).filter(e => expQueryHit(e, q)).length
+      exps: (DATA.experiments || []).filter(e => expQueryHit(e, q)).length,
+      envs: (((DATA.compiler_capabilities || {}).env_entries) || []).filter(ev => envQueryHit(ev, q)).length
     };
     renderOverview();
     renderRecipesTable();
     renderCardsView();
     renderModelsTable();
     renderExperimentsTable();
+    renderCompilerView();
     updateSearchChrome(counts);
     renderSearchDropdown(Boolean(opts && opts.openDropdown));
   }
@@ -2802,6 +2977,10 @@ ${esc(warmStart)}</pre>
     renderFamiliesAndModels();
     renderHistoryView();
     renderManageView();
+    renderCompilerView();
+    ["envRoleFilter", "envVisFilter"].forEach(id =>
+      document.getElementById(id).addEventListener("change", renderCompilerView)
+    );
 
     document.querySelectorAll(".nav-btn").forEach(btn =>
       btn.addEventListener("click", () => {
@@ -2812,7 +2991,8 @@ ${esc(warmStart)}</pre>
             recipes: (DATA.recipes || []).filter(r => recipeQueryHit(r, q)).length,
             cards: (DATA.cards || []).filter(c => cardQueryHit(c, q)).length,
             models: (DATA.models || []).filter(m => modelQueryHit(m, q)).length,
-            exps: (DATA.experiments || []).filter(e => expQueryHit(e, q)).length
+            exps: (DATA.experiments || []).filter(e => expQueryHit(e, q)).length,
+            envs: (((DATA.compiler_capabilities || {}).env_entries) || []).filter(ev => envQueryHit(ev, q)).length
           });
         }
       })
@@ -2832,6 +3012,7 @@ ${esc(warmStart)}</pre>
         const q = state.q;
         if ((DATA.recipes || []).some(r => recipeQueryHit(r, q))) switchView("recipes");
         else if ((DATA.cards || []).some(c => cardQueryHit(c, q))) switchView("cards");
+        else if ((((DATA.compiler_capabilities || {}).env_entries) || []).some(ev => envQueryHit(ev, q))) switchView("compiler");
         else if ((DATA.models || []).some(m => modelQueryHit(m, q))) switchView("families");
         else if ((DATA.experiments || []).some(x => expQueryHit(x, q))) switchView("history");
         renderAllFiltered({ openDropdown: false });

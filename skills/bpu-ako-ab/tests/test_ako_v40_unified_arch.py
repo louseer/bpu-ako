@@ -699,9 +699,167 @@ class TestPhase0To2FixesAndUnifiedCLI(unittest.TestCase):
 
             ns_kb = p_v4.parse_args(["kb", "status", "--kb", td, "--out-json", os.path.join(td, "kb_st.json")])
             ns_kb.func(ns_kb)
+            with mock.patch.object(exp_rec, "_stage_shared_runtime", return_value="sha256:mockrt"):
+                ns_kb_rt = p_v4.parse_args(["kb", "refresh-runtime", "--kb", td, "--out-json", os.path.join(td, "kb_rt.json")])
+                ns_kb_rt.func(ns_kb_rt)
+                rt_doc = json.load(open(os.path.join(td, "kb_rt.json"), encoding="utf-8"))
+                self.assertEqual(rt_doc["runtime_digest"], "sha256:mockrt")
 
             ns_gtb = p_v4.parse_args(["gap-trackb", "--out-dir", os.path.join(td, "gtb_inproc"), "--out-json", os.path.join(td, "gtb.json")])
             ns_gtb.func(ns_gtb)
+
+    def test_v4_cli_replay_uses_bundled_shared_runtime_and_scrubs_host_env(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            exp_rec._stage_shared_runtime(
+                out_dir=td,
+                equiv_skill_dir=None,
+                hpc_skill_dir=None,
+                backend="pytorch",
+            )
+            ad_dir = os.path.join(td, "assets", "cli_rpl_m__e0")
+            os.makedirs(ad_dir, exist_ok=True)
+            dummy_bc = os.path.join(td, "in.bc")
+            with open(dummy_bc, "wb") as fh:
+                fh.write(b"ML\xefRdummy")
+
+            tc_now = repro_runner.tp.probe_toolchain(include_pytorch=False)
+            rj_path = os.path.join(ad_dir, "recipe_resolved.json")
+            rj_doc = {
+                "schema_version": "ako-recipe-v2",
+                "engine": "frozen_hbdk_opt",
+                "model_id": "cli_rpl_m",
+                "tier": "e0",
+                "backend": "qat_bc",
+                "contract": {"march": "nash-p", "input_bc_default": dummy_bc},
+                "toolchain": tc_now,
+                "pipeline": {
+                    "frozen_hbdk_opt": {
+                        "hbdk_opt_bin": "hbdk-opt",
+                        "hbdk_lld_bin": "hbdk-lld",
+                        "pass_flags": ["--hbdk-fold-ddr-compose-subview"],
+                        "lld_flags": ["-O2"],
+                    }
+                },
+                "acceptance": {"acceptance_status": "ACCEPTED"},
+            }
+            with open(rj_path, "w", encoding="utf-8") as fh:
+                json.dump(rj_doc, fh)
+            exp_rec._write_sha_manifest(ad_dir, "ASSET_MANIFEST.sha256")
+            with open(os.path.join(td, "cli_rpl_m__e0.yaml"), "w", encoding="utf-8") as fh:
+                fh.write("model_id: cli_rpl_m\ntier: e0\n")
+
+            ako_bin = os.path.join(SCRIPTS_DIR, "ako")
+            polluted_env = {**os.environ, "DEV_B30_ENABLE_VPU_PREFETCH": "1", "MAX_LAYER_GROUP_SIZE": "99"}
+            proc_ok = subprocess.run(
+                [
+                    sys.executable,
+                    ako_bin,
+                    "replay",
+                    "--recipe",
+                    os.path.join(td, "cli_rpl_m__e0.yaml"),
+                    "--out-hbm",
+                    os.path.join(td, "dry.hbm"),
+                    "--dry-run",
+                ],
+                env=polluted_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_ok.returncode, 0, msg=proc_ok.stderr)
+            self.assertIn("[G1 SCRUB]", proc_ok.stderr)
+
+            proc_strict = subprocess.run(
+                [
+                    sys.executable,
+                    ako_bin,
+                    "replay",
+                    "--recipe",
+                    rj_path,
+                    "--out-hbm",
+                    os.path.join(td, "dry2.hbm"),
+                    "--dry-run",
+                ],
+                env={**polluted_env, "STRICT_CLEAN_ENV": "1"},
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_strict.returncode, 3)
+            self.assertIn("[G1 FAIL]", proc_strict.stderr)
+
+    def test_repro_runner_canonical_hbm_name_and_exact_compile_kwargs_order(self) -> None:
+        doc_manifest = {"source_provenance": {"registration_mode": "manifest", "champion_label": "hdk_prior_recorded"}}
+        doc_ws = {"source_provenance": {"workspace_dir": "/workspace/exp_a"}}
+        self.assertEqual(repro_runner._canonical_scratch_hbm_name(doc_manifest), "hdk_prior_recorded.hbm")
+        self.assertEqual(repro_runner._canonical_scratch_hbm_name(doc_ws), "model.hbm")
+
+        co = {
+            "opt": 2,
+            "jobs": 48,
+            "balance": 100,
+            "debug": True,
+            "enable_hpc": True,
+            "max_l2m_size": 0,
+            "max_time_per_fc": 0.0,
+            "cache_mode": "disable",
+            "cache_path": "",
+            "advice": 0.0,
+            "progress_bar": False,
+            "input_no_padding": True,
+            "output_no_padding": True,
+            "enable_broadcast_const_fold": False,
+            "enable_merge_layer": False,
+            "explicit_env": {"HBDK_POST_DP_LG_COALESCE": "1"},
+            "max_layer_group_size": 28,
+        }
+        ckw = repro_runner._build_exact_compile_kwargs(
+            contract={"march": "nash-p", "input_no_padding": True, "output_no_padding": True},
+            stage2={"opt": 2, "balance": 100, "enable_hpc": True, "max_layer_group_size": 28},
+            compile_opts=co,
+            jobs=48,
+            cache_dir=None,
+            eff_debug=True,
+            eff_l2m=0,
+        )
+        self.assertNotIn("explicit_env", ckw)
+        self.assertIs(ckw["enable_merge_layer"], False)
+        self.assertIs(ckw["enable_broadcast_const_fold"], False)
+        extra_order = [
+            k
+            for k in ckw.keys()
+            if k in ("enable_hpc", "enable_broadcast_const_fold", "enable_merge_layer", "max_layer_group_size")
+        ]
+        self.assertEqual(
+            extra_order,
+            ["enable_hpc", "enable_broadcast_const_fold", "enable_merge_layer", "max_layer_group_size"],
+        )
+
+        # Verify backward-compatible cryptographic digest check when newer probe adds `libHBDKPythonCAPI.so`
+        import hashlib as _hl
+
+        legacy_files = {"_mlir_libs/_mlir.so": "sha256:111", "_mlir_libs/hbdk-lld": "sha256:222"}
+        leg_raw = json.dumps({"hbdk4_version": "4.16.1", "binaries": legacy_files}, sort_keys=True, separators=(",", ":")).encode()
+        exp_tc = {
+            "hbdk4_version": "4.16.1",
+            "toolchain_digest": f"sha256:{_hl.sha256(leg_raw).hexdigest()}",
+            "binaries": {"files": legacy_files},
+        }
+        act_files = {**legacy_files, "_mlir_libs/libHBDKPythonCAPI.so": "sha256:333"}
+        act_raw = json.dumps({"hbdk4_version": "4.16.1", "binaries": act_files}, sort_keys=True, separators=(",", ":")).encode()
+        act_tc = {
+            "hbdk4_version": "4.16.1",
+            "toolchain_digest": f"sha256:{_hl.sha256(act_raw).hexdigest()}",
+            "binaries": {"files": act_files},
+        }
+        ok_compat, diffs_compat = repro_runner.tp.compare_toolchains(exp_tc, act_tc)
+        self.assertTrue(ok_compat, msg=str(diffs_compat))
+        # Tampering with `_mlir.so` MUST still fail!
+        bad_tc = {**act_tc, "binaries": {"files": {**act_files, "_mlir_libs/_mlir.so": "sha256:999"}}}
+        ok_bad, _ = repro_runner.tp.compare_toolchains(exp_tc, bad_tc)
+        self.assertFalse(ok_bad)
 
 
 if __name__ == "__main__":

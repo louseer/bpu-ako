@@ -445,8 +445,10 @@ def cmd_apply(args: argparse.Namespace) -> None:
             os.environ["MAX_LAYER_GROUP_SIZE"] = str(args.max_layer_group_size)
         else:
             os.environ.pop("MAX_LAYER_GROUP_SIZE", None)
-        if getattr(args, "enable_merge_layer", False):
+        if getattr(args, "enable_merge_layer", None) is True:
             ckw["enable_merge_layer"] = True
+        elif getattr(args, "enable_merge_layer", None) is False:
+            ckw["enable_merge_layer"] = False
         if getattr(args, "disable_broadcast_const_fold", False):
             ckw["enable_broadcast_const_fold"] = False
         if getattr(args, "max_time_per_fc", None) is not None:
@@ -794,11 +796,11 @@ def cmd_delta(args: argparse.Namespace) -> None:
         unit_deltas[u] = {"base_us": round(bv, 2), "cand_us": round(cv, 2), "delta_us": round(cv - bv, 2)}
         print(f"  {u:8s}: {bv:9.2f} -> {cv:9.2f} ({cv - bv:+8.2f} us)")
 
-    diffs = []
+    diffs: List[Dict[str, Any]] = []
     for m in set(b_mod) | set(c_mod):
         bv, cv = b_mod.get(m, 0.0), c_mod.get(m, 0.0)
         diffs.append({"mod": m, "base_us": round(bv, 2), "cand_us": round(cv, 2), "delta_us": round(cv - bv, 2)})
-    diffs.sort(key=lambda x: abs(x["delta_us"]), reverse=True)
+    diffs.sort(key=lambda x: abs(float(x["delta_us"])), reverse=True)
 
     if diffs:
         print(f"\n--- Top {args.top} Module Union Latency Deltas ---")
@@ -952,7 +954,8 @@ def _add_common_compile_args(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--enable-hpc", dest="enable_hpc", action="store_true", default=True)
     sp.add_argument("--disable-hpc", dest="enable_hpc", action="store_false")
     sp.add_argument("--max-layer-group-size", type=int, default=None, help="Top-level HBDK4 kwarg (recommend single value 60)")
-    sp.add_argument("--enable-merge-layer", action="store_true", default=False, help="Explicit opt-in: pass enable_merge_layer=True to hbdk4.compile()")
+    sp.add_argument("--enable-merge-layer", dest="enable_merge_layer", action="store_true", default=None, help="Explicit opt-in: pass enable_merge_layer=True to hbdk4.compile()")
+    sp.add_argument("--disable-merge-layer", dest="enable_merge_layer", action="store_false", help="Explicitly pass enable_merge_layer=False to hbdk4.compile()")
     sp.add_argument("--disable-broadcast-const-fold", action="store_true", default=False, help="Pass enable_broadcast_const_fold=False to hbdk4.compile() (avoids const-fold blowup on large broadcast grids)")
     sp.add_argument("--max-time-per-fc", type=float, default=None, help="Optional hbdk4.compile(..., max_time_per_fc=...) cap in us")
     sp.add_argument("--max-l2m-size-none", action="store_true", default=False, help="Explicit opt-in only: top-level max_l2m_size=None (disabled by default to keep L2M locked to baseline)")

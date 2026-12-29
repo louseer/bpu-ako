@@ -192,6 +192,100 @@ class TestBuildKbPortal(unittest.TestCase):
             txt = open(rep["out_html"], encoding="utf-8").read()
             self.assertIn("Verified on 10.68.6.101", txt)
 
+    def test_v4_lifecycle_status_scope_badges_and_endpoints(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ako_portal_v4_") as td:
+            _make_sample_kb(td, with_cards=True)
+            idx_p = os.path.join(td, "index.json")
+            idx_doc = json.load(open(idx_p, encoding="utf-8"))
+            idx_doc["recipes"].extend(
+                [
+                    {
+                        "model_id": "demo_m",
+                        "tier": "e1",
+                        "status": "superseded",
+                        "superseded_by": "demo_m__e0",
+                        "backend": "qat_bc",
+                        "chip": "J6P",
+                        "march": "nash-p",
+                        "hbdk4_version": "4.16.1",
+                        "acceptance_status": "ACCEPTED",
+                        "baseline_median_us": 10000.0,
+                        "final_median_us": 9200.0,
+                        "gain_pct": -8.0,
+                    },
+                    {
+                        "model_id": "pt-model",
+                        "tier": "e0",
+                        "status": "quarantined_test",
+                        "quarantine_reason": "unit-test artifact",
+                        "backend": "pytorch",
+                        "chip": "J6P",
+                        "march": "nash-p",
+                        "hbdk4_version": "none",
+                        "acceptance_status": "ACCEPTED",
+                        "baseline_median_us": 200.0,
+                        "final_median_us": 150.0,
+                        "gain_pct": -25.0,
+                    },
+                ]
+            )
+            with open(idx_p, "w", encoding="utf-8") as fh:
+                json.dump(idx_doc, fh)
+
+            kc_p = os.path.join(td, "knowledge_cards", "index.json")
+            kc_doc = json.load(open(kc_p, encoding="utf-8"))
+            kc_doc["cards"].extend(
+                [
+                    {
+                        "id": "CAND-SEED-MULTICORE-SPLIT-LG",
+                        "kind": "candidate_cards",
+                        "origin": "seed_L2",
+                        "title": "Multicore split",
+                        "families": ["generic_bpu"],
+                    },
+                    {
+                        "id": "CAND-SEED-L2M-BUDGET",
+                        "kind": "candidate_cards",
+                        "origin": "seed_L2",
+                        "title": "L2M budget sweep",
+                        "families": ["generic_bpu"],
+                    },
+                    {
+                        "id": "neg-distilled-01",
+                        "kind": "negative_patterns",
+                        "origin": "staging_L2",
+                        "title": "Block bad env",
+                        "families": ["generic_bpu"],
+                        "guard_rule": {"type": "forbid_env_value", "env_key": "DEV_B30_ENABLE_VPU_PREFETCH", "value": "1"},
+                    },
+                ]
+            )
+            with open(kc_p, "w", encoding="utf-8") as fh:
+                json.dump(kc_doc, fh)
+
+            data = _portal.collect_portal_data(td)
+            self.assertEqual(data["meta"]["active_recipes_count"], 1)
+            self.assertEqual(data["meta"]["inactive_recipes_count"], 2)
+            ep_names = [e["name"] for e in data["meta"]["endpoints"]]
+            self.assertIn("bd4090", ep_names)
+            # Quarantined pt-model must NOT pollute registered models list
+            model_ids = [m["model_id"] for m in data["models"]]
+            self.assertNotIn("pt-model", model_ids)
+
+            cards_by_id = {c["id"]: c for c in data["cards"]}
+            self.assertEqual(cards_by_id["CAND-SEED-MULTICORE-SPLIT-LG"]["v4_scope_status"], "excluded_multicore")
+            self.assertEqual(cards_by_id["CAND-SEED-L2M-BUDGET"]["v4_scope_status"], "excluded_l2m_search")
+            self.assertEqual(cards_by_id["neg-distilled-01"]["v4_scope_status"], "active")
+            self.assertEqual(cards_by_id["neg-distilled-01"]["guard_rule"]["env_key"], "DEV_B30_ENABLE_VPU_PREFETCH")
+
+            rep = _portal.build_kb_portal(kb_dir=td, bump_rev=True, sync_mirror=False)
+            with open(rep["out_html"], encoding="utf-8") as fh:
+                html_txt = fh.read()
+            self.assertIn("view-compiler", html_txt)
+            self.assertIn("ako onboard", html_txt)
+            self.assertIn("SUPERSEDED", html_txt)
+            self.assertIn("QUARANTINED", html_txt)
+
 
 if __name__ == "__main__":
     unittest.main()
