@@ -20,57 +20,58 @@ GAP_TEMPLATES: Dict[str, Dict[str, Any]] = {
         "slug": "i16f-hilo-weight-l1m-reuse",
         "title": "B30P I16F Hi/Lo ConvAdd Weight L1M Residency & K-Tile Co-Scheduling",
         "cpp_anchors": [
-            "hbdk/lib/Dialect/B30/Transforms/Int16ConvPatterns.cpp:218-236",
-            "hbdk/lib/Dialect/B30/IR/B30ConvConfig.cpp:314",
+            "hbdk/lib/Conversion/HbirPartition/PostQuantPatterns/Int16ConvPatterns.cpp:218-236",
+            "hbdk/lib/Dialect/B30/IR/Target/B30ConvConfig.cpp:1-80",
         ],
         "design_constraints": [
             "Hi/Lo 累加依赖链：`Int16ConvPatterns.cpp:218-236` 将 `si16×si8` 拆为 `HiConv = Conv2dOp(X_hi, W)` 与 `LoConv = ConvAddOp(X_lo, W, sumin=HiConv << 8)`，二者存在严格数据依赖，必须在同一 `hbdk.fusion` / LayerGroup 内紧邻调度，共享同一块 L1M 权重 buffer。",
             "严禁调用 `reorderByTile` 做 K 维重排对齐：依据 KB 负向卡片 `neg-b5977d1f35fb`（曾造成 `+5.346 ms` 灾难性回退），Hi/Lo 必须直接复用原始共享 `qnt.const_fake_quant` 权重 SSA 值。",
-            "L1M 驻留门控：仅当单 `K_tile <= 512`（单 tile 权重 `<= 256 KiB`）且受显式开关 `HBDK_I16F_KEEP_KTILE_FUSED=1` 控制时锁定 Hi/Lo 同驻 L1M，防止挤占激活双缓冲。",
+            "L1M 驻留门控：仅当单 `K_tile <= 512`（单 tile 权重 `<= 256 KiB`）且受显式开关 `HBDK_I16F_KEEP_KTILE_FUSED=1` 控制时锁定 Hi/Lo 同驻 L1M，防止挤占激活双缓冲；L2M 配额严格保持与基线一致（不纳入搜索）。",
         ],
     },
     "gap-codegen-snapshot-warm-replay": {
         "slug": "codegen-snapshot-contract-replay",
         "title": "CodegenSnapshot Contract-Verified Subgraph Warm Replay for Micro-Arch Sweeps",
         "cpp_anchors": [
-            "hbdk/lib/Conversion/HBDKToBackend/CodegenDriver.cpp",
-            "hbdk/include/hbdk/Support/EnvVarSetup.h",
+            "hbdk/lib/Transforms/CodegenPass/CodegenChoice.cpp:1-120",
+            "hbdk/include/hbdk/Support/EnvVarSetup.h:1-120",
         ],
         "design_constraints": [
             "显式重放契约头校验（防御 `neg-0dc7e98d157f`）：序列化快照必须写入 `replay_contract = sha256(hbdk_git_sha, march, core_num, max_l2m_size, subgraph_io_layouts, subgraph_io_memory_spaces)`，任意字段不匹配立即 Fail-Closed 回退常规 DP 编译。",
-            "环境变量分桶隔离：`KNOWN_BARE_COMPILER_ENVS`（含 `CODEGEN_MAX_TILING_NUM`、`MAX_SYNC_LAYERS` 等）与 `HBDK_*`/`DEV_B30_*` 共同计入缓存键，杜绝跨实验串桶。",
+            "环境变量分桶隔离：`KNOWN_BARE_COMPILER_ENVS`（含 `CODEGEN_MAX_TILING_NUM` 等）与 `HBDK_*`/`DEV_B30_*` 共同计入缓存键，杜绝跨实验串桶。",
         ],
     },
-    "gap-seed-generic-fusion-multicore-tiling": {
-        "slug": "generic-fusion-multicore-sync-legalize",
-        "title": "B30Fusion Multi-Core Generic Fusion Tiling & Barrier Narrowing",
+    "gap-b30-tae-dp-early-prune": {
+        "slug": "b30-tae-tiling-dp-early-prune",
+        "title": "CodegenChoice B30 TAE Tiling DP Dominated-State Pruning & Cost Fidelity",
         "cpp_anchors": [
-            "hbdk/lib/Dialect/B30Fusion/Transforms/B30FusionMultiCoreLegalizePass.cpp:41",
+            "hbdk/lib/Transforms/CodegenPass/CodegenChoice.cpp:199-280",
+            "hbdk/lib/Dialect/B30/IR/Target/B30PerfConfig.cpp:2002-2018",
         ],
         "design_constraints": [
-            "多核 Generic Fusion 防爆（`neg-seed-multicore-auto-generic-and-probe-explosion`）：限制跨核切分时仅对无 AllToAll 重排依赖的独立空间维/Batch 维融合组放行，默认通过显式开关启用。",
-            "保持 `E0 0-Byte Bit-Exact` 多核同步屏障语义一致。",
+            "针对单核大 LayerGroup（`lg >= 36`）在 `CodegenChoice.cpp:199-280` 中的枚举瓶颈，在不改变 `max_l2m_size` 基线契约的前提下引入支配态提前剪枝（Dominated Tiling State Pruning）。",
+            "校准 `B30PerfConfig.cpp:2002-2018` 静态带宽效率系数与实板 HPM 三账本的一致性，保持默认关闭（Opt-In）与 `E0 0-Byte Bit-Exact`。",
         ],
     },
     "gap-b30-nested-compose-roi-dce": {
         "slug": "b30-nested-compose-roi-dce",
         "title": "HbdkFoldDdrComposeSubview Recursive Multi-Level Compose & Subview ROI Store DCE",
         "cpp_anchors": [
-            "hbdk/lib/Dialect/HBDK/Transforms/HbdkFoldDdrComposeSubviewPass.cpp:121",
+            "hbdk/lib/Transforms/HbdkFoldDdrComposeSubviewPass.cpp:127-364",
         ],
         "design_constraints": [
             "递归穿透多层 DDR `hbdk.compose` 树与零偏移/局部偏移透明 `hbdk.subview` 包装，将下游所有 `hbdk.load` 真实消费的 N-D ROI 逆向投影到叶子 `hbdk.store` 分片；剪除零消费者死分片写入。",
             "绝对保护任何非 `hbdk.load` 消费者（`hbdk.native_store`、`hbdk.barrier`、`hbdk.layer_group_end`、0-result `b30.check` 等），一旦缓冲区存在不透明逃逸立即跳过该树。",
-            "严禁开启 `alloc_l2m_only_for_specified=True`；将剪枝后的块对齐 Guillotine `Compose` 子树交由后续原生 `hbdk-promote-l2m` 自动提升至 L2M，确保 `E0 0-Byte Bit-Exact`。",
+            "严禁篡改基线 `max_l2m_size` 或开启 `alloc_l2m_only_for_specified=True`；保持 `E0 0-Byte Bit-Exact`。",
         ],
     },
     "gap-b30-acu-chk-hetero-window": {
         "slug": "b30-acu-chk-hetero-window",
         "title": "B30 ACU Check Dependency Relaxation & VPU-TAE Heterogeneous Overlap Scheduling",
         "cpp_anchors": [
-            "hbdk/lib/Dialect/B30/IR/B30MCInstr.cpp:733",
-            "hbdk/include/hbdk/Dialect/HBDK/Transforms/HbdkPostSchedStrategy.h:43",
-            "hbdk/lib/Dialect/B30/IR/B30VpuPerf.cpp:1887",
+            "hbdk/include/hbdk/Transforms/CodeGen/HbdkPostSchedStrategy.h:43-55",
+            "hbdk/lib/Dialect/B30Vpu/IR/B30VpuPerf.cpp:1875-1925",
+            "hbdk/lib/Dialect/B30/IR/Target/B30PerfConfig.cpp:2002-2018",
         ],
         "design_constraints": [
             "缩小 ACU `CHK` / `SET` 屏障粒度：对零跨簇 SSA 数据依赖且 8 MiB L1M 物理块生命周期完全不相交的 `conv=0` VPU 簇与紧邻纯 `TAE` 簇，允许跨簇流水重叠执行，消除 VPU 主导悬崖区 `TAE 0-TOPS` 停顿。",
@@ -79,6 +80,21 @@ GAP_TEMPLATES: Dict[str, Dict[str, Any]] = {
         ],
     },
 }
+
+
+def verify_all_template_anchors(hbdk_src_root: str) -> Dict[str, Any]:
+    """Verify every C++ source anchor in `GAP_TEMPLATES` against a live `hbdk_repo/src` tree."""
+    import sys as _sys
+
+    scripts_dir = os.path.dirname(os.path.abspath(__file__))
+    if scripts_dir not in _sys.path:
+        _sys.path.insert(0, scripts_dir)
+    from substrate.trackb_reproducer import verify_hbdk_cpp_anchors
+
+    all_anchors: List[str] = []
+    for tpl in GAP_TEMPLATES.values():
+        all_anchors.extend(str(a) for a in (tpl.get("cpp_anchors") or []))
+    return verify_hbdk_cpp_anchors(hbdk_src_root, all_anchors)
 
 
 def _render_feature_flow_spec_md(

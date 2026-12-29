@@ -31,7 +31,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 import compiler_presets as _presets
@@ -39,9 +38,35 @@ import kb_config as _kb_config
 
 PLATFORM_ALIASES = {
     "j6p": "j6p", "b30p": "j6p", "b30": "j6p", "nash-p": "j6p", "nash_p": "j6p",
-    "s6p": "s6p", "nash-starry-p": "s6p", "nash_starry_p": "s6p",
+    "s6p": "s6p", "b30g": "s6p", "b30gua": "s6p", "nash-starry-p": "s6p", "nash_starry_p": "s6p",
     "any": "any", "all": "any",
 }
+
+LOCKED_SEARCH_KEYS_OUT_OF_SCOPE = frozenset({
+    "max_l2m_size", "l2m_size", "l2m_mb", "core_num", "cores", "num_cores",
+})
+MULTICORE_ENVS_OUT_OF_SCOPE = frozenset({
+    "DEV_SPLITINFO_PATH",
+    "HBDK_POST_SCG_SYNC_ELIDE",
+    "HBDK_SYNC_POST_ELIDE_OPT",
+    "HBDK_SCG_INTERNAL_OUTPUT_COMPOSE",
+    "MAX_SYNC_LAYERS",
+})
+
+
+def is_card_eligible_for_tier(card: Mapping[str, Any], tier: str = "E0") -> bool:
+    """Block `experimental` / `near_exact` cards from polluting strict `E0` recommendations."""
+    promo = str(card.get("promotion_status") or "eligible").strip().lower()
+    if promo in ("rejected", "archived", "deprecated"):
+        return False
+    norm_tier = (tier or "E0").strip().upper()
+    if norm_tier in ("E0", "E0_PFIR"):
+        if promo == "experimental":
+            return False
+        num_tier = str(card.get("numerical_tier") or "bit_exact").strip().lower()
+        if num_tier in ("near_exact", "e1", "approx"):
+            return False
+    return True
 
 # Mapping from AKO opportunity types -> KB bottleneck / tag keywords
 OPP_TYPE_KEYWORDS: Dict[str, Tuple[str, ...]] = {
@@ -302,40 +327,30 @@ def extract_guard_rules(
             ),
         })
 
-    # 6. Auto-harvest any additional explicit `DEV_B30_*` / `HBDK_*` negative guard hints from L2 cards
-    #    Evaluate clause-by-clause (split on `;` / `. `) so positive repair clauses like
-    #    "Do not ...; enable HBDK_L2M_SMART_BUDGET=1 instead" are never misclassified as negative.
-    known_env_guards = {r.get("env_key") for r in rules if r.get("env_key")}
-    env_eq_re = re.compile(r"\b((?:HBDK|DEV_B30|DEV_ENABLE)_[A-Z0-9_]+)\s*=\s*([0-9]+)\b")
-    neg_tokens = ("do not", "don't", "never", "avoid", "forbid")
+    # 6. Load typed `guard_rule` payloads directly from structured L2 `negative_patterns` cards.
+    #    Replaces fragile natural-language regex extraction so conditional prose like
+    #    "never set custom BURST_LEN ... when DEV_B30_SET_ARBITRATION_PRIORITY=1" never
+    #    false-positives on safe compiler flags.
+    seen_rule_ids = {str(r.get("rule_id") or "") for r in rules}
     for c in neg_cards:
-        rec = str(c.get("guard_recommendation") or "")
-        for clause in re.split(r"[;.\n]+", rec):
-            clow = clause.lower().strip()
-            if not clow or not any(tok in clow for tok in neg_tokens):
-                continue
-            for m in env_eq_re.finditer(clause):
-                ek, ev = m.group(1), m.group(2)
-                if ek in known_env_guards or ek in _presets.B1_SAFE_CORE or ek in _presets.B2_GRAPH_CLEANUP:
-                    continue
-                prefix = clow[:m.start()]
-                # Skip if a positive directive ("use ... instead", "prefer ...") appears after the last negation
-                last_neg = max((prefix.rfind(t) for t in neg_tokens), default=-1)
-                if last_neg < 0:
-                    continue
-                tail_after_neg = prefix[last_neg:]
-                if any(pos in tail_after_neg for pos in ("instead", "prefer ", "switch to ")):
-                    continue
-                rules.append({
-                    "rule_id": f"guard_auto_{c.get('id')}_{ek.lower()}",
-                    "card_id": str(c.get("id")),
-                    "severity": "WARN",
-                    "kind": "env_warn",
-                    "env_key": ek,
-                    "bad_values": [ev],
-                    "message": f"[{c.get('id')}] {clause.strip()[:180]}",
-                })
-                known_env_guards.add(ek)
+        typed_gr = c.get("guard_rule")
+        if not isinstance(typed_gr, Mapping):
+            continue
+        rid = str(typed_gr.get("rule_id") or f"guard_typed_{c.get('id')}")
+        if rid in seen_rule_ids:
+            continue
+        rkind = str(typed_gr.get("kind") or "")
+        if rkind not in ("env_forbidden", "env_warn", "env_if_warp", "mutex_pair", "env_combo_warn", "low_balance_l2m0"):
+            continue
+        ek = typed_gr.get("env_key")
+        if ek and (ek in _presets.B1_SAFE_CORE or ek in _presets.B2_GRAPH_CLEANUP):
+            continue
+        merged_rule = dict(typed_gr)
+        merged_rule.setdefault("rule_id", rid)
+        merged_rule.setdefault("card_id", str(c.get("id") or "typed_card"))
+        merged_rule.setdefault("severity", "WARN")
+        rules.append(merged_rule)
+        seen_rule_ids.add(rid)
 
     return rules
 
@@ -395,10 +410,13 @@ def advise_from_l2_kb(
     rep_scored: List[Tuple[float, Dict[str, Any]]] = []
 
     cards = kb_index.get("cards") or []
+    req_tier = str((signals or {}).get("tier") or "E0")
     for c in cards:
         if not _platform_ok(c, platform):
             continue
         kind = str(c.get("kind") or "")
+        if kind == "candidate_cards" and not is_card_eligible_for_tier(c, tier=req_tier):
+            continue
         c_fams = set(str(x) for x in (c.get("families") or []))
         c_grps = set(str(x) for x in (c.get("model_groups") or []))
         c_tags = {str(x).lower() for x in (c.get("tags") or [])}
@@ -484,6 +502,29 @@ def filter_steps_with_l2_guards(
         hard_hits: List[Dict[str, str]] = []
         warnings: List[Dict[str, str]] = []
 
+        # Hard AKO scope exclusions: L2M compile params and multi-core schemes are NOT in search space
+        for lk in sorted(LOCKED_SEARCH_KEYS_OUT_OF_SCOPE):
+            if lk in patch:
+                hard_hits.append({
+                    "rule_id": f"scope_lock_{lk}",
+                    "card_id": "ako_contract_lock",
+                    "message": f"[Contract Lock] `{lk}` is locked to baseline and excluded from AKO search space",
+                })
+        for mk in sorted(MULTICORE_ENVS_OUT_OF_SCOPE):
+            if mk in env_map:
+                hard_hits.append({
+                    "rule_id": f"scope_multicore_{mk.lower()}",
+                    "card_id": "ako_contract_lock",
+                    "message": f"[Contract Lock] Multi-core knob `{mk}` is excluded from AKO search scope",
+                })
+        for ek in sorted(env_map):
+            if "L2M_SIZE" in ek.upper():
+                hard_hits.append({
+                    "rule_id": f"scope_l2m_env_{ek.lower()}",
+                    "card_id": "ako_contract_lock",
+                    "message": f"[Contract Lock] L2M knob `{ek}` is excluded from AKO search space",
+                })
+
         # Also enforce compiler_presets tier validation on explicit_env
         tier_viols, _ = _presets.validate_explicit_env(env_map, tier=step_tier)
         for tv in tier_viols:
@@ -527,7 +568,7 @@ def filter_steps_with_l2_guards(
                     and env_map.get("DEV_B30_DISABLE_WARP_SPLIT_AT_HW") != "0"
                 ):
                     hit = True
-            elif rkind == "env_combo_warn":
+            elif rkind in ("env_combo_warn", "mutex_pair"):
                 eks = list(rule.get("env_keys") or [])
                 if eks and all(env_map.get(k) in ("1", "true", "on") for k in eks):
                     hit = True

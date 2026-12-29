@@ -2316,6 +2316,9 @@ def main() -> None:
     p_gap.add_argument("--deep-explore-summary", default=None)
     p_gap.set_defaults(func=_cmd_pkg_gaps)
 
+    import v4_cli_commands as _v4_cli
+    _v4_cli.register_v4_subcommands(sub, legacy_export_fn=cmd_export_recipes)
+
     args = ap.parse_args()
     args.func(args)
 

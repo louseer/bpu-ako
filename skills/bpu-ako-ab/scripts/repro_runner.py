@@ -399,6 +399,63 @@ def _run_qat_bc_full(
     return planned_cmds
 
 
+def _run_frozen_hbdk_opt_repro(
+    recipes_root: str,
+    recipe_doc: Dict[str, Any],
+    src_bc: str,
+    out_hbm: str,
+    work_dir: str,
+    dry_run: bool,
+) -> List[List[str]]:
+    """AKO v4.0 (`ako-recipe-v2`) dual-engine replay for `hbdk-opt -> hbdk-lld` frozen pipelines."""
+    pipeline = recipe_doc.get("pipeline") or {}
+    frozen = pipeline.get("frozen_hbdk_opt") or {}
+    contract = recipe_doc.get("contract") or {}
+    march = str(contract.get("march") or "nash-p")
+    hbdk_opt_bin = str(frozen.get("hbdk_opt_bin") or shutil.which("hbdk-opt") or "hbdk-opt")
+    hbdk_lld_bin = str(frozen.get("hbdk_lld_bin") or shutil.which("hbdk-lld") or "hbdk-lld")
+    pass_flags = [str(f) for f in (frozen.get("pass_flags") or [])]
+    lld_flags = [str(f) for f in (frozen.get("lld_flags") or [])]
+
+    opt_out_bc = os.path.join(work_dir, "frozen_opt_out.bc")
+    cmd_opt = [hbdk_opt_bin, src_bc, *pass_flags, "-o", opt_out_bc]
+    cmd_lld = [hbdk_lld_bin, opt_out_bc, "-m", march, *lld_flags, "-o", out_hbm]
+    cmds = [cmd_opt, cmd_lld]
+    if not dry_run:
+        os.makedirs(os.path.dirname(os.path.abspath(out_hbm)), exist_ok=True)
+        for cmd in cmds:
+            subprocess.run(cmd, check=True)
+    return cmds
+
+
+def _filter_drifted_explicit_env(explicit_env: Dict[str, Any]) -> Dict[str, str]:
+    """Under ALLOW_TOOLCHAIN_DRIFT=1, drop env keys unrecognized by the active CAPI `_get_env_var_list`."""
+    clean = {str(k): str(v) for k, v in explicit_env.items()}
+    try:
+        from hbdk4.compiler._mlir_libs import _hbdk as _hbdk_capi  # type: ignore
+
+        if hasattr(_hbdk_capi, "_get_env_var_list"):
+            supported = set()
+            for item in _hbdk_capi._get_env_var_list() or ():
+                if isinstance(item, str):
+                    supported.add(item)
+                elif isinstance(item, dict) and item.get("name"):
+                    supported.add(str(item["name"]))
+                elif hasattr(item, "name"):
+                    supported.add(str(getattr(item, "name")))
+            if supported:
+                dropped = sorted(k for k in clean if k not in supported)
+                if dropped:
+                    print(
+                        f"[G3.2 DRIFT-FILTER] Stripped unsupported env keys for active hbdk4: {dropped}",
+                        file=sys.stderr,
+                    )
+                return {k: v for k, v in clean.items() if k in supported}
+    except Exception:
+        pass
+    return clean
+
+
 def _run_pytorch_repro(
     recipes_root: str,
     recipe_doc: Dict[str, Any],
@@ -646,7 +703,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             continue
         if _ek in _bare_scrub or _ek.startswith(("HBDK_", "DEV_B30_", "DEV_B30P_", "DEV_B30G_", "DEV_ENABLE_", "DEV_DISABLE_")):
             os.environ.pop(_ek, None)
-    explicit_env = stage2.get("explicit_env") or {}
+    raw_explicit_env = stage2.get("explicit_env") or ((recipe_doc.get("pipeline") or {}).get("frozen_hbdk_opt") or {}).get("explicit_env") or {}
+    explicit_env = (
+        _filter_drifted_explicit_env(raw_explicit_env)
+        if ("toolchain_drift" in override_reasons and raw_explicit_env)
+        else {str(k): str(v) for k, v in raw_explicit_env.items()}
+    )
     for k, v in explicit_env.items():
         os.environ[str(k)] = str(v)
 
@@ -663,8 +725,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         tmp_ctx = tempfile.TemporaryDirectory(prefix="ako_repro_work_")
         work_dir = tmp_ctx.name
 
+    engine = str(recipe_doc.get("engine") or "python_hbdk4")
     try:
-        if backend == "qat_bc":
+        if engine == "frozen_hbdk_opt":
+            if not src_bc or not os.path.isfile(src_bc):
+                print(f"[CONFIG FAIL] Input IR/BC not found for frozen_hbdk_opt: {src_bc}", file=sys.stderr)
+                return EXIT_CONFIG_ERROR
+            cmds = _run_frozen_hbdk_opt_repro(
+                recipes_root=recipes_root,
+                recipe_doc=recipe_doc,
+                src_bc=src_bc,
+                out_hbm=out_hbm,
+                work_dir=work_dir,
+                dry_run=args.dry_run,
+            )
+        elif backend == "qat_bc":
             if eff_mode == "full":
                 if not src_bc or not os.path.isfile(src_bc):
                     print(f"[CONFIG FAIL] Input QAT .bc not found: {src_bc}", file=sys.stderr)

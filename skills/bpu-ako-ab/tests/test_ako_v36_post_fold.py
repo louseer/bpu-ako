@@ -771,7 +771,7 @@ class TestStage3p5DeepExploreAndCompilerGapPackager(unittest.TestCase):
             gap_ids = [s["gap_id"] for s in manifest["specs"]]
             self.assertIn("gap-b30-nested-compose-roi-dce", gap_ids)
             spec_md_txt = open(manifest["specs"][0]["spec_md_path"], encoding="utf-8").read()
-            self.assertIn("HbdkFoldDdrComposeSubviewPass.cpp:121", spec_md_txt)
+            self.assertIn("HbdkFoldDdrComposeSubviewPass.cpp:127", spec_md_txt)
             self.assertIn("- [ ]", spec_md_txt)
             self.assertNotIn("- [x]", spec_md_txt)
 
@@ -788,7 +788,7 @@ class TestStage3p5DeepExploreAndCompilerGapPackager(unittest.TestCase):
             )
 
             jstore = CheckpointStore(os.path.join(td, "fallback.sqlite"), force_json_fallback=True)
-            self.assertEqual(jstore.journal_mode(), "json-atomic")
+            self.assertEqual(jstore.journal_mode(), "flock-ndjson-wal")
             sp_pf = TrialSpec(
                 trial_id="PF_J1", stage="STAGE_3P5_POST_FOLD_TAIL", family="pf", tier="E0_PFIR",
                 parent_trial_id="BASE", equiv_spec={}, hpc_recipe={}, compile_opts={},

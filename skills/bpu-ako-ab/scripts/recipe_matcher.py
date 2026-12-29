@@ -47,6 +47,7 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
+import compiler_presets as _presets  # noqa: E402
 import kb_config as _kb_config  # noqa: E402
 import toolchain_probe as _tp  # noqa: E402
 import topology_fingerprint as tfp  # noqa: E402
@@ -55,6 +56,7 @@ WEIGHT_MOD_PREFIX_JACCARD = 0.35
 WEIGHT_OP_3GRAM_COS = 0.30
 WEIGHT_RECIPE_APPLICABILITY = 0.25
 WEIGHT_IO_QUANT_SIM = 0.10
+CROSS_FAMILY_MOD_JACCARD_CEIL = 0.05
 
 WARM_START_THRESHOLD = 0.60
 SCORE_TIE_MARGIN = 0.03
@@ -66,7 +68,23 @@ TIER_RANK_ORDER = {
     "COLD_START_AKO": 3,
 }
 
-L2M_COMPILE_OPT_KEYS = frozenset({"max_l2m_size", "max_l2m_mb"})
+L2M_COMPILE_OPT_KEYS = frozenset({
+    "max_l2m_size",
+    "max_l2m_mb",
+    "l2m_size",
+    "l2m_mb",
+    "core_num",
+    "cores",
+    "num_cores",
+})
+INACTIVE_RECIPE_STATUSES = frozenset({"superseded", "deprecated", "quarantined_test", "archived"})
+MULTICORE_ENV_EXCLUSIONS = frozenset({
+    "DEV_SPLITINFO_PATH",
+    "HBDK_POST_SCG_SYNC_ELIDE",
+    "HBDK_SYNC_POST_ELIDE_OPT",
+    "HBDK_SCG_INTERNAL_OUTPUT_COMPOSE",
+    "MAX_SYNC_LAYERS",
+})
 
 
 def _sha256_file(path: str) -> str:
@@ -238,6 +256,28 @@ def compute_recipe_applicability(
     return sum(checks) / len(checks), detail
 
 
+def _derive_bottleneck_profile(sig: Dict[str, Any]) -> Dict[str, float]:
+    explicit_bp = sig.get("bottleneck_profile")
+    if isinstance(explicit_bp, dict) and explicit_bp:
+        return {str(k): float(v or 0.0) for k, v in explicit_bp.items()}
+    eq = sig.get("equiv_signals") or {}
+    op_cnt = float(max(int(sig.get("op_count") or 1), 1))
+    qhist = sig.get("qnt_bits_hist") or {}
+    q_tot = float(max(sum(int(v or 0) for v in qhist.values()), 1))
+    i16_cnt = float(sum(int(v or 0) for k, v in qhist.items() if "16" in str(k)))
+    grams = sig.get("op_3gram_top") or {}
+    conv_g = sum(float(v) for k, v in grams.items() if "conv" in k)
+    warp_g = sum(float(v) for k, v in grams.items() if "warp" in k or "resize" in k or "grid_sample" in k)
+    g_tot = float(max(sum(float(v) for v in grams.values()), 1.0))
+    return {
+        "conv_ratio": round(max(float(eq.get("conv1x1_count") or 0) / op_cnt, conv_g / g_tot * 0.5), 4),
+        "matmul_sdpa_ratio": round(float(eq.get("linear_count") or 0) / op_cnt, 4),
+        "warp_ratio": round(max(float(eq.get("resize2d_count") or 0) / op_cnt, warp_g / g_tot * 0.5), 4),
+        "i16_quant_ratio": round(i16_cnt / q_tot, 4),
+        "norm_ratio": round(float(eq.get("rsqrt_count") or 0) / op_cnt, 4),
+    }
+
+
 def score_kb_entry(
     kb_entry: Dict[str, Any],
     target_bc_sha256: Optional[str],
@@ -247,17 +287,17 @@ def score_kb_entry(
     target_norm_mods: Set[str],
     current_toolchain_digest: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Compute 4-tier route + 4-dim composite similarity for a single KB entry."""
+    """Compute 4-tier route + 4-dim composite similarity (with cross-family bottleneck smoothing)."""
     entry_sig = kb_entry.get("signature") or {}
     entry_in_sha = kb_entry.get("input_bc_sha256")
     entry_topo_sha = kb_entry.get("topology_sha256") or entry_sig.get("topology_sha256")
     target_topo_sha = target_fp.get("topology_sha256")
 
-    # 4-dimensional similarity components (computed even for Tier 0/1 for transparent telemetry)
     set_a = set(target_sig.get("norm_mod_prefixes") or [])
     set_b = set(entry_sig.get("norm_mod_prefixes") or [])
     mod_jaccard = _jaccard_set(set_a, set_b)
     op3_cos = _cosine_dict(target_sig.get("op_3gram_top") or {}, entry_sig.get("op_3gram_top") or {})
+    bp_cos = _cosine_dict(_derive_bottleneck_profile(target_sig), _derive_bottleneck_profile(entry_sig))
     applicability, app_detail = compute_recipe_applicability(
         kb_entry=kb_entry,
         target_sig=target_sig,
@@ -266,8 +306,16 @@ def score_kb_entry(
     )
     io_q_sim = compute_io_quant_similarity(target_sig, entry_sig)
 
+    # When PyTorch module prefixes belong to different codebases (`mod_jaccard <= 0.05`),
+    # smooth the structural slot with micro-architectural `bottleneck_profile` cosine
+    # so models with identical compute/memory bottlenecks can still warm-start.
+    effective_struct_sim = (
+        max(mod_jaccard, 0.85 * bp_cos)
+        if (mod_jaccard <= CROSS_FAMILY_MOD_JACCARD_CEIL and op3_cos >= 0.35)
+        else mod_jaccard
+    )
     composite = (
-        WEIGHT_MOD_PREFIX_JACCARD * mod_jaccard
+        WEIGHT_MOD_PREFIX_JACCARD * effective_struct_sim
         + WEIGHT_OP_3GRAM_COS * op3_cos
         + WEIGHT_RECIPE_APPLICABILITY * applicability
         + WEIGHT_IO_QUANT_SIM * io_q_sim
@@ -305,6 +353,8 @@ def score_kb_entry(
         "score": round(composite, 4),
         "breakdown": {
             "mod_prefix_jaccard": round(mod_jaccard, 4),
+            "bottleneck_profile_cos": round(bp_cos, 4),
+            "effective_struct_sim": round(effective_struct_sim, 4),
             "op_3gram_cos": round(op3_cos, 4),
             "recipe_applicability": round(applicability, 4),
             "io_quant_sim": round(io_q_sim, 4),
@@ -345,6 +395,9 @@ def _passes_hard_filters(
             return False, "tier=e0_pfir excluded on drifted toolchain_digest (falling back to pure Pre-Convert e0)"
     if not allow_mock and bool(entry.get("mock", False)):
         return False, "mock=True excluded"
+    lifecycle = str(entry.get("status") or "active").strip().lower()
+    if lifecycle in INACTIVE_RECIPE_STATUSES:
+        return False, f"status={lifecycle} excluded"
     status = str(entry.get("acceptance_status") or "")
     if status != "ACCEPTED":
         return False, f"acceptance_status={status}!=ACCEPTED"
@@ -659,18 +712,33 @@ def load_and_prune_seed_recipe(
             if k in pruned_equiv:
                 pruned_equiv[k] = False
 
-    # 2. Sanitize compile_opts (ALWAYS strip old L2M lock; keep portable knobs like enable_hpc / max_layer_group_size)
+    # 2. Sanitize compile_opts (ALWAYS strip L2M & core keys — never searched or transplanted;
+    #    carry over portable schedule knobs AND toolchain-sanitized `explicit_env`!)
     pruned_opts = copy.deepcopy(raw_opts)
     stripped_l2m_keys: Dict[str, Any] = {}
     for k in sorted(L2M_COMPILE_OPT_KEYS):
         if k in pruned_opts:
             stripped_l2m_keys[k] = pruned_opts.pop(k)
-    # Also strip model-specific debug/padding flags if present? No — keep only explicitly portable schedule knobs
-    # for compile_opts_patch while preserving full sanitized opts for reference.
+
     portable_opts_patch: Dict[str, Any] = {}
     for k in ("enable_hpc", "max_layer_group_size", "opt", "balance"):
         if k in pruned_opts and pruned_opts[k] is not None:
             portable_opts_patch[k] = pruned_opts[k]
+
+    raw_explicit_env = pruned_opts.get("explicit_env")
+    if isinstance(raw_explicit_env, dict) and raw_explicit_env:
+        seed_tier = "E1" if allow_e1_seed else "E0"
+        candidate_env = {
+            str(ek): str(ev)
+            for ek, ev in raw_explicit_env.items()
+            if str(ek) not in MULTICORE_ENV_EXCLUSIONS and "L2M_SIZE" not in str(ek).upper()
+        }
+        viols, _ = _presets.validate_explicit_env(candidate_env, tier=seed_tier)
+        bad_env_keys = {v["env"] for v in viols if v["severity"] in ("HARD_BLOCK", "TIER_BLOCK")}
+        clean_seed_env = {k: v for k, v in candidate_env.items() if k not in bad_env_keys}
+        pruned_opts["explicit_env"] = clean_seed_env
+        if clean_seed_env:
+            portable_opts_patch["explicit_env"] = dict(clean_seed_env)
 
     # 3. Statically prune HPC regions & shared_nhwc_producers against target .bc
     pruned_hpc = copy.deepcopy(raw_hpc)

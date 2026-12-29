@@ -1048,6 +1048,8 @@ def export_one_tier(
     now_utc = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     recipe_doc: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
+        "engine": "python_hbdk4",
+        "status": "active",
         "model_id": model_id,
         "tier": tier_l,
         "backend": backend,
@@ -1125,6 +1127,8 @@ def export_one_tier(
     return {
         "model_id": model_id,
         "tier": tier_l,
+        "engine": "python_hbdk4",
+        "status": "active",
         "backend": backend,
         "march": recipe_doc["contract"]["march"],
         "chip": recipe_doc["contract"]["chip"],
@@ -1174,6 +1178,47 @@ def _write_json_safe(path: str, payload: Dict[str, Any]) -> None:
             fh.write(serialized)
 
 
+_EPHEMERAL_TEST_PATH_MARKERS = ("/tmp/", "/private/tmp/", "/var/folders/", "pytest-of-", "/mock_")
+_EPHEMERAL_TEST_MODEL_IDS = frozenset({"pt-model", "mock-model", "test-model", "dummy-model"})
+
+
+def is_production_eligible_recipe(
+    entry: Dict[str, Any],
+    *,
+    resolved_doc: Optional[Dict[str, Any]] = None,
+) -> Tuple[bool, str]:
+    """Hard firewall blocking unit-test / `/tmp` / mock recipes across ALL backends (`qat_bc` & `pytorch`)."""
+    if str(entry.get("acceptance_status") or "") != "ACCEPTED":
+        return False, "not_accepted"
+    if bool(entry.get("mock", False)):
+        return False, "mock_flag_true"
+    model_id = str(entry.get("model_id") or "").strip().lower()
+    if model_id in _EPHEMERAL_TEST_MODEL_IDS:
+        return False, f"ephemeral_test_model_id:{model_id}"
+    if not entry.get("hbdk4_version"):
+        return False, "missing_hbdk4_version"
+    backend = str(entry.get("backend") or "qat_bc")
+    if backend == "qat_bc" and not entry.get("topology_sha256"):
+        return False, "missing_topology_sha256"
+
+    if resolved_doc:
+        prov = resolved_doc.get("source_provenance") or {}
+        ws_dir = str(prov.get("workspace_dir") or "")
+        if any(m in ws_dir for m in _EPHEMERAL_TEST_PATH_MARKERS):
+            return False, f"ephemeral_workspace_dir:{ws_dir}"
+        src_bc = str((resolved_doc.get("contract") or {}).get("input_bc_default") or "")
+        if any(m in src_bc for m in _EPHEMERAL_TEST_PATH_MARKERS):
+            return False, f"ephemeral_input_bc:{src_bc}"
+        if src_bc and os.path.isfile(src_bc):
+            try:
+                with open(src_bc, "rb") as fh:
+                    if b"__ako_mock_bc_ir__" in fh.read(64):
+                        return False, "synthetic_mock_bc_ir"
+            except OSError:
+                pass
+    return True, "ok"
+
+
 def _merge_index_entries(
     existing_recipes: Sequence[Dict[str, Any]],
     new_recipes: Sequence[Dict[str, Any]],
@@ -1181,15 +1226,47 @@ def _merge_index_entries(
     merged_map: Dict[Tuple[str, str], Dict[str, Any]] = {}
     order_keys: List[Tuple[str, str]] = []
     for old_e in existing_recipes:
-        key = (str(old_e.get("model_id") or ""), str(old_e.get("tier") or ""))
+        rec = dict(old_e)
+        rec.setdefault("status", "active")
+        key = (str(rec.get("model_id") or ""), str(rec.get("tier") or ""))
         if key not in merged_map:
             order_keys.append(key)
-        merged_map[key] = old_e
+        merged_map[key] = rec
     for new_e in new_recipes:
-        key = (str(new_e.get("model_id") or ""), str(new_e.get("tier") or ""))
+        rec = dict(new_e)
+        rec.setdefault("status", "active")
+        key = (str(rec.get("model_id") or ""), str(rec.get("tier") or ""))
         if key not in merged_map:
             order_keys.append(key)
-        merged_map[key] = new_e
+        merged_map[key] = rec
+        for sup_target in (rec.get("supersedes") or ()):
+            if isinstance(sup_target, str) and "__" in sup_target:
+                sm, st = sup_target.split("__", 1)
+                if (sm, st) in merged_map and (sm, st) != key:
+                    merged_map[(sm, st)] = {
+                        **merged_map[(sm, st)],
+                        "status": "superseded",
+                        "superseded_by": f"{key[0]}__{key[1]}",
+                    }
+
+    # Auto-guard: if a model's `e1` entry is slower than or equal to its active `e0` entry,
+    # mark `e1` as `superseded` by `<model>__e0` so weaker-accuracy/slower E1 never wins routing.
+    for (mid, tier), rec in list(merged_map.items()):
+        if tier != "e1" or rec.get("status") != "active":
+            continue
+        e0_rec = merged_map.get((mid, "e0"))
+        if not e0_rec or e0_rec.get("status") != "active":
+            continue
+        e0_us = e0_rec.get("final_median_us")
+        e1_us = rec.get("final_median_us")
+        if isinstance(e0_us, (int, float)) and isinstance(e1_us, (int, float)) and float(e1_us) >= float(e0_us):
+            merged_map[(mid, tier)] = {
+                **rec,
+                "status": "superseded",
+                "superseded_by": f"{mid}__e0",
+                "supersede_reason": f"e1_slower_than_active_e0 ({e1_us} us >= {e0_us} us)",
+            }
+
     return [merged_map[k] for k in order_keys]
 
 
@@ -1220,19 +1297,11 @@ def _sync_accepted_entries_to_global_kb(
         if str(e.get("backend") or "qat_bc") == "qat_bc" and not e.get("topology_sha256"):
             continue
         if not global_kb_dir:
-            if not e.get("hbdk4_version"):
-                continue
             rj_p = os.path.join(os.path.abspath(src_out_dir), str(e.get("asset_dir") or ""), "recipe_resolved.json")
             rj = _read_json(rj_p)
-            src_bc = (rj.get("contract") or {}).get("input_bc_default")
-            if src_bc and os.path.isfile(src_bc):
-                try:
-                    with open(src_bc, "rb") as fh:
-                        head = fh.read(64)
-                    if b"__ako_mock_bc_ir__" in head:
-                        continue
-                except OSError:
-                    pass
+            prod_ok, _ = is_production_eligible_recipe(e, resolved_doc=rj)
+            if not prod_ok:
+                continue
         eligible.append(e)
     if not eligible:
         return None

@@ -3,7 +3,13 @@ name: bpu-ako-ab
 description: 'BPU 性能分析与优化总入口（AKO，v3.5r2 正交 MAC 瀑布 + 长时 `deep-explore` 引擎 + 四组件解耦 + 编译器 Preset/互斥锁/裸变量分桶 + 安全 MAC 塑形 + L2 守卫 + 全局配方 KB）：拿到模型（PyTorch 源码或 pre-convert QAT `.bc` / `.hbm`）要做性能分析并优化，尤其是需要长时运行深度探索压榨每一滴 MAC 算力时从本 skill 启动。支持：(1) 三档量化（int8/i16f/i16fw）精确守恒 MAC 效率损耗瀑布（`mac_efficiency_waterfall.py`）；(2) `deep-explore` 多阶段自主寻优（Stage 1A 锁定 d 层 -> Stage 1B Preset 微网格 + SHA 去重/4D 帕累托过滤 -> Stage 2 瀑布加权 UCB1 -> Stage 3 正交 Crossover + 顺序 LOO 消融 + 同板 C-X-C 复测 + SQLite WAL 断点续跑 + 交互式 hviz 看板）；(3) `E-TOKEN-2D-BALANCE` / `E-CHANNEL-PAD-ALIGN` 算术塑形、`hotspot-slice-loop` 单区增量热缓存验证、`package-compiler-gaps` 自动生成未勾选 feature-flow spec；(4) 严格坚守 E0（0-Byte Bit-Exact，3-Seed 101/202/303）与独立 `ako/e1-opt` 分支 E1（`min_cos>=0.999`）门禁、严禁碰 post-convert `.bc`、默认锁死 Baseline L2M。触发词：AKO、AKO4ALL、deep-explore、深度探索、长时优化、榨干算力、MAC 利用率、MAC 瀑布、hotspot-slice-loop、package-compiler-gaps、BPU 性能分析与优化、瓶颈分析、优化机会、AAE 偏斜、TAE 闲置、有效 TOPS、L1M/L2M 占用、E0/E1 分级优化、QAT bc 等价变换、HpcContext、编译器 Preset、微网格、上板延迟迭代、配方知识库、advise-kb、probe-e1、plan-balance-refine、match-recipe、export-recipes、register-recipe、kb-portal、sync-kb。只做快速初筛走 `hb-analyzer-performance`；只做上板测速与剖析走 `bpu-hwperf-analyzer`。'
 ---
 
-# bpu-ako-ab（AKO v3.5）：BPU 性能分析与优化入口（正交 MAC 瀑布 × 长时 `deep-explore` 引擎 × 四组件解耦 × L2 守卫）
+# bpu-ako-ab（AKO v4.0）：统一入口 × `agentic HBDK` 底层桥接 × `ako.fabric` 全局资源调度
+
+> **AKO v4.0 架构与搜索空间硬约束**：
+> - **统一顶层 CLI（`scripts/ako`）**：提供 `onboard | diagnose | explore | replay | consolidate | kb | gap-trackb` 七大内聚动作，100% 向后兼容原有 `ako_unified_driver.py` 全部子命令；
+> - **底层桥接（`scripts/substrate/`）**：对接 `hbdk_agent_optimizer >= 0.3.1`（IO/NV12 `image_preprocess` / 输出 FQ 静态审计、CAPI `_get_env_var_list` + 293 项可见性自省、三账本 `DDR/L2M/Off-L1` 与 HPM `>1μs` 转移空泡、5 类负向/故障自动蒸馏、Track-B 最小 `lit` 提取）；
+> - **资源调度层（`scripts/fabric/`）**：统一 `CompileFabric`（`aidi` 双队列 `36C/55C` 打包 + VictoriaMetrics 零误报防僵尸 / `lsf` / `local`）、`BoardFabric`（单一 `/tmp/.bpu_board_unified.lease` 租约 + `BoardLease` 桥接、7 板画像选板、BPU 557 熔断与掉板自动切板重测 `baseline/champion` 重定标）与 `DualModeStateStore`（SQLite WAL + `fcntl.flock`/`ledger.ndjson`）；
+> - **搜索空间硬边界**：**不考虑多核拆分/多模型多核排布方案；L2M 编译参数（`max_l2m_size`）严格锁死为基线契约，绝不作为搜索空间变量**。
 
 本 Skill 是地平线 BPU（J6P `nash-p` / S6P `nash-starry-p`）模型**性能分析与迭代优化的总入口**：融合 AKO4ALL 门禁纪律、**三档量化精确守恒 MAC 损耗瀑布（`mac_efficiency_waterfall.py`）**、**`deep-explore` 长时自主多阶段寻优引擎（SQLite WAL 断点续跑 + 4D 帕累托过滤 + 同板 `C-X-C` 配对复测 + 瀑布加权 UCB1 + 正交 Crossover + 并行 LOO 消融）**、**编译器 `explicit_env` 六套 Preset（含 `PAIRWISE_MUTEX_RULES` 互斥锁、`KNOWN_BARE_COMPILER_ENVS` 裸变量清洗/缓存分桶与 `.so` 二进制探测）**、**安全 MAC 算术塑形（`E-TOKEN-2D-BALANCE` / `E-CHANNEL-PAD-ALIGN`）+ 单区增量热缓存切片验证（`hotspot-slice-loop`）+ 编译器 Gap 自动打包（`package-compiler-gaps`）**，以及 **Gate G3.5 6 层 MLIR 拓扑防呆 × 全局共享多模型配方知识库（`export-recipes` / `match-recipe` / `sync-kb` / `kb-portal`）**。
 

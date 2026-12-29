@@ -511,7 +511,7 @@ class TestAuditFixesCriticalAndHigh(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             db_p = os.path.join(td, "state", "deep.sqlite")
             with CheckpointStore(db_p, force_json_fallback=True) as st:
-                self.assertEqual(st.journal_mode(), "json-atomic")
+                self.assertEqual(st.journal_mode(), "flock-ndjson-wal")
                 st.set_state("round", 2)
                 spec = TrialSpec("T1", "STAGE_1B", "b1", "E0", "ROOT", {"enable_cse": True}, {}, {"balance": 90})
                 st.upsert_trial(spec, status="COMPILING", hbm_sha256="abc123", board_median_us=1200.0)

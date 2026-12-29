@@ -11,11 +11,13 @@ Guarantees zero lost work across SSH disconnects, AIDI timeouts, or process rest
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import dataclasses
+import fcntl
 import json
 import os
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 try:
     import sqlite3 as _sqlite3_mod
@@ -56,25 +58,56 @@ class CheckpointStore:
         }
         if self._use_json:
             self._json_path = self.db_path + ".json"
-            if os.path.exists(self._json_path):
-                with open(self._json_path, encoding="utf-8") as fh:
-                    loaded = json.load(fh)
-                if isinstance(loaded, dict):
-                    for k in self._json_doc:
-                        if isinstance(loaded.get(k), dict):
-                            self._json_doc[k] = loaded[k]
-            else:
-                self._flush_json()
+            self._lock_path = self.db_path + ".flock"
+            self._ledger_path = self.db_path + ".ledger.ndjson"
+            with self._json_exclusive_lock():
+                self._reload_json_unlocked()
+                if not os.path.exists(self._json_path):
+                    self._flush_json_unlocked()
         else:
             self._conn = sqlite3.connect(self.db_path, timeout=30.0)
             self._conn.row_factory = sqlite3.Row
             self._init_schema()
 
-    def _flush_json(self) -> None:
+    @contextmanager
+    def _json_exclusive_lock(self) -> Iterator[None]:
+        fd = os.open(self._lock_path, os.O_CREAT | os.O_RDWR, 0o666)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+    def _reload_json_unlocked(self) -> None:
+        if os.path.exists(self._json_path):
+            with open(self._json_path, encoding="utf-8") as fh:
+                loaded = json.load(fh)
+            if isinstance(loaded, dict):
+                for k in self._json_doc:
+                    if isinstance(loaded.get(k), dict):
+                        self._json_doc[k] = loaded[k]
+
+    def _append_ledger_unlocked(self, op: str, payload: Dict[str, Any]) -> None:
+        rec = {"ts": round(time.time(), 6), "pid": os.getpid(), "op": op, "payload": payload}
+        with open(self._ledger_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            fh.flush()
+
+    def _flush_json_unlocked(self) -> None:
         tmp = f"{self._json_path}.tmp.{os.getpid()}"
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(self._json_doc, fh, indent=2, ensure_ascii=False)
         os.replace(tmp, self._json_path)
+
+    def _mutate_json_locked(self, op: str, payload: Dict[str, Any], mutator: Any) -> None:
+        with self._json_exclusive_lock():
+            self._reload_json_unlocked()
+            mutator()
+            self._append_ledger_unlocked(op, payload)
+            self._flush_json_unlocked()
 
     def __enter__(self) -> "CheckpointStore":
         return self
@@ -171,15 +204,18 @@ class CheckpointStore:
 
     def journal_mode(self) -> str:
         if self._use_json:
-            return "json-atomic"
+            return "flock-ndjson-wal"
         row = self._conn.execute("PRAGMA journal_mode;").fetchone()
         return str(row[0]) if row else "unknown"
 
     def set_state(self, key: str, value: Any) -> None:
         now = time.time()
         if self._use_json:
-            self._json_doc["deep_state"][key] = {"value": value, "updated_at": now}
-            self._flush_json()
+            self._mutate_json_locked(
+                f"set_state:{key}",
+                {"key": key, "value": value},
+                lambda: self._json_doc["deep_state"].__setitem__(key, {"value": value, "updated_at": now}),
+            )
             return
         self._conn.execute(
             """
@@ -193,8 +229,10 @@ class CheckpointStore:
 
     def get_state(self, key: str, default: Any = None) -> Any:
         if self._use_json:
-            rec = self._json_doc["deep_state"].get(key)
-            return rec["value"] if isinstance(rec, dict) and "value" in rec else default
+            with self._json_exclusive_lock():
+                self._reload_json_unlocked()
+                rec = self._json_doc["deep_state"].get(key)
+                return rec["value"] if isinstance(rec, dict) and "value" in rec else default
         row = self._conn.execute("SELECT value_json FROM deep_state WHERE key = ?;", (key,)).fetchone()
         return json.loads(row["value_json"]) if row else default
 
@@ -222,43 +260,49 @@ class CheckpointStore:
     ) -> None:
         now = time.time()
         if self._use_json:
-            prev = dict(self._json_doc["deep_trials"].get(spec.trial_id) or {})
-            coalesce_fields = {
-                "hbm_path": hbm_path,
-                "hbm_sha256": hbm_sha256,
-                "tmp7_cycles": tmp7_cycles,
-                "off_l1_bytes": off_l1_bytes,
-                "sync_op_count": sync_op_count,
-                "critical_bubble_cycles": critical_bubble_cycles,
-                "board_ip": board_ip,
-                "board_median_us": board_median_us,
-                "board_noise_us": board_noise_us,
-                "diff_bytes": diff_bytes,
-                "min_cos": min_cos,
-                "ddr_ratio": ddr_ratio,
-                "mac_util_pct": mac_util_pct,
-                "waterfall_factors": dict(waterfall_factors) if waterfall_factors is not None else None,
-                "error_msg": error_msg,
-            }
-            merged = {
-                "trial_id": spec.trial_id,
-                "stage": spec.stage,
-                "family": spec.family,
-                "tier": spec.tier,
-                "parent_trial_id": spec.parent_trial_id,
-                "status": status,
-                "description": spec.description,
-                "equiv_spec": dict(spec.equiv_spec),
-                "hpc_recipe": dict(spec.hpc_recipe),
-                "compile_opts": dict(spec.compile_opts),
-                "pfir_spec": dict(spec.pfir_spec) if isinstance(spec.pfir_spec, dict) else None,
-                "paired_recheck": bool(prev.get("paired_recheck")) or bool(paired_recheck),
-                "updated_at": now,
-            }
-            for fk, fv in coalesce_fields.items():
-                merged[fk] = fv if fv is not None else prev.get(fk)
-            self._json_doc["deep_trials"][spec.trial_id] = merged
-            self._flush_json()
+            def _do_upsert() -> None:
+                prev = dict(self._json_doc["deep_trials"].get(spec.trial_id) or {})
+                coalesce_fields = {
+                    "hbm_path": hbm_path,
+                    "hbm_sha256": hbm_sha256,
+                    "tmp7_cycles": tmp7_cycles,
+                    "off_l1_bytes": off_l1_bytes,
+                    "sync_op_count": sync_op_count,
+                    "critical_bubble_cycles": critical_bubble_cycles,
+                    "board_ip": board_ip,
+                    "board_median_us": board_median_us,
+                    "board_noise_us": board_noise_us,
+                    "diff_bytes": diff_bytes,
+                    "min_cos": min_cos,
+                    "ddr_ratio": ddr_ratio,
+                    "mac_util_pct": mac_util_pct,
+                    "waterfall_factors": dict(waterfall_factors) if waterfall_factors is not None else None,
+                    "error_msg": error_msg,
+                }
+                merged = {
+                    "trial_id": spec.trial_id,
+                    "stage": spec.stage,
+                    "family": spec.family,
+                    "tier": spec.tier,
+                    "parent_trial_id": spec.parent_trial_id,
+                    "status": status,
+                    "description": spec.description,
+                    "equiv_spec": dict(spec.equiv_spec),
+                    "hpc_recipe": dict(spec.hpc_recipe),
+                    "compile_opts": dict(spec.compile_opts),
+                    "pfir_spec": dict(spec.pfir_spec) if isinstance(spec.pfir_spec, dict) else None,
+                    "paired_recheck": bool(prev.get("paired_recheck")) or bool(paired_recheck),
+                    "updated_at": now,
+                }
+                for fk, fv in coalesce_fields.items():
+                    merged[fk] = fv if fv is not None else prev.get(fk)
+                self._json_doc["deep_trials"][spec.trial_id] = merged
+
+            self._mutate_json_locked(
+                f"upsert_trial:{spec.trial_id}",
+                {"trial_id": spec.trial_id, "status": status},
+                _do_upsert,
+            )
             return
         wf_s = json.dumps(waterfall_factors) if waterfall_factors is not None else None
         pfir_s = json.dumps(spec.pfir_spec, sort_keys=True) if isinstance(spec.pfir_spec, dict) else None
@@ -315,18 +359,22 @@ class CheckpointStore:
 
     def recover_interrupted_trials(self) -> List[str]:
         if self._use_json:
-            ids = sorted(
-                tid for tid, r in self._json_doc["deep_trials"].items() if r.get("status") in INFLIGHT_STATUSES
-            )
-            if ids:
+            ids: List[str] = []
+
+            def _do_recover() -> None:
+                found = sorted(
+                    tid for tid, r in self._json_doc["deep_trials"].items() if r.get("status") in INFLIGHT_STATUSES
+                )
                 now = time.time()
-                for tid in ids:
+                for tid in found:
                     self._json_doc["deep_trials"][tid] = {
                         **self._json_doc["deep_trials"][tid],
                         "status": "PENDING",
                         "updated_at": now,
                     }
-                self._flush_json()
+                ids.extend(found)
+
+            self._mutate_json_locked("recover_interrupted_trials", {}, _do_recover)
             return ids
         rows = self._conn.execute(
             "SELECT trial_id FROM deep_trials WHERE status IN (?, ?) ORDER BY trial_id;",
@@ -356,24 +404,30 @@ class CheckpointStore:
 
     def get_trial(self, trial_id: str) -> Optional[Dict[str, Any]]:
         if self._use_json:
-            rec = self._json_doc["deep_trials"].get(trial_id)
-            return dict(rec) if isinstance(rec, dict) else None
+            with self._json_exclusive_lock():
+                self._reload_json_unlocked()
+                rec = self._json_doc["deep_trials"].get(trial_id)
+                return dict(rec) if isinstance(rec, dict) else None
         row = self._conn.execute("SELECT * FROM deep_trials WHERE trial_id = ?;", (trial_id,)).fetchone()
         return self._decode_row(row) if row else None
 
     def list_trials(self) -> List[Dict[str, Any]]:
         if self._use_json:
-            return [dict(v) for v in self._json_doc["deep_trials"].values()]
+            with self._json_exclusive_lock():
+                self._reload_json_unlocked()
+                return [dict(v) for v in self._json_doc["deep_trials"].values()]
         rows = self._conn.execute("SELECT * FROM deep_trials ORDER BY rowid ASC;").fetchall()
         return [self._decode_row(r) for r in rows]
 
     def known_hbm_shas(self) -> set[str]:
         if self._use_json:
-            return {
-                str(r["hbm_sha256"])
-                for r in self._json_doc["deep_trials"].values()
-                if r.get("hbm_sha256") and r.get("status") == "DONE"
-            }
+            with self._json_exclusive_lock():
+                self._reload_json_unlocked()
+                return {
+                    str(r["hbm_sha256"])
+                    for r in self._json_doc["deep_trials"].values()
+                    if r.get("hbm_sha256") and r.get("status") == "DONE"
+                }
         rows = self._conn.execute(
             "SELECT DISTINCT hbm_sha256 FROM deep_trials WHERE hbm_sha256 IS NOT NULL AND status = 'DONE';"
         ).fetchall()
@@ -381,7 +435,7 @@ class CheckpointStore:
 
     def record_ablation(self, ablation_id: str, champion_id: str, knob_key: str, delta_us: float, kept: bool) -> None:
         if self._use_json:
-            self._json_doc["deep_ablation"][ablation_id] = {
+            entry = {
                 "ablation_id": ablation_id,
                 "champion_trial_id": champion_id,
                 "knob_key": knob_key,
@@ -389,7 +443,11 @@ class CheckpointStore:
                 "kept": bool(kept),
                 "updated_at": time.time(),
             }
-            self._flush_json()
+            self._mutate_json_locked(
+                f"record_ablation:{ablation_id}",
+                entry,
+                lambda: self._json_doc["deep_ablation"].__setitem__(ablation_id, entry),
+            )
             return
         self._conn.execute(
             """
@@ -402,13 +460,15 @@ class CheckpointStore:
 
     def list_ablations(self) -> List[Dict[str, Any]]:
         if self._use_json:
-            return [dict(v) for v in self._json_doc["deep_ablation"].values()]
+            with self._json_exclusive_lock():
+                self._reload_json_unlocked()
+                return [dict(v) for v in self._json_doc["deep_ablation"].values()]
         rows = self._conn.execute("SELECT * FROM deep_ablation ORDER BY rowid ASC;").fetchall()
         return [{**dict(r), "kept": bool(r["kept"])} for r in rows]
 
     def record_l2_draft(self, draft_id: str, trial_id: str, regression_us: float, yaml_path: str, summary: str) -> None:
         if self._use_json:
-            self._json_doc["l2_drafts"][draft_id] = {
+            entry = {
                 "draft_id": draft_id,
                 "trial_id": trial_id,
                 "regression_us": float(regression_us),
@@ -416,7 +476,11 @@ class CheckpointStore:
                 "summary": summary,
                 "updated_at": time.time(),
             }
-            self._flush_json()
+            self._mutate_json_locked(
+                f"record_l2_draft:{draft_id}",
+                entry,
+                lambda: self._json_doc["l2_drafts"].__setitem__(draft_id, entry),
+            )
             return
         self._conn.execute(
             """
@@ -429,7 +493,9 @@ class CheckpointStore:
 
     def list_l2_drafts(self) -> List[Dict[str, Any]]:
         if self._use_json:
-            return [dict(v) for v in self._json_doc["l2_drafts"].values()]
+            with self._json_exclusive_lock():
+                self._reload_json_unlocked()
+                return [dict(v) for v in self._json_doc["l2_drafts"].values()]
         rows = self._conn.execute("SELECT * FROM l2_drafts ORDER BY rowid ASC;").fetchall()
         return [dict(r) for r in rows]
 

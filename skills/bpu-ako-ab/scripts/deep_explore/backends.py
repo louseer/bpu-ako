@@ -323,7 +323,27 @@ def _stage_spec_into_solution(sol_dir: str, spec: TrialSpec, jobs: Optional[int]
 
 
 def _parse_static_l1_metrics(build_dir: str) -> Dict[str, Any]:
-    """Extract static estimation metrics from `compile_log` & `qat_apply_report.json` safely."""
+    """Extract genuine 3-ledger static metrics (`tmp_*_perf.json` via `agentic_hbdk_bridge`),
+    replacing the legacy bug where `os.path.getsize('model.hbm')` was mistaken for `off_l1_bytes`.
+    """
+    import glob as _glob
+    from substrate.agentic_hbdk_bridge import analyze_whitebox_diagnostics
+
+    perf_cands = sorted(
+        _glob.glob(os.path.join(build_dir, "tmp_*_perf.json*"))
+        + _glob.glob(os.path.join(build_dir, "*_perf.json"))
+    )
+    if perf_cands:
+        diag = analyze_whitebox_diagnostics(perf_json_path=perf_cands[-1])
+        m = diag["static_l1_metrics"]
+        if m.get("counters_measured") or float(m.get("tmp7_cycles") or 0.0) > 0.0:
+            return {
+                "tmp7_cycles": float(m["tmp7_cycles"]),
+                "off_l1_bytes": int(m["off_l1_bytes"]),
+                "sync_op_count": int(m["sync_op_count"]),
+                "critical_bubble_cycles": float(m["critical_bubble_cycles"]),
+            }
+
     rep_path = os.path.join(build_dir, "qat_apply_report.json")
     rep: Dict[str, Any] = {}
     if os.path.isfile(rep_path):
@@ -344,14 +364,15 @@ def _parse_static_l1_metrics(build_dir: str) -> Dict[str, Any]:
 
     combined = "\n".join(log_chunks)
     tmp7 = 0.0
-    for m in re.finditer(r"total\s+cycles\s*[:=]\s*([0-9.]+)", combined, flags=re.IGNORECASE):
-        tmp7 = max(tmp7, float(m.group(1)))
+    for m_re in re.finditer(r"total\s+cycles\s*[:=]\s*([0-9.]+)", combined, flags=re.IGNORECASE):
+        tmp7 = max(tmp7, float(m_re.group(1)))
+    off_l1_val = 0
+    for m_ddr in re.finditer(r"(?:ddr|off[-_ ]?l1)\s+bytes[^\n:=]*[:=]\s*([0-9]+)", combined, flags=re.IGNORECASE):
+        off_l1_val += int(m_ddr.group(1))
     sync_cnt = len(re.findall(r"b30\.sync|hbdk\.sync", combined))
-    hbm_p = os.path.join(build_dir, "model.hbm")
-    off_l1 = os.path.getsize(hbm_p) if os.path.isfile(hbm_p) else 0
     return {
         "tmp7_cycles": tmp7,
-        "off_l1_bytes": int(off_l1),
+        "off_l1_bytes": int(off_l1_val),
         "sync_op_count": int(sync_cnt),
         "critical_bubble_cycles": 0.0,
     }

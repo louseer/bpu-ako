@@ -31,9 +31,12 @@ for _p in (SCRIPT_DIR, POST_FOLD_DIR):
         sys.path.insert(0, _p)
 
 import compiler_presets as cp  # noqa: E402
+import l2_kb_advisor as l2_adv  # noqa: E402
 import pfir_forensics as pf_for  # noqa: E402
 import pfir_ir_utils as pfir_u  # noqa: E402
 import post_fold_driver as pf_drv  # noqa: E402
+from substrate.agentic_hbdk_bridge import enforce_locked_compile_contract  # noqa: E402
+from substrate.kb_distiller import distill_trials_to_staging  # noqa: E402
 from deep_explore.backends import (  # noqa: E402
     BaseBoardEvalBackend,
     CompileArtifact,
@@ -54,7 +57,7 @@ from deep_explore.policy_engine import (  # noqa: E402
 
 MIN_PROMOTE_NOISE_MULT = 1.5
 E1_MIN_COS_GATE = 0.999
-TERMINAL_SKIP_STATUSES = ("DONE", "NOOP_DEDUP", "PARETO_PRUNED", "COMPILE_FAILED", "EVAL_FAILED")
+TERMINAL_SKIP_STATUSES = ("DONE", "NOOP_DEDUP", "PARETO_PRUNED", "COMPILE_FAILED", "EVAL_FAILED", "BLOCKED_GUARD")
 CANONICAL_EQUIV_SPEC_KEYS: Set[str] = {
     "enable_bc_patch",
     "patch_py",
@@ -398,9 +401,13 @@ class DeepExploreRunner:
         return False
 
     def _evaluate_wave(self, specs: Sequence[TrialSpec]) -> bool:
-        """Compile a wave with per-arm isolation, apply R-01 L1 filter, and evaluate survivors on boards."""
+        """Pre-filter via locked contract + L2 guards, compile with isolation, L1 Pareto filter, and board eval."""
         base_row = self.store.get_trial("BASE")
+        base_opts = (base_row.get("compile_opts") or {}) if base_row else {}
         base_extra_keys = tuple((base_row.get("equiv_spec") or {}).keys()) if base_row else ()
+        signals = self._load_workspace_signals()
+        l2_advice = l2_adv.advise_from_l2_kb(platform=self.cfg.chip, signals=signals)
+
         pending: List[TrialSpec] = []
         for s in specs:
             if self._budget_exhausted():
@@ -409,6 +416,20 @@ class DeepExploreRunner:
             if existing and existing["status"] in TERMINAL_SKIP_STATUSES:
                 continue
             validate_equiv_spec_keys(s.equiv_spec, allowed_extra=base_extra_keys)
+            _, contract_viols = enforce_locked_compile_contract(s.compile_opts, base_opts)
+            if contract_viols:
+                msg = "; ".join(contract_viols)
+                self.store.upsert_trial(s, status="BLOCKED_GUARD", error_msg=msg)
+                continue
+            kept_steps, blocked_steps = l2_adv.filter_steps_with_l2_guards(
+                [{"name": s.trial_id, "tier": s.tier, "compile_opts_patch": s.compile_opts}],
+                l2_advice,
+                signals=signals,
+            )
+            if blocked_steps and not kept_steps:
+                msg = str(blocked_steps[0].get("blocked_reason") or "blocked_by_l2_guard")
+                self.store.upsert_trial(s, status="BLOCKED_GUARD", error_msg=msg)
+                continue
             self.store.upsert_trial(s, status="COMPILING")
             pending.append(s)
 
@@ -871,11 +892,33 @@ class DeepExploreRunner:
             pf_id = str(self.store.get_state("stage3p5_post_fold_champion", "") or "")
             pf_champ = self.store.get_trial(pf_id) if pf_id else None
             trials = self.store.list_trials()
+            plan_doc = _read_json_if_exists(os.path.join(self.ws, "plan.json"))
+            abl_rows = [
+                {
+                    "knob_name": a.get("knob_key"),
+                    "delta_us": a.get("delta_us"),
+                    "decision": "KEEP" if a.get("kept") else "DROP",
+                }
+                for a in self.store.list_ablations()
+            ]
+            distill_rep = distill_trials_to_staging(
+                trials=trials,
+                ablations=abl_rows,
+                staging_root=os.path.join(self.state_dir, "kb_staging"),
+                model_name=str(plan_doc.get("model_name") or plan_doc.get("exp") or os.path.basename(self.ws)),
+                family=str(plan_doc.get("family") or "generic_bpu"),
+                chip=self.cfg.chip,
+            )
             summary = {
                 "schema_version": "ako-deep-explore-v1",
                 "workspace": self.ws,
                 "db_path": self.db_path,
                 "total_trials": len(trials),
+                "kb_distillation": {
+                    "staging_root": distill_rep["staging_root"],
+                    "negative_cards_written": distill_rep["negative_cards_written"],
+                    "repair_rules_written": distill_rep["repair_rules_written"],
+                },
                 "baseline": {
                     "trial_id": base["trial_id"],
                     "median_us": base["board_median_us"],

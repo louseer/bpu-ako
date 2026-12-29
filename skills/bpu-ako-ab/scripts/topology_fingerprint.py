@@ -254,7 +254,11 @@ def build_fingerprint_and_signature_from_ops(
     op_names_by_idx: List[str] = []
 
     conv1x1_cnt = 0
+    conv_any_cnt = 0
     linear_cnt = 0
+    sdpa_cnt = 0
+    warp_cnt = 0
+    norm_cnt = 0
     resize2d_cnt = 0
     rsqrt_cnt = 0
     dup_fq_adjacent = 0
@@ -331,6 +335,15 @@ def build_fingerprint_and_signature_from_ops(
                             continue
                 operand_types.append("")
 
+            if "conv" in name:
+                conv_any_cnt += 1
+            if "sdpa" in name or "attention" in name:
+                sdpa_cnt += 1
+            if "warp" in name or "grid_sample" in name or name == "hbir.resize2d":
+                warp_cnt += 1
+            if "norm" in name or name == "hbir.rsqrt":
+                norm_cnt += 1
+
             if _is_conv1x1_attr(name, {str(k): str(v) for k, v in raw_attrs.items()}, operand_types):
                 conv1x1_cnt += 1
             elif name in ("hbir.linear", "hbir.matmul", "hbir.batch_matmul"):
@@ -398,6 +411,16 @@ def build_fingerprint_and_signature_from_ops(
         gram_counts[g] += 1
     top_3grams = dict(sorted(gram_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:64])
 
+    denom_ops = float(max(len(non_const_op_seq), 1))
+    i16_qnt_cnt = sum(v for k, v in qnt_bits_hist.items() if "16" in str(k))
+    bottleneck_profile = {
+        "conv_ratio": round(conv_any_cnt / denom_ops, 4),
+        "matmul_sdpa_ratio": round((linear_cnt + sdpa_cnt) / denom_ops, 4),
+        "warp_ratio": round(warp_cnt / denom_ops, 4),
+        "i16_quant_ratio": round(i16_qnt_cnt / float(max(qnt_op_count, 1)), 4),
+        "norm_ratio": round(norm_cnt / denom_ops, 4),
+    }
+
     in_ranks_dtypes = [parse_tensor_rank_and_dtype(t) for _, t in io_in]
     out_ranks_dtypes = [parse_tensor_rank_and_dtype(t) for _, t in io_out]
     compact_signature: Dict[str, Any] = {
@@ -415,6 +438,7 @@ def build_fingerprint_and_signature_from_ops(
         "norm_mod_prefixes": _collect_norm_prefixes(mod_counts, top_k=64),
         "op_3gram_top": top_3grams,
         "qnt_bits_hist": dict(sorted(qnt_bits_hist.items())),
+        "bottleneck_profile": bottleneck_profile,
         "equiv_signals": {
             "conv1x1_count": conv1x1_cnt,
             "linear_count": linear_cnt,

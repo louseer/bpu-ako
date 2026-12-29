@@ -144,7 +144,12 @@ def sha256_file(path: str) -> str:
 
 def _is_large_sidecar(rel_path: str) -> bool:
     low = rel_path.lower()
-    return low.endswith((".bc", ".hbm"))
+    if low.endswith((".bc", ".hbm")):
+        return True
+    base = os.path.basename(low)
+    # Historical cache-busted HTML portal snapshots (`kb_portal_r1.html` .. `kb_portal_rN.html`)
+    # belong on OE-bucket for `hviz` static hosting and should not bloat local/SSH KB mirrors.
+    return base.startswith("kb_portal_r") and base.endswith(".html")
 
 
 def sync_local_mirror(
@@ -237,7 +242,7 @@ def sync_via_ssh_tar(
         "--exclude=*.tmp.*",
     ]
     if not include_heavy_sidecars:
-        excludes.extend(["--exclude=*.bc", "--exclude=*.hbm"])
+        excludes.extend(["--exclude=*.bc", "--exclude=*.hbm", "--exclude=kb_portal_r*.html"])
 
     if direction == "pull":
         os.makedirs(local_abs, exist_ok=True)
@@ -273,7 +278,28 @@ def sync_via_ssh_tar(
     if direction == "push":
         if not os.path.isdir(local_abs):
             raise FileNotFoundError(f"Local KB directory does not exist: {local_abs}")
-        remote_cmd = f"mkdir -p {remote_dir} && tar -C {remote_dir} -xf -"
+        # CAS/flock-safe push: extract to an isolated staging directory first, then merge
+        # `index.json` entries under a host advisory lock so concurrent writers are never lost.
+        remote_py = (
+            "import fcntl, json, os, shutil, sys, tempfile; "
+            "rdir = sys.argv[1]; os.makedirs(rdir, exist_ok=True); "
+            "stage = tempfile.mkdtemp(prefix='ako_kb_push_stage_'); "
+            "import subprocess; subprocess.run(['tar', '-C', stage, '-xf', '-'], check=True); "
+            "lk_fd = os.open('/tmp/.ako_kb_cas_merge.lock', os.O_CREAT | os.O_RDWR, 0o666); "
+            "fcntl.flock(lk_fd, fcntl.LOCK_EX); "
+            "s_idx = os.path.join(stage, 'index.json'); r_idx = os.path.join(rdir, 'index.json'); "
+            "r_doc = json.load(open(r_idx)) if os.path.isfile(r_idx) else {'recipes': []}; "
+            "s_doc = json.load(open(s_idx)) if os.path.isfile(s_idx) else {'recipes': []}; "
+            "by_k = {(e.get('model_id'), e.get('tier')): e for e in (r_doc.get('recipes') or [])}; "
+            "by_k.update({(e.get('model_id'), e.get('tier')): e for e in (s_doc.get('recipes') or [])}); "
+            "s_doc['recipes'] = list(by_k.values()); s_doc['total_recipes'] = len(s_doc['recipes']); "
+            "open(s_idx, 'w').write(json.dumps(s_doc, indent=2, ensure_ascii=False)); "
+            "[os.makedirs(os.path.dirname(os.path.join(rdir, os.path.relpath(os.path.join(dp, f), stage))), exist_ok=True) or "
+            "shutil.copyfile(os.path.join(dp, f), os.path.join(rdir, os.path.relpath(os.path.join(dp, f), stage))) "
+            "for dp, _, fs in os.walk(stage) for f in fs]; "
+            "shutil.rmtree(stage, ignore_errors=True); fcntl.flock(lk_fd, fcntl.LOCK_UN); os.close(lk_fd)"
+        )
+        remote_cmd = f"python3 -c {json.dumps(remote_py)} {json.dumps(remote_dir)}"
         p_tar = subprocess.Popen(
             ["tar", "-C", local_abs, *excludes, "-cf", "-", "."],
             stdout=subprocess.PIPE,

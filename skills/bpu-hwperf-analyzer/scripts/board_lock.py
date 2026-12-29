@@ -52,6 +52,7 @@ BOARD_IP_CLEAN_RE = re.compile(r"(\d{1,3}(?:\.\d{1,3}){3})")
 # Canonical safe remote workdirs per board IP
 BOARD_SAFE_REMOTE_ROOT = {
     "10.68.6.101": "/userdata/oe-skill-test",
+    "10.64.32.237": "/tmp",
     "10.64.61.25": "/tmp",
     "10.103.122.120": "/tmp",
     "10.64.32.229": "/map/oe-skill-test",
@@ -70,6 +71,7 @@ DEFAULT_CAMPAIGN_PRIORITY = {
 
 POLL_SLEEP_SECONDS = 1.0
 DEFAULT_LOCK_TIMEOUT_SECONDS = 14400.0
+UNIFIED_BOARD_LEASE_LOCK = "/tmp/.bpu_board_unified.lease"
 REMOTE_BOARD_LEASE_LOCK = "/tmp/hbdk-agent-opt.board-lease"
 
 
@@ -120,6 +122,8 @@ def resolve_remote_root(board_ip: str, requested_root: Optional[str] = None) -> 
     req = requested_root.rstrip("/")
     if ip == "10.68.6.101" and req.startswith("/map"):
         return "/userdata/oe-skill-test"
+    if ip == "10.64.32.237" and req.startswith("/map"):
+        return "/tmp"
     if ip in ("10.64.61.25", "10.103.122.120") and req.startswith(("/map", "/userdata")):
         return "/tmp"
     return req
@@ -263,10 +267,12 @@ class RemoteBoardFlock:
 
     def acquire(self) -> bool:
         script = (
-            f"set -eu; lock='{REMOTE_BOARD_LEASE_LOCK}'; "
-            f"mkdir -m 755 \"$lock\" 2>/dev/null || test -d \"$lock\"; "
-            f"exec 9<\"$lock\"; "
+            f"set -eu; ulock='{UNIFIED_BOARD_LEASE_LOCK}'; llock='{REMOTE_BOARD_LEASE_LOCK}'; "
+            f"mkdir -m 755 \"$ulock\" 2>/dev/null || test -d \"$ulock\"; "
+            f"mkdir -m 755 \"$llock\" 2>/dev/null || test -d \"$llock\"; "
+            f"exec 9<\"$ulock\" 8<\"$llock\"; "
             f"flock -x -w {self.timeout_s:.1f} 9 || exit 75; "
+            f"flock -x -w {self.timeout_s:.1f} 8 || exit 75; "
             f"echo HELD; while IFS= read -r _; do echo HELD; done"
         )
         cmd = [
@@ -432,6 +438,26 @@ def acquire_board(
             flock_fh.close()
         except Exception:
             pass
+
+
+@contextmanager
+def BoardFairLock(
+    board_ip: str,
+    *,
+    caller: str = "ako-board-fabric",
+    timeout_sec: float = DEFAULT_LOCK_TIMEOUT_SECONDS,
+    idle_guard_sec: int = 0,
+) -> Iterator[dict]:
+    """Unified context manager acquiring both host fair-queue and board-side unified lease."""
+    if idle_guard_sec > 0:
+        wait_active_board_runners(board_ip, max_wait_s=float(idle_guard_sec))
+    with acquire_board(
+        board_ip,
+        campaign=caller,
+        timeout_s=float(timeout_sec),
+        also_remote_lease=True,
+    ) as lease_info:
+        yield lease_info
 
 
 def queue_status(queue_dir: Optional[str] = None) -> dict:
