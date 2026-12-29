@@ -593,6 +593,28 @@ def _check_board_idle(board_host: str, ssh_opts: List[str]) -> None:
         raise RuntimeError(f"Board {board_host} BPU is currently busy (ratios={ratios}); aborting to avoid interference.")
 
 
+def resolve_board_remote_workdir(board_host: str, tag: str, pid: Optional[int] = None) -> str:
+    """Resolve safe per-board remote staging directory via `chip_specs.resolve_board_config`."""
+    eff_pid = os.getpid() if pid is None else int(pid)
+    leaf = f"oe_hpc_{tag}_{eff_pid}"
+    board_ip = board_host.split("@", 1)[-1].strip()
+    try:
+        hwperf_scripts = os.path.normpath(
+            os.path.join(SCRIPT_DIR, "..", "..", "bpu-hwperf-analyzer", "scripts")
+        )
+        if os.path.isdir(hwperf_scripts) and hwperf_scripts not in sys.path:
+            sys.path.insert(0, hwperf_scripts)
+        from chip_specs import resolve_board_config  # type: ignore[import-not-found]
+
+        bcfg = resolve_board_config(board_ip)
+        base_dir = str(bcfg.get("workdir") or "").rstrip("/")
+        if base_dir:
+            return f"{base_dir}/{leaf}"
+    except Exception:
+        pass
+    return f"/tmp/{leaf}"
+
+
 def eval_on_board_manual(
     board_host: str,
     hbm_path: str,
@@ -614,7 +636,7 @@ def eval_on_board_manual(
     from hbdk4.compiler.hbm import Hbm
 
     graph_name = Hbm(hbm_path).graphs[0].name
-    remote_dir = f"/tmp/oe_hpc_{tag}_{os.getpid()}"
+    remote_dir = resolve_board_remote_workdir(board_host, tag)
     bin_dir = os.path.join(runner_dir, "bin")
     lib_dir = os.path.join(runner_dir, "lib")
     runner_bin_local = os.path.join(bin_dir, "hbrt4-run-model-nash")
@@ -766,7 +788,7 @@ def build_pruned_candidates(args: argparse.Namespace) -> List[Dict[str, Any]]:
     )
 
     max_l2m_bytes = int(args.max_l2m_mb * 1024 * 1024) if args.max_l2m_mb is not None else None
-    adaptive_mem = choose_adaptive_hpc_memory(max_l2m_bytes)
+    adaptive_mem = choose_adaptive_hpc_memory(max_l2m_bytes, march=args.march)
 
     mod = load(args.bc)
     ops = list(mod.functions[0].op.regions[0].blocks[0].operations)
@@ -1141,7 +1163,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--bc", required=True, help="Input sliced (or full) QAT .bc path")
     ap.add_argument("--out-dir", required=True, help="Working & output directory")
-    ap.add_argument("--march", default="nash-p", help="Target BPU march (default: nash-p)")
+    ap.add_argument("--march", default="nash-p", help="Target BPU march (nash-p / nash-h / nash-m / nash-starry-p; default: nash-p)")
     ap.add_argument("--opt", type=int, default=2, help="HBDK4 opt level (default: 2)")
     ap.add_argument("--balance", type=int, default=100, help="HBDK4 balance (default: 100)")
     ap.add_argument("--input-no-padding", action="store_true", default=False)
@@ -1202,6 +1224,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         ref_info = inspect_reference_hbm(args.ref_hbm)
         args.max_l2m_mb = float(ref_info.get("l2m_mib", 0.0))
         print(f"[l2m-lock] Auto-locked --max-l2m-mb={args.max_l2m_mb:g} MiB from --ref-hbm ({args.ref_hbm})")
+    elif args.max_l2m_mb is None and str(args.march or "").strip().lower() in ("j6m", "nash-m", "nash_m", "b30g2", "b30ga"):
+        args.max_l2m_mb = 0.0
+        os.environ["DEV_ENABLE_L2M_WEIGHT"] = "0"
+        print(f"[j6m-guard] J6M ({args.march}) has no physical L2M; locked --max-l2m-mb=0 and DEV_ENABLE_L2M_WEIGHT=0")
 
     eff_debug = resolve_compile_debug_flag(args.debug, args.ref_hbm)
     candidates = build_pruned_candidates(args)

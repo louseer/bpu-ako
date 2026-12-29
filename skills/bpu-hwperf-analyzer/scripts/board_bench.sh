@@ -1,13 +1,21 @@
 #!/usr/bin/env bash
 # board_bench.sh: run one HBM safely on any of the BPU boards in ~/.horizon/.env.board & boards.json:
 #   - Dedicated J6P Matrix B (1G):  10.64.32.229 (/map/oe-skill-test, 2 GiB ION, 25G /map)
+#   - Dedicated J6P Matrix B (10G): 10.64.32.237 (/tmp, 10 GiB ION, 1G NIC; /map ~2.6G - do not write /map)
+#   - Dedicated J6P Matrix B:       10.103.122.129 (/map/oe-skill-test, 2 GiB ION, 19G free)
 #   - Dedicated J6P Matrix B (16G): 10.64.32.115 (/map/oe-skill-test, 16 GiB ION, >2 GiB HBM)
 #   - Dedicated J6P Matrix B:       10.64.32.232 (/map/oe-skill-test, 2 GiB ION, 25G /map)
 #   - Dedicated J6P:                10.64.61.147 (/map/oe-skill-test, 2 GiB ION)
 #   - Large-ION J6P (5G NIC):       10.68.6.101  (/userdata/oe-skill-test, 5.79 GiB ION)
+#   - Dedicated J6M Matrix V1.1:    10.64.32.91  (/map/oe-skill-test, 1 core nash-m, 1.62 GiB ION, 24G /map)
+#   - Dedicated J6M Matrix V1.1:    10.64.32.86  (/map/oe-skill-test, 1 core nash-m, 1.62 GiB ION, 11G /map)
+#   - Dedicated J6M Matrix V1.1:    10.64.32.90  (/map/oe-skill-test, 1 core nash-m, 1.62 GiB ION, 7.4G /map)
+#   - Dedicated J6H Matrix B:       10.103.43.130 (/map/oe-skill-test, 3-core nash-h, 2 GiB ION, 25G /map)
+#   - Dedicated J6H Matrix B:       10.64.32.133  (/map/oe-skill-test, 3-core nash-h, 2 GiB ION, 24G /map)
+#   - Dedicated J6H Matrix B:       10.103.43.129 (/map/oe-skill-test, 3-core nash-h, 2 GiB ION, /map 5.9G free)
 #   - Shared Office J6P:            10.64.61.25  (/tmp, 8 GiB ION, mandatory 120s idle guard)
 #   - Shared Office S6P:            10.103.122.120 (/tmp, 45 GiB ION, mandatory 120s idle guard)
-# Supports `--board auto` (with optional `--chip j6p|s6p` and `--min-ion-gb <G>`) to auto-select
+# Supports `--board auto` (with optional `--chip j6p|j6h|j6m|s6p` and `--min-ion-gb <G>`) to auto-select
 # an idle healthy board from the pool via `board_pool.py` (for new runs; keep same board for A/B!).
 #
 # Also queries live BPU clock frequency from /sys/devices/system/bpu/bpu*/devfreq/*/cur_freq
@@ -71,7 +79,7 @@ cleanup_on_exit() {
   if [ "$BOARD_DIR_CREATED" = "1" ] && [ -n "${D:-}" ] && [ -n "${BOARD:-}" ] && [ -n "${SSH_USER:-}" ]; then
     ssh "${SSH_OPTS[@]}" "$SSH_USER@$BOARD" "touch '$D/.stopmon'" >/dev/null 2>&1 || true
     if [ "$KEEP_REMOTE" = "0" ]; then
-      ssh "${SSH_OPTS[@]}" "$SSH_USER@$BOARD" "case '$D' in /tmp/*_bpu_*_*|/map/*/*_bpu_*_*|/userdata/*/*_bpu_*_*) [ -d '$D' ] && find '$D' -mindepth 1 -delete && rmdir '$D';; esac" >/dev/null 2>&1 || true
+      ssh "${SSH_OPTS[@]}" "$SSH_USER@$BOARD" "case '$D' in /tmp/*_bpu_*_*|/map/*/*_bpu_*_*|/userdata/*/*_bpu_*_*) [ -d '$D' ] && rm -rf -- '$D';; esac" >/dev/null 2>&1 || true
     fi
   fi
   if [ "$REMOTE_LEASE_CLAIMED" = "1" ] && [ -n "${LEASE_TOKEN:-}" ] && [ -n "${BOARD:-}" ] && [ -n "${SSH_USER:-}" ]; then
@@ -104,9 +112,21 @@ PY
 fi
 
 # Resolve board defaults from ~/.horizon/.env.board via chip_specs.py
-CHIP_KEY="j6p"; BOARD_SSH_USER="root"; BOARD_IS_SHARED="1"; BOARD_IDLE_SPAN="120"; BOARD_BASE_WORKDIR="/tmp"; MARCH_PERF="nash-p"
+CHIP_KEY="j6p"; BOARD_SSH_USER="root"; BOARD_IS_SHARED="1"; BOARD_IDLE_SPAN="120"; BOARD_BASE_WORKDIR="/tmp"; MARCH_PERF="nash-p"; BOARD_NUM_CORES=""
 if EXPORTS=$(python3 -I "$SCRIPT_DIR/chip_specs.py" --board "$BOARD" --shell-exports 2>/dev/null); then
   eval "$EXPORTS"
+fi
+if [ -n "${BOARD_NUM_CORES:-}" ]; then
+  _core_cnt=0
+  IFS=',' read -r -a _core_arr <<< "$CORES"
+  for _c in "${_core_arr[@]}"; do
+    [ -n "$_c" ] || die "empty core index in --cores '$CORES'"
+    case "$_c" in *[!0-9]*) die "non-numeric core index '$_c' in --cores '$CORES' for board $BOARD (chip=$CHIP_KEY, num_cores=$BOARD_NUM_CORES)";; esac
+    [ "$_c" -lt "$BOARD_NUM_CORES" ] || die "core index '$_c' out of range for board $BOARD (chip=$CHIP_KEY, num_cores=$BOARD_NUM_CORES; valid: 0..$((BOARD_NUM_CORES - 1)))"
+    _core_cnt=$((_core_cnt + 1))
+  done
+  [ "$_core_cnt" -le "$BOARD_NUM_CORES" ] || die "core count $_core_cnt exceeds BOARD_NUM_CORES=$BOARD_NUM_CORES for board $BOARD (chip=$CHIP_KEY)"
+  [ "$_core_cnt" -gt 0 ] || die "no core index specified in --cores '$CORES'"
 fi
 [ -n "$SSH_USER" ] || SSH_USER="$BOARD_SSH_USER"
 [ -n "$IDLE_SPAN" ] || IDLE_SPAN="$BOARD_IDLE_SPAN"
@@ -157,11 +177,13 @@ BOARD_DIR_CREATED=1
 rssh "cat > '$D/idle_once.sh'" <<'EOS'
 #!/bin/sh
 busy=""; us=""
-for i in 0 1 2 3; do b=/sys/devices/system/bpu/bpu$i
-  r=$(cat $b/ratio 2>/dev/null); [ "$r" = "0" ] || busy="$busy bpu$i.ratio=$r"
-  u=$(awk '$1 ~ /^[0-9]+$/ {print $1":"$2}' $b/users 2>/dev/null | tr '\n' ' ')
-  us="$us bpu$i[${u% }]"
-  for pr in $u; do [ "${pr#*:}" = "0" ] || busy="$busy bpu$i.pid${pr%%:*}.ratio=${pr#*:}"; done
+for b in /sys/devices/system/bpu/bpu*; do
+  [ -d "$b" ] || continue
+  bname=$(basename "$b")
+  r=$(cat "$b/ratio" 2>/dev/null); [ -z "$r" ] || [ "$r" = "0" ] || busy="$busy ${bname}.ratio=$r"
+  u=$(awk '$1 ~ /^[0-9]+$/ {print $1":"$2}' "$b/users" 2>/dev/null | tr '\n' ' ')
+  us="$us ${bname}[${u% }]"
+  for pr in $u; do [ "${pr#*:}" = "0" ] || busy="$busy ${bname}.pid${pr%%:*}.ratio=${pr#*:}"; done
 done
 p=$(ps -eo pid,stat,args 2>/dev/null \
     | awk '$2 !~ /^Z/' \
@@ -182,15 +204,17 @@ while [ -d "$D" ] && [ ! -f "$D/.stopmon" ]; do
   t=$(cut -d' ' -f1 /proc/uptime)
   [ $(( ${t%.*} - t0 )) -gt 14400 ] && { echo "$t MON_SAFETY_EXIT_4H"; break; }
   ph=$(cat "$D/.phase" 2>/dev/null)
-  for i in 0 1 2 3; do b=/sys/devices/system/bpu/bpu$i; tags=""
-    for pr in $(awk '$1 ~ /^[0-9]+$/ {print $1":"$2}' $b/users 2>/dev/null); do
+  for b in /sys/devices/system/bpu/bpu*; do
+    [ -d "$b" ] || continue
+    bname=$(basename "$b"); tags=""
+    for pr in $(awk '$1 ~ /^[0-9]+$/ {print $1":"$2}' "$b/users" 2>/dev/null); do
       pid=${pr%%:*}; rr=${pr#*:}
       if grep -qx "$pid" "$D/.ourpids" 2>/dev/null; then tags="$tags $pr:ours"
       elif tr "\0" " " < /proc/$pid/cmdline 2>/dev/null | grep -qF "$D"; then echo "$pid" >> "$D/.ourpids"; tags="$tags $pr:ours"
       elif [ "$rr" = "0" ]; then tags="$tags $pr:foreign0"
       else tags="$tags $pr:FOREIGN_ACTIVE"; fi
     done
-    echo "$t $ph bpu$i $(cat $b/ratio 2>/dev/null) [$tags ]"
+    echo "$t $ph $bname $(cat "$b/ratio" 2>/dev/null) [$tags ]"
   done
   ps -eo pid,stat,args 2>/dev/null \
     | awk '$2 !~ /^Z/' \
@@ -215,12 +239,13 @@ O="$D/$SUB/out_$MODE"; mkdir -p "$O"
 IN=""
 while IFS= read -r f; do [ -n "$f" ] && IN="$IN -i $D/$SUB/in/$f"; done < "$D/$SUB/in_list.txt"
 if [ "$MODE" = "t" ]; then EX="-t $NT"; else EX="-t 1 --hwperf-buffer-size 8388608 --hpm-cycle-unit 1"; fi
-t0=$(date +%s%N)
+t0=$(awk '{print int($1*1000)}' /proc/uptime 2>/dev/null || echo $(( $(date +%s) * 1000 )))
 env LD_LIBRARY_PATH="$D/rt:/usr/hobot/lib:${LD_LIBRARY_PATH:-}" timeout 300 \
   "$D/rt/hbrt4-run-model-nash" -f "$D/$SUB/model.hbm" -n "$GR" -c "$CO" $EX \
   --no-consistency-check --numpy -o "$O" $IN > "$D/logs/${MODE}.log" 2>&1 &
 pid=$!; echo "$pid" >> "$D/.ourpids"; wait $pid; rc=$?
-wall=$(( ($(date +%s%N) - t0) / 1000000 ))
+t1=$(awk '{print int($1*1000)}' /proc/uptime 2>/dev/null || echo $(( $(date +%s) * 1000 )))
+wall=$(( t1 - t0 ))
 if [ -n "$DM0" ]; then dmesg | awk -v t0="$DM0" '{ s=$0; sub(/^\[ */,"",s); split(s,a,"]"); if (a[1]+0 > t0+0) print }' > "$D/logs/dmesg_$MODE.txt"; fi
 echo "RESULT $MODE rc=$rc wall_ms=$wall"
 sleep 1; echo "post_$ph" > "$D/.phase"; sleep 0.6; echo idle > "$D/.phase"
@@ -232,8 +257,10 @@ D=$1
 case "$D" in /tmp/*_bpu_*_*|/map/*/*_bpu_*_*|/userdata/*/*_bpu_*_*) ;; *) echo "BAD DIR $D"; exit 9;; esac
 touch "$D/.stopmon"; sleep 1.5
 {
-  for i in 0 1 2 3; do
-    echo "post bpu$i devfreq=$(cat /sys/devices/system/bpu/bpu$i/devfreq/*/cur_freq 2>/dev/null | head -1) max_freq=$(cat /sys/devices/system/bpu/bpu$i/devfreq/*/max_freq 2>/dev/null | head -1) gov=$(cat /sys/devices/system/bpu/bpu$i/devfreq/*/governor 2>/dev/null | head -1)"
+  for b in /sys/devices/system/bpu/bpu*; do
+    [ -d "$b" ] || continue
+    bname=$(basename "$b")
+    echo "post $bname devfreq=$(cat "$b"/devfreq/*/cur_freq 2>/dev/null | head -1) max_freq=$(cat "$b"/devfreq/*/max_freq 2>/dev/null | head -1) gov=$(cat "$b"/devfreq/*/governor 2>/dev/null | head -1)"
   done
   echo "avail_freqs=$(cat /sys/devices/system/bpu/bpu0/devfreq/*/available_frequencies 2>/dev/null | head -1)"
   DM0=$(cat "$D/.dm0" 2>/dev/null)
@@ -244,11 +271,13 @@ touch "$D/.stopmon"; sleep 1.5
       echo "session dmesg count '$s' = $(grep -a -c "$s" "$D/logs/fw_dmesg.txt")"
     done
   fi
-  for i in 0 1 2 3; do f=/log/bpu$i/message; [ -r "$f" ] || continue
-    n0=$(grep "^bpu$i " "$D/.fwl" 2>/dev/null | cut -d' ' -f2); n1=$(wc -l < "$f")
-    tail -n +$(( ${n0:-$n1} + 1 )) "$f" > "$D/logs/fwlog_bpu$i.txt"
-    k=0; for s in 'Unknown firmware features' 'Task failed' 'Incompatible' 'ERROR'; do k=$((k+$(grep -a -c "$s" "$D/logs/fwlog_bpu$i.txt"))); done
-    echo "fwlog bpu$i new_lines=$((n1-${n0:-$n1})) kw4=$k"
+  for f in /log/bpu*/message; do
+    [ -r "$f" ] || continue
+    bname=$(basename "$(dirname "$f")")
+    n0=$(grep "^$bname " "$D/.fwl" 2>/dev/null | cut -d' ' -f2); n1=$(wc -l < "$f")
+    tail -n +$(( ${n0:-$n1} + 1 )) "$f" > "$D/logs/fwlog_${bname}.txt"
+    k=0; for s in 'Unknown firmware features' 'Task failed' 'Incompatible' 'ERROR'; do k=$((k+$(grep -a -c "$s" "$D/logs/fwlog_${bname}.txt"))); done
+    echo "fwlog $bname new_lines=$((n1-${n0:-$n1})) kw4=$k"
   done
   echo "== mon samples $(grep -c ' bpu' "$D/logs/mon.txt" 2>/dev/null || echo 0) ours $(grep -o ':ours' "$D/logs/mon.txt" 2>/dev/null | wc -l) foreign0 $(grep -o ':foreign0' "$D/logs/mon.txt" 2>/dev/null | wc -l) FOREIGN_ACTIVE $(grep -o ':FOREIGN_ACTIVE' "$D/logs/mon.txt" 2>/dev/null | wc -l) FOREIGN_PROC $(grep -c FOREIGN_PROC "$D/logs/mon.txt" 2>/dev/null || echo 0)"
 } > "$D/logs/session.txt" 2>&1
@@ -315,7 +344,7 @@ PY
 echo "uploading runner, HBM and inputs..."
 DM0=$(rssh "dmesg | tail -1 | sed -n 's/^\\[ *\\([0-9.]*\\)\\].*/\\1/p'")
 rssh "printf '%s\\n' '$DM0' > '$D/.dm0'"
-rssh "for i in 0 1 2 3; do f=/log/bpu\$i/message; [ -r \$f ] && echo \"bpu\$i \$(wc -l < \$f)\"; done > '$D/.fwl'; : > '$D/.ourpids'; : > '$D/.phase'"
+rssh "for b in /sys/devices/system/bpu/bpu*; do [ -d \"\$b\" ] || continue; bname=\$(basename \"\$b\"); f=/log/\$bname/message; [ -r \"\$f\" ] && echo \"\$bname \$(wc -l < \"\$f\")\"; done > '$D/.fwl'; : > '$D/.ourpids'; : > '$D/.phase'"
 
 for f in "${RUNNER_FILES[@]}"; do rscp "$f" "$SSH_USER@$BOARD:$D/rt/"; done
 rscp "$HBM" "$SSH_USER@$BOARD:$D/model/model.hbm"
@@ -372,7 +401,7 @@ fi
 rssh "sha256sum '$D/model/model.hbm'" > "$OUT/hbm_sha256.txt" 2>&1 || true
 
 if [ "$KEEP_REMOTE" = "0" ]; then
-  rssh "case '$D' in /tmp/*_bpu_*_*|/map/*/*_bpu_*_*|/userdata/*/*_bpu_*_*) find '$D' -mindepth 1 -delete && rmdir '$D';; esac" || true
+  rssh "case '$D' in /tmp/*_bpu_*_*|/map/*/*_bpu_*_*|/userdata/*/*_bpu_*_*) [ -d '$D' ] && rm -rf -- '$D';; esac" || true
   echo "remote dir removed"
 else
   echo "remote dir kept: $D"

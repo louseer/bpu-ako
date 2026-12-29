@@ -38,6 +38,141 @@ class TestChipSpecsAndDynamicFrequency(unittest.TestCase):
         self.assertAlmostEqual(s6p["tae_denom"]["int8"]["measured_limit"], 56.9, places=1)
         self.assertEqual(s6p["default_l2m_quotas_mb"], [2.0, 4.0, 6.0, 8.0, 12.0])
 
+    def test_j6m_baseline_spec(self):
+        import chip_specs
+
+        j6m = chip_specs.resolve_chip_spec("j6m")
+        self.assertEqual(j6m["chip_key"], "j6m")
+        self.assertEqual(j6m["march_perf"], "nash-m")
+        self.assertEqual(j6m["march_compile"], "nash_m")
+        self.assertEqual(j6m["bpu_arch"], "B30GA")
+        self.assertEqual(j6m["internal_march"], "b30g2")
+        self.assertEqual(j6m["num_cores"], 1)
+        self.assertAlmostEqual(j6m["l1m_per_core_mb"], 6.0)
+        self.assertEqual(j6m["l1m_banks"], 12)
+        self.assertEqual(j6m["l1m_bank_depth"], 4096)
+        self.assertAlmostEqual(j6m["whole_chip_l2m_mb"], 0.0)
+        self.assertEqual(j6m["default_l2m_quotas_mb"], [0.0])
+        self.assertAlmostEqual(j6m["ddr_peak_gbps"], 76.8)
+        self.assertAlmostEqual(j6m["ddr_qos_per_core_gbps"], 40.0)
+        self.assertAlmostEqual(j6m["cmn_bus_peak_gbps"], 52.8)
+        self.assertAlmostEqual(j6m["freq_ghz"], 1.5)
+        self.assertEqual(j6m["tae_engines_per_core"], 3)
+        self.assertEqual(j6m["vae_engines_per_core"], 3)
+        self.assertEqual(j6m["aae_engines_per_core"], 3)
+        self.assertEqual(j6m["trans_engines_per_core"], 3)
+        self.assertEqual(j6m["load_engines_per_core"], 2)
+        self.assertEqual(j6m["store_engines_per_core"], 2)
+        self.assertEqual(j6m["vpu_sfu_per_vpu"], 4)
+        self.assertEqual(j6m["tae_postprocess_mode"], "int32")
+        self.assertFalse(j6m["vae_supports_fp16"])
+        self.assertFalse(j6m["vpu_supports_bf16"])
+        self.assertFalse(j6m["aae_has_scatter"])
+        self.assertAlmostEqual(j6m["int8_tops_per_ghz"], 24.576)
+        # 3 TAE * 4096 MAC * 2 ops * 1.5 GHz = 36.864 -> 36.9 TOPS; INT16x8 = 18.4; INT16x16 (4-pass) = 9.2
+        self.assertAlmostEqual(j6m["tae_denom"]["int8"]["cost_model_peak"], 36.9, places=1)
+        self.assertAlmostEqual(j6m["tae_denom"]["int16x8"]["cost_model_peak"], 18.4, places=1)
+        self.assertAlmostEqual(j6m["tae_denom"]["int16x16"]["cost_model_peak"], 9.2, places=1)
+        self.assertAlmostEqual(j6m["tae_denom"]["int16x16"]["measured_limit"], 5.6, places=1)
+        # VPU: 2 VPU * 1 EE * 32 fp32 SIMD lanes @ 1.5 GHz -> 384 / 192 / 96 GOPS
+        self.assertEqual(j6m["vpu_denom"]["vpu_num"], 2)
+        self.assertEqual(j6m["vpu_denom"]["ees_per_vpu"], 1)
+        self.assertEqual(j6m["vpu_denom"]["lanes_per_ee"], 32)
+        self.assertAlmostEqual(j6m["vpu_denom"]["fp16_fma_gops"], 384.0, places=1)
+        self.assertAlmostEqual(j6m["vpu_denom"]["fp16_alu_gops"], 192.0, places=1)
+        self.assertAlmostEqual(j6m["vpu_denom"]["fp32_alu_gops"], 96.0, places=1)
+        # March aliases (including longest-prefix safety & rejecting bare b30g)
+        self.assertEqual(chip_specs.normalize_chip_key("nash_m"), "j6m")
+        self.assertEqual(chip_specs.normalize_chip_key("b30ga"), "j6m")
+        self.assertEqual(chip_specs.normalize_chip_key("b30g2"), "j6m")
+        self.assertEqual(chip_specs.normalize_chip_key("BPU_MARCH_BPU30G2"), "j6m")
+        self.assertEqual(chip_specs.normalize_chip_key("b30gua"), "s6p")
+        self.assertEqual(chip_specs.normalize_chip_key("BPU_MARCH_BPU30GUA"), "s6p")
+        self.assertEqual(chip_specs.normalize_chip_key("b30pa"), "j6p")
+        self.assertEqual(chip_specs.normalize_chip_key("BPU_MARCH_BPU30P"), "j6p")
+        with self.assertRaises(ValueError):
+            chip_specs.normalize_chip_key("b30g")
+        # J6P / S6P invariance
+        j6p = chip_specs.resolve_chip_spec("j6p")
+        s6p = chip_specs.resolve_chip_spec("s6p")
+        self.assertEqual(j6p["num_cores"], 4)
+        self.assertEqual(j6p["bpu_arch"], "B30PA")
+        self.assertEqual(j6p["internal_march"], "b30p")
+        self.assertEqual(j6p["vae_engines_per_core"], 5)
+        self.assertEqual(j6p["aae_engines_per_core"], 6)
+        self.assertEqual(j6p["vpu_denom"]["ees_per_vpu"], 2)
+        self.assertEqual(j6p["vpu_denom"]["lanes_per_ee"], 32)
+        self.assertAlmostEqual(j6p["tae_denom"]["int16x16"]["cost_model_peak"], 12.3, places=1)
+        self.assertEqual(s6p["num_cores"], 4)
+        self.assertEqual(s6p["bpu_arch"], "B30PA")
+        self.assertEqual(s6p["internal_march"], "b30gua")
+        self.assertEqual(s6p["vae_engines_per_core"], 5)
+        self.assertEqual(s6p["aae_engines_per_core"], 6)
+        self.assertEqual(s6p["vpu_denom"]["ees_per_vpu"], 2)
+        self.assertEqual(s6p["vpu_denom"]["lanes_per_ee"], 32)
+        self.assertAlmostEqual(s6p["tae_denom"]["int16x16"]["cost_model_peak"], 14.7, places=1)
+
+    def test_j6h_baseline_spec(self):
+        import chip_specs
+
+        j6h = chip_specs.resolve_chip_spec("j6h")
+        self.assertEqual(j6h["chip_key"], "j6h")
+        self.assertEqual(j6h["march_perf"], "nash-h")
+        self.assertEqual(j6h["march_compile"], "nash_h")
+        self.assertEqual(j6h["bpu_arch"], "B30PA")
+        self.assertEqual(j6h["internal_march"], "b30h")
+        self.assertEqual(j6h["num_cores"], 3)
+        self.assertAlmostEqual(j6h["l1m_per_core_mb"], 8.0)
+        self.assertEqual(j6h["l1m_banks"], 32)
+        self.assertEqual(j6h["l1m_bank_depth"], 2048)
+        self.assertAlmostEqual(j6h["whole_chip_l2m_mb"], 24.0)
+        self.assertEqual(j6h["default_l2m_quotas_mb"], [4.0, 6.0, 8.0, 12.0])
+        self.assertAlmostEqual(j6h["ddr_peak_gbps"], 204.0)
+        self.assertAlmostEqual(j6h["ddr_qos_per_core_gbps"], 51.2)
+        self.assertAlmostEqual(j6h["cmn_bus_peak_gbps"], 204.0)
+        self.assertAlmostEqual(j6h["freq_ghz"], 1.5)
+        self.assertEqual(j6h["tae_engines_per_core"], 4)
+        self.assertEqual(j6h["vae_engines_per_core"], 5)
+        self.assertEqual(j6h["aae_engines_per_core"], 6)
+        self.assertEqual(j6h["trans_engines_per_core"], 4)
+        self.assertEqual(j6h["load_engines_per_core"], 4)
+        self.assertEqual(j6h["store_engines_per_core"], 4)
+        self.assertEqual(j6h["vpu_sfu_per_vpu"], 16)
+        self.assertEqual(j6h["tae_postprocess_mode"], "fp24")
+        self.assertTrue(j6h["vae_supports_fp16"])
+        self.assertTrue(j6h["vpu_supports_bf16"])
+        self.assertTrue(j6h["aae_has_scatter"])
+        # Per-core same B30PA TAE/VPU as J6P: 4 TAE @ 1.5 GHz -> 49.2 / 24.6 / 12.3 TOPS
+        self.assertAlmostEqual(j6h["tae_denom"]["int8"]["cost_model_peak"], 49.2, places=1)
+        # Calibrated 2026-12-29 on J6H boards (1.5 GHz, HBDK4 4.14.4, K=2048 microbench)
+        self.assertAlmostEqual(j6h["tae_denom"]["int8"]["measured_limit"], 46.9, places=1)
+        self.assertAlmostEqual(j6h["tae_denom"]["int16x8"]["cost_model_peak"], 24.6, places=1)
+        self.assertAlmostEqual(j6h["tae_denom"]["int16x8"]["measured_limit"], 23.0, places=1)
+        self.assertAlmostEqual(j6h["tae_denom"]["int16x16"]["cost_model_peak"], 12.3, places=1)
+        self.assertAlmostEqual(j6h["tae_denom"]["int16x16"]["measured_limit"], 7.4, places=1)
+        # VPU: 2 VPU * 2 EE * 32 fp32 SIMD lanes @ 1.333 GHz -> 682.5 / 341.25 / 170.62 GOPS
+        self.assertEqual(j6h["vpu_denom"]["vpu_num"], 2)
+        self.assertEqual(j6h["vpu_denom"]["ees_per_vpu"], 2)
+        self.assertEqual(j6h["vpu_denom"]["lanes_per_ee"], 32)
+        self.assertAlmostEqual(j6h["vpu_denom"]["fp16_fma_gops"], 682.5, places=1)
+        self.assertAlmostEqual(j6h["vpu_denom"]["fp16_alu_gops"], 341.25, places=1)
+        self.assertAlmostEqual(j6h["vpu_denom"]["fp32_alu_gops"], 170.62, places=1)
+        for alias in ("j6h", "nash-h", "nash_h", "b30h", "BPU_MARCH_BPU30H"):
+            self.assertEqual(chip_specs.normalize_chip_key(alias), "j6h", msg=alias)
+        # B30PA remains the 4-core J6P project identifier
+        self.assertEqual(chip_specs.normalize_chip_key("b30pa"), "j6p")
+
+        # J6P / J6M / S6P invariance
+        j6p = chip_specs.resolve_chip_spec("j6p")
+        j6m = chip_specs.resolve_chip_spec("j6m")
+        s6p = chip_specs.resolve_chip_spec("s6p")
+        self.assertEqual(j6p["num_cores"], 4)
+        self.assertEqual(j6p["internal_march"], "b30p")
+        self.assertEqual(j6m["num_cores"], 1)
+        self.assertEqual(j6m["internal_march"], "b30g2")
+        self.assertEqual(s6p["num_cores"], 4)
+        self.assertEqual(s6p["internal_march"], "b30gua")
+
     def test_j6p_higher_clock_variant_dynamic_scaling(self):
         import chip_specs
 
@@ -71,7 +206,7 @@ class TestChipSpecsAndDynamicFrequency(unittest.TestCase):
             self.assertAlmostEqual(spec2["freq_ghz"], 1.62)
             self.assertEqual(spec2["freq_source"], "session_txt")
 
-    def test_seven_boards_inventory_and_pool_ranking(self):
+    def test_fifteen_boards_inventory_and_pool_ranking(self):
         import board_pool
         import chip_specs
 
@@ -80,6 +215,8 @@ class TestChipSpecsAndDynamicFrequency(unittest.TestCase):
         b_sh_j = chip_specs.resolve_board_config("10.64.61.25")
         b_sh_s = chip_specs.resolve_board_config("10.103.122.120")
         b_m1 = chip_specs.resolve_board_config("10.64.32.229")
+        b_237 = chip_specs.resolve_board_config("10.64.32.237")
+        b_129 = chip_specs.resolve_board_config("10.103.122.129")
         b_xl = chip_specs.resolve_board_config("10.64.32.115")
         b_m2 = chip_specs.resolve_board_config("10.64.32.232")
 
@@ -92,37 +229,128 @@ class TestChipSpecsAndDynamicFrequency(unittest.TestCase):
         self.assertTrue(b_sh_s["is_shared"])
         self.assertEqual(b_sh_s["chip_key"], "s6p")
 
-        for nb in (b_m1, b_xl, b_m2):
+        for nb in (b_m1, b_129, b_xl, b_m2):
             self.assertEqual(nb["chip_key"], "j6p")
             self.assertFalse(nb["is_shared"])
             self.assertEqual(nb["workdir"], "/map/oe-skill-test")
         self.assertAlmostEqual(b_xl["ion_carveout_gb"], 16.0)
+        # Restored 10.64.32.237 (10 GiB ION, /tmp only) and 10.103.122.129 (2 GiB ION, 1G NIC)
+        self.assertFalse(b_237["is_shared"])
+        self.assertAlmostEqual(b_237["ion_carveout_gb"], 10.0)
+        self.assertEqual(b_237["workdir"], "/tmp")
+        self.assertEqual(b_237["priority"], 15)
+        self.assertEqual(b_237["pool_rank"], 1)
+        self.assertFalse(b_129["is_shared"])
+        self.assertAlmostEqual(b_129["ion_carveout_gb"], 2.0)
+        self.assertEqual(b_129["workdir"], "/map/oe-skill-test")
+        self.assertEqual(b_129["nic_speed_mbps"], 1000)
+        self.assertEqual(b_129["priority"], 25)
+        self.assertEqual(b_129["pool_rank"], 2)
+
+        # J6M (nash-m) boards: B30GA 1 core, 1.62 GiB ION, /map/oe-skill-test, dedicated
+        for idx, (ip, expected_prio) in enumerate(
+            (("10.64.32.91", 60), ("10.64.32.86", 65), ("10.64.32.90", 70))
+        ):
+            jb = chip_specs.resolve_board_config(ip)
+            self.assertEqual(jb["chip_key"], "j6m")
+            self.assertFalse(jb["is_shared"])
+            self.assertEqual(jb["workdir"], "/map/oe-skill-test")
+            self.assertAlmostEqual(jb["ion_carveout_gb"], 1.62, places=2)
+            self.assertEqual(jb["nic_speed_mbps"], 1000)
+            self.assertEqual(jb["priority"], expected_prio)
+            self.assertEqual(jb["pool_rank"], idx)
+
+        # J6H (nash-h) boards: 3-core B30PA, 2.0 GiB ION, /map/oe-skill-test, dedicated
+        for idx, (ip, expected_prio) in enumerate(
+            (("10.103.43.130", 52), ("10.64.32.133", 54), ("10.103.43.129", 56))
+        ):
+            hb = chip_specs.resolve_board_config(ip)
+            self.assertEqual(hb["chip_key"], "j6h")
+            self.assertFalse(hb["is_shared"])
+            self.assertEqual(hb["workdir"], "/map/oe-skill-test")
+            self.assertAlmostEqual(hb["ion_carveout_gb"], 2.0, places=2)
+            self.assertEqual(hb["nic_speed_mbps"], 1000)
+            self.assertEqual(hb["priority"], expected_prio)
+            self.assertEqual(hb["pool_rank"], idx)
+        self.assertEqual(len(chip_specs.list_boards()), 15)
+
+        # board_lock safe remote roots for the 3 J6H IPs
+        import board_lock
+
+        for ip in ("10.103.43.130", "10.64.32.133", "10.103.43.129"):
+            self.assertEqual(board_lock.resolve_remote_root(ip), "/map/oe-skill-test")
+            self.assertEqual(
+                board_lock.resolve_remote_root(ip, "/map/oe-skill-test/exp1"),
+                "/map/oe-skill-test/exp1",
+            )
 
         # Verify pure ranking honors pool priority:
         #   - Even when legacy 5G-NIC 10.68.6.101 is IDLE with ample disk, regular models (<2G)
-        #     still prefer new Matrix B 10.64.32.229 -> .115 -> .232 before .101 -> .147.
-        #   - Large models (>2G) prefer highest ION free: .115 (16G) -> .101 (5.79G).
+        #     still prefer dedicated pool order .229 -> .237 -> .129 -> .115 -> .232 before .101 -> .147.
+        #   - Large models (>2G) prefer highest ION free: .115 (16G) -> .237 (10G) -> .101 (5.79G).
         #   - Boards with low root_free_gb (<0.5G) or overheating (>85C) are excluded automatically.
         mock_statuses = [
             {"name": "j6p-32-229", "board_ip": "10.64.32.229", "chip_key": "j6p", "is_shared": False, "reachable": True, "idle": True, "ion_free_gb": 2.0, "disk_free_gb": 23.0, "root_free_gb": 8.8, "nic_speed_mbps": 1000, "priority": 10, "pool_rank": 0, "max_temp_c": 30.0, "workdir": "/map/oe-skill-test"},
-            {"name": "j6p-32-115", "board_ip": "10.64.32.115", "chip_key": "j6p", "is_shared": False, "reachable": True, "idle": True, "ion_free_gb": 16.0, "disk_free_gb": 20.0, "root_free_gb": 4.9, "nic_speed_mbps": 100, "priority": 20, "pool_rank": 1, "max_temp_c": 33.0, "workdir": "/map/oe-skill-test"},
-            {"name": "j6p-32-232", "board_ip": "10.64.32.232", "chip_key": "j6p", "is_shared": False, "reachable": True, "idle": True, "ion_free_gb": 2.0, "disk_free_gb": 23.0, "root_free_gb": 9.2, "nic_speed_mbps": 100, "priority": 30, "pool_rank": 2, "max_temp_c": 30.0, "workdir": "/map/oe-skill-test"},
-            {"name": "j6p-6-101", "board_ip": "10.68.6.101", "chip_key": "j6p", "is_shared": False, "reachable": True, "idle": True, "ion_free_gb": 5.79, "disk_free_gb": 30.0, "root_free_gb": 2.3, "nic_speed_mbps": 5000, "priority": 40, "pool_rank": 3, "max_temp_c": 30.0, "workdir": "/userdata/oe-skill-test"},
-            {"name": "j6p-61-147", "board_ip": "10.64.61.147", "chip_key": "j6p", "is_shared": False, "reachable": True, "idle": True, "ion_free_gb": 2.0, "disk_free_gb": 10.3, "root_free_gb": 0.2, "nic_speed_mbps": 1000, "priority": 50, "pool_rank": 4, "max_temp_c": 33.0, "workdir": "/map/oe-skill-test"},
+            {"name": "j6p-32-237", "board_ip": "10.64.32.237", "chip_key": "j6p", "is_shared": False, "reachable": True, "idle": True, "ion_free_gb": 10.0, "disk_free_gb": 7.9, "root_free_gb": 7.9, "nic_speed_mbps": 1000, "priority": 15, "pool_rank": 1, "max_temp_c": 35.0, "workdir": "/tmp"},
+            {"name": "j6p-122-129", "board_ip": "10.103.122.129", "chip_key": "j6p", "is_shared": False, "reachable": True, "idle": True, "ion_free_gb": 2.0, "disk_free_gb": 19.0, "root_free_gb": 3.4, "nic_speed_mbps": 1000, "priority": 25, "pool_rank": 2, "max_temp_c": 34.0, "workdir": "/map/oe-skill-test"},
+            {"name": "j6p-32-115", "board_ip": "10.64.32.115", "chip_key": "j6p", "is_shared": False, "reachable": True, "idle": True, "ion_free_gb": 16.0, "disk_free_gb": 20.0, "root_free_gb": 4.9, "nic_speed_mbps": 100, "priority": 20, "pool_rank": 3, "max_temp_c": 33.0, "workdir": "/map/oe-skill-test"},
+            {"name": "j6p-32-232", "board_ip": "10.64.32.232", "chip_key": "j6p", "is_shared": False, "reachable": True, "idle": True, "ion_free_gb": 2.0, "disk_free_gb": 23.0, "root_free_gb": 9.2, "nic_speed_mbps": 100, "priority": 30, "pool_rank": 4, "max_temp_c": 30.0, "workdir": "/map/oe-skill-test"},
+            {"name": "j6p-6-101", "board_ip": "10.68.6.101", "chip_key": "j6p", "is_shared": False, "reachable": True, "idle": True, "ion_free_gb": 5.79, "disk_free_gb": 30.0, "root_free_gb": 2.3, "nic_speed_mbps": 5000, "priority": 40, "pool_rank": 5, "max_temp_c": 30.0, "workdir": "/userdata/oe-skill-test"},
+            {"name": "j6p-61-147", "board_ip": "10.64.61.147", "chip_key": "j6p", "is_shared": False, "reachable": True, "idle": True, "ion_free_gb": 2.0, "disk_free_gb": 10.3, "root_free_gb": 0.2, "nic_speed_mbps": 1000, "priority": 50, "pool_rank": 6, "max_temp_c": 33.0, "workdir": "/map/oe-skill-test"},
             {"name": "j6p-hot", "board_ip": "10.64.32.250", "chip_key": "j6p", "is_shared": False, "reachable": True, "idle": True, "ion_free_gb": 16.0, "disk_free_gb": 25.0, "root_free_gb": 9.0, "nic_speed_mbps": 1000, "priority": 5, "pool_rank": 0, "max_temp_c": 92.0, "workdir": "/map/oe-skill-test"},
-            {"name": "j6p-61-25", "board_ip": "10.64.61.25", "chip_key": "j6p", "is_shared": True, "reachable": False, "idle": False, "ion_free_gb": 0.0, "disk_free_gb": 0.0, "root_free_gb": 0.0, "nic_speed_mbps": 1000, "priority": 80, "pool_rank": 5, "max_temp_c": None, "workdir": "/tmp"},
+            {"name": "j6p-61-25", "board_ip": "10.64.61.25", "chip_key": "j6p", "is_shared": True, "reachable": False, "idle": False, "ion_free_gb": 0.0, "disk_free_gb": 0.0, "root_free_gb": 0.0, "nic_speed_mbps": 1000, "priority": 80, "pool_rank": 7, "max_temp_c": None, "workdir": "/tmp"},
         ]
         pick_reg = board_pool.rank_and_select(mock_statuses, count=1, min_ion_gb=1.0, min_disk_gb=2.0)
         self.assertEqual(pick_reg[0]["board_ip"], "10.64.32.229")
 
-        pick_big = board_pool.rank_and_select(mock_statuses, count=2, min_ion_gb=3.5, min_disk_gb=2.0)
-        self.assertEqual([x["board_ip"] for x in pick_big], ["10.64.32.115", "10.68.6.101"])
+        pick_big = board_pool.rank_and_select(mock_statuses, count=3, min_ion_gb=3.5, min_disk_gb=2.0)
+        self.assertEqual(
+            [x["board_ip"] for x in pick_big],
+            ["10.64.32.115", "10.64.32.237", "10.68.6.101"],
+        )
 
         pick_all = board_pool.rank_and_select(mock_statuses, count=10, min_ion_gb=1.0, min_disk_gb=2.0)
         # .147 filtered out by root_free_gb=0.2 < 0.5; j6p-hot filtered out by temp=92C > 85C
         self.assertEqual(
             [x["board_ip"] for x in pick_all],
-            ["10.64.32.229", "10.64.32.115", "10.64.32.232", "10.68.6.101"],
+            [
+                "10.64.32.229",
+                "10.64.32.237",
+                "10.103.122.129",
+                "10.64.32.115",
+                "10.64.32.232",
+                "10.68.6.101",
+            ],
+        )
+
+        # J6M pool ranking: .91 -> .86 -> .90 by configured pool_rank
+        j6m_statuses = [
+            {"name": "j6m-32-91", "board_ip": "10.64.32.91", "chip_key": "j6m", "is_shared": False, "reachable": True, "idle": True, "ion_free_gb": 1.62, "disk_free_gb": 24.2, "root_free_gb": 3.4, "nic_speed_mbps": 1000, "priority": 60, "pool_rank": 0, "max_temp_c": 41.0, "workdir": "/map/oe-skill-test"},
+            {"name": "j6m-32-86", "board_ip": "10.64.32.86", "chip_key": "j6m", "is_shared": False, "reachable": True, "idle": True, "ion_free_gb": 1.62, "disk_free_gb": 11.1, "root_free_gb": 3.4, "nic_speed_mbps": 1000, "priority": 65, "pool_rank": 1, "max_temp_c": 42.0, "workdir": "/map/oe-skill-test"},
+            {"name": "j6m-32-90", "board_ip": "10.64.32.90", "chip_key": "j6m", "is_shared": False, "reachable": True, "idle": True, "ion_free_gb": 1.62, "disk_free_gb": 7.4, "root_free_gb": 3.4, "nic_speed_mbps": 1000, "priority": 70, "pool_rank": 2, "max_temp_c": 41.0, "workdir": "/map/oe-skill-test"},
+        ]
+        pick_j6m = board_pool.rank_and_select(j6m_statuses, count=3, min_ion_gb=1.0, min_disk_gb=2.0)
+        self.assertEqual(
+            [x["board_ip"] for x in pick_j6m],
+            ["10.64.32.91", "10.64.32.86", "10.64.32.90"],
+        )
+
+        # J6H pool ranking: .43.130 -> .32.133 -> .43.129 by configured pool_rank;
+        # tight-disk .43.129 (~5.9G free) is dropped when min_disk_gb > 6.
+        j6h_statuses = [
+            {"name": "j6h-43-130", "board_ip": "10.103.43.130", "chip_key": "j6h", "is_shared": False, "reachable": True, "idle": True, "ion_free_gb": 2.0, "disk_free_gb": 25.0, "root_free_gb": 3.4, "nic_speed_mbps": 1000, "priority": 52, "pool_rank": 0, "max_temp_c": 35.0, "workdir": "/map/oe-skill-test"},
+            {"name": "j6h-32-133", "board_ip": "10.64.32.133", "chip_key": "j6h", "is_shared": False, "reachable": True, "idle": True, "ion_free_gb": 2.0, "disk_free_gb": 23.9, "root_free_gb": 3.4, "nic_speed_mbps": 1000, "priority": 54, "pool_rank": 1, "max_temp_c": 35.0, "workdir": "/map/oe-skill-test"},
+            {"name": "j6h-43-129", "board_ip": "10.103.43.129", "chip_key": "j6h", "is_shared": False, "reachable": True, "idle": True, "ion_free_gb": 2.0, "disk_free_gb": 5.9, "root_free_gb": 3.4, "nic_speed_mbps": 1000, "priority": 56, "pool_rank": 2, "max_temp_c": 35.0, "workdir": "/map/oe-skill-test"},
+        ]
+        pick_j6h = board_pool.rank_and_select(j6h_statuses, count=3, min_ion_gb=1.0, min_disk_gb=2.0)
+        self.assertEqual(
+            [x["board_ip"] for x in pick_j6h],
+            ["10.103.43.130", "10.64.32.133", "10.103.43.129"],
+        )
+        pick_j6h_big = board_pool.rank_and_select(j6h_statuses, count=3, min_ion_gb=1.0, min_disk_gb=6.0)
+        self.assertEqual(
+            [x["board_ip"] for x in pick_j6h_big],
+            ["10.103.43.130", "10.64.32.133"],
         )
 
         # Explicit --prefer overrides default pool priority
@@ -135,6 +363,11 @@ class TestChipSpecsAndDynamicFrequency(unittest.TestCase):
         self.assertEqual(ao_entries[0]["role"], "primary")
         self.assertEqual(ao_entries[1]["role"], "secondary")
         self.assertEqual(ao_entries[0]["host"], "10.64.32.229")
+        self.assertEqual(ao_entries[0]["remote_tmp_root"], "/map/oe-skill-test/hbdk_agent_opt_board")
+        self.assertEqual(ao_entries[1]["host"], "10.64.32.237")
+        self.assertEqual(ao_entries[1]["remote_tmp_root"], "/tmp/hbdk_agent_opt_board")
+        self.assertEqual(ao_entries[2]["host"], "10.103.122.129")
+        self.assertEqual(ao_entries[2]["remote_tmp_root"], "/map/oe-skill-test/hbdk_agent_opt_board")
 
     def test_board_pool_local_soft_lease_and_regex_parity(self):
         import board_pool
@@ -183,6 +416,20 @@ class TestChipSpecsAndDynamicFrequency(unittest.TestCase):
             board_lock.resolve_remote_root("10.64.32.229", "/map/oe-skill-test"),
             "/map/oe-skill-test",
         )
+        self.assertEqual(
+            board_lock.resolve_remote_root("10.64.32.237", "/map/oe-skill-test"),
+            "/tmp",
+        )
+        self.assertEqual(
+            board_lock.resolve_remote_root("10.103.122.129"),
+            "/map/oe-skill-test",
+        )
+        for j6m_ip in ("10.64.32.91", "10.64.32.86", "10.64.32.90"):
+            self.assertEqual(board_lock.resolve_remote_root(j6m_ip), "/map/oe-skill-test")
+            self.assertEqual(
+                board_lock.resolve_remote_root(j6m_ip, "/map/oe-skill-test"),
+                "/map/oe-skill-test",
+            )
 
         # 2. Priority + Campaign Fair-Share ticket selection + Dead PID reaping
         with tempfile.TemporaryDirectory() as qdir:
@@ -919,24 +1166,25 @@ class TestVpuDisasEngineAndZeroDebugEffectiveCompute(unittest.TestCase):
         j6p = chip_specs.resolve_chip_spec("j6p")
         s6p = chip_specs.resolve_chip_spec("s6p")
 
-        # J6P baseline: BPU=1.50 GHz, VPU=1.333 GHz, 2 VPU * 2 EE * 64 lanes
+        # J6P baseline: BPU=1.50 GHz, VPU=1.333 GHz, 2 VPU * 2 EE * 32 fp32 SIMD lanes (= 64 fp16 lanes/EE)
         self.assertIn("vpu_denom", j6p)
         self.assertAlmostEqual(j6p["vpu_freq_ghz"], 1.333, places=3)
-        self.assertAlmostEqual(j6p["vpu_denom"]["fp16_fma_gops"], 1365.0, delta=1.5)
-        self.assertAlmostEqual(j6p["vpu_denom"]["fp16_alu_gops"], 682.5, delta=1.0)
-        self.assertAlmostEqual(j6p["vpu_denom"]["fp32_alu_gops"], 341.25, delta=0.8)
+        self.assertAlmostEqual(j6p["vpu_denom"]["fp16_fma_gops"], 682.5, delta=0.5)
+        self.assertAlmostEqual(j6p["vpu_denom"]["fp16_alu_gops"], 341.25, delta=0.5)
+        self.assertAlmostEqual(j6p["vpu_denom"]["fp32_alu_gops"], 170.62, delta=0.5)
 
-        # S6P baseline: BPU=1.80 GHz, VPU=1.600 GHz -> 1024 * 1.6 = 1638.4 GFLOPS
+        # S6P baseline: BPU=1.80 GHz, VPU=1.600 GHz -> 512 * 1.6 = 819.2 GFLOPS
         self.assertAlmostEqual(s6p["vpu_freq_ghz"], 1.600, places=3)
-        self.assertAlmostEqual(s6p["vpu_denom"]["fp16_fma_gops"], 1638.4, delta=1.5)
-        self.assertAlmostEqual(s6p["vpu_denom"]["fp32_alu_gops"], 409.6, delta=0.8)
+        self.assertAlmostEqual(s6p["vpu_denom"]["fp16_fma_gops"], 819.2, delta=0.5)
+        self.assertAlmostEqual(s6p["vpu_denom"]["fp16_alu_gops"], 409.6, delta=0.5)
+        self.assertAlmostEqual(s6p["vpu_denom"]["fp32_alu_gops"], 204.8, delta=0.5)
 
         # Boosted J6P (+10% BPU clock -> 1.65 GHz) scales VPU clock proportionally
         j6p_boost = chip_specs.resolve_chip_spec("j6p", freq_hz=1_650_000_000)
         self.assertAlmostEqual(
             j6p_boost["vpu_denom"]["fp16_fma_gops"],
             j6p["vpu_denom"]["fp16_fma_gops"] * 1.1,
-            delta=1.5,
+            delta=0.8,
         )
 
     def test_pure_python_vpu_64bit_instruction_and_loop_decoder(self):
@@ -1290,6 +1538,362 @@ class TestVpuDisasEngineAndZeroDebugEffectiveCompute(unittest.TestCase):
             self.assertIn("compChartMode", html_txt)
             self.assertIn("vpuKernelTable", html_txt)
             self.assertIn("rmsnormheadf16_4_128", html_txt)
+
+
+class TestJ6mHardwareIsolationAndGuards(unittest.TestCase):
+    def test_l2m_whatif_simulator_disables_for_no_l2m_chip(self):
+        import l2m_whatif_simulator as l2s
+
+        self.assertEqual(l2s._default_whatif_quotas(0.0, 0.0, None), [0.0])
+        res = l2s.build_l2m_whatif_suite(
+            {},
+            reg_sizes={},
+            compiled_l2m_mb=0.0,
+            whole_chip_l2m_mb=0.0,
+            latency_us=100.0,
+            bin_us=10,
+            n_bins=10,
+            non_heap_ddr_bytes=0.0,
+            actual_l2m_bytes=0.0,
+        )
+        self.assertFalse(res["supported"])
+        self.assertEqual(res["whole_chip_l2m_mb"], 0.0)
+        self.assertEqual(res["quotas_mb"], [0.0])
+        self.assertEqual(res["sweep_rows"], [])
+        self.assertEqual(res["results_by_quota"], {})
+
+    def test_vpu_disas_engine_respects_6mb_l1m_limit(self):
+        import vpu_disas_engine as vde
+
+        cfg_map = {
+            0xF0003000: 6,
+            0xF0003020: 128,
+            0xF0003024: 1,
+            0xF0003028: 1,
+        }
+        # Built-in kernel: pointer 7 MiB should be filtered out under 6 MiB limit, kept under 8 MiB
+        in_6m = 5 * 1024 * 1024
+        in_7m = 7 * 1024 * 1024
+        high_args = [in_6m, in_7m] + [1, 1, 48, 32, 1, 64, 0, 0, 1024, 32, 32, 1, 1, 1, 8, 2, 1, 32, 0, 0, 3, 1, 0, 5, 2035]
+        cb_map = {511 - i: v for i, v in enumerate(high_args)}
+        p_j6m = vde.estimate_vpu_kernel_profile(
+            kernel_sym="_hb_net_vpu_inst_1_safesoftmaxf16_2_32_32_2",
+            inst_bytes=b"",
+            cb_map=cb_map,
+            cfg_map=cfg_map,
+            l1m_max_bytes=6 * 1024 * 1024,
+        )
+        self.assertEqual(p_j6m["pointer_addrs"], [in_6m])
+        p_j6p = vde.estimate_vpu_kernel_profile(
+            kernel_sym="_hb_net_vpu_inst_1_safesoftmaxf16_2_32_32_2",
+            inst_bytes=b"",
+            cb_map=cb_map,
+            cfg_map=cfg_map,
+        )
+        self.assertEqual(p_j6p["pointer_addrs"], [in_6m, in_7m])
+
+        # Triton inline fallback path also respects l1m_max_bytes
+        cb_triton = {511: 4 * 1024 * 1024, 510: 6 * 1024 * 1024 + 4096}
+        t_j6m = vde.estimate_vpu_kernel_profile(
+            kernel_sym="_hb_net_vpu_inst_2",
+            inst_bytes=b"",
+            cb_map=cb_triton,
+            cfg_map=cfg_map,
+            l1m_max_bytes=6 * 1024 * 1024,
+        )
+        self.assertEqual(t_j6m["pointer_addrs"], [4 * 1024 * 1024])
+
+    def test_extract_mem_occupancy_j6m_3vae_broadcast_and_no_l2m_whatif(self):
+        import struct
+        import build_unified_html
+        import extract_mem_occupancy as emo
+
+        def acu_word(eng: int, sub: int, reg_idx: int, val52: int) -> int:
+            return ((eng & 0x1F) << 59) | ((sub & 0x7) << 56) | ((reg_idx & 0xF) << 52) | (val52 & ((1 << 52) - 1))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Broadcast VAE trigger (eng=29): foutSize 4x4x8 = 128 elems, MULADD (2 ops/elem), 3 VAEs -> 768 ops
+            fout_val = 3 | (3 << 16) | (7 << 32)
+            cfg_val = (1 << 36) | (3 << 32)
+            acu_words = [
+                acu_word(29, 0, 0x02, fout_val),
+                acu_word(29, 1, 0x00, cfg_val),
+                acu_word(29, 5, 0x00, cfg_val),
+            ]
+            acu_text = struct.pack(f"<{len(acu_words)}Q", *acu_words)
+
+            def elf_sym(name_off: int, info: int, val: int, sz: int) -> bytes:
+                return struct.pack("<IBBHQQ", name_off, info, 0, 1, val, sz)
+
+            a_strtab = b"\x00funcCall_0\x00"
+            a_symtab = elf_sym(0, 0, 0, 0) + elf_sym(1, 0x12, 0, len(acu_text))
+            acu_elf = _pack_minimal_elf64(
+                [
+                    (".text", 1, 0, acu_text, 0, 0),
+                    (".strtab", 3, 0, a_strtab, 0, 0),
+                    (".symtab", 2, 0, a_symtab, 2, 24),
+                ],
+                e_machine=361,
+            )
+            top_hbm = _pack_minimal_elf64([(".horizon.acu_elf", 1, 0, acu_elf, 0, 0)], e_machine=0)
+            hbm_path = os.path.join(tmp, "j6m_3vae.hbm")
+            with open(hbm_path, "wb") as fh:
+                fh.write(top_hbm)
+
+            fake_disas = os.path.join(tmp, "mock_disas.sh")
+            with open(fake_disas, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\necho 'core_id: 0'\necho '[tasks]:'\necho 'key: Instruction; funcCall_0'\n")
+            os.chmod(fake_disas, 0o755)
+
+            # Only Vae0, Vae1, Vae2 events in log (NO Vae3 or Vae4!)
+            log_path = os.path.join(tmp, "j6m.core_0.log")
+            with open(log_path, "w", encoding="utf-8") as fh:
+                fh.write("ReportJobId130 0\n")
+                fh.write("Vae0Start 1000\nVae1Start 1000\nVae2Start 1000\n")
+                fh.write("Vae0End 5000\nVae1End 5000\nVae2End 5000\n")
+
+            pj_path = os.path.join(tmp, "perf.json")
+            with open(pj_path, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "summary": {
+                            "model info": {"BPU march": "nash-m"},
+                            "performance": {"latency (us)": 5.0, "latency (ms)": 0.005},
+                            "DDR access data": {
+                                "DDR loaded bytes per run": 0,
+                                "DDR stored bytes per run": 0,
+                                "L2M loaded bytes per run": 0,
+                                "L2M stored bytes per run": 0,
+                                "l2 memory": 0,
+                            },
+                            "layer details": [],
+                        },
+                        "details": [[]],
+                    },
+                    fh,
+                )
+
+            occ = emo.extract_core_occupancy(
+                hbm_path=hbm_path,
+                hwperf_log_path=log_path,
+                perf_json_path=pj_path,
+                label="j6m_3vae_test",
+                disas_bin=fake_disas,
+                bin_us=2,
+            )
+            s = occ["summary"]
+            self.assertEqual(s["num_cores"], 1)
+            self.assertEqual(s["bpu_arch"], "B30GA")
+            self.assertEqual(s["internal_march"], "b30g2")
+            self.assertEqual(s["vae_engines_per_core"], 3)
+            self.assertEqual(s["tae_engines_per_core"], 3)
+            self.assertEqual(s["aae_engines_per_core"], 3)
+            self.assertAlmostEqual(s["ddr_qos_per_core_gbps"], 40.0)
+            self.assertAlmostEqual(s["cmn_bus_peak_gbps"], 52.8)
+            # 128 elems * 2 ops/elem * 3 VAEs = 768 ops -> active over 4 us = 0.192 GOPS -> 0.19 (NOT 5x = 0.32!)
+            self.assertAlmostEqual(s["vae_active_gops"], 0.19, places=2)
+            self.assertAlmostEqual(s["vae_whole_gops"], round(768 / (5.0 * 1e3), 2), places=2)
+            self.assertFalse(occ["l2m_whatif"]["supported"])
+            self.assertEqual(occ["l2m_whatif"]["whole_chip_l2m_mb"], 0.0)
+
+            out_html = os.path.join(tmp, "j6m_report.html")
+            build_unified_html.generate_all_in_one_html(
+                variants=[{"key": "j6m_3vae", "display": "J6M 3-VAE", "l1": None, "l2": occ}],
+                title="J6M Report",
+                out_path=out_html,
+            )
+            with open(out_html, encoding="utf-8") as fh:
+                html_txt = fh.read()
+            self.assertIn("物理无 L2M", html_txt)
+            self.assertIn('"supported":false', html_txt)
+            self.assertNotIn("341.3", html_txt)
+            self.assertIn("170.6", html_txt)
+
+    def test_board_bench_syntax_and_idle_once_single_core(self):
+        import subprocess
+
+        bench_path = os.path.join(SCRIPTS_DIR, "board_bench.sh")
+        chk = subprocess.run(["bash", "-n", bench_path], capture_output=True, text=True, check=False)
+        self.assertEqual(chk.returncode, 0, msg=chk.stderr)
+
+        with open(bench_path, encoding="utf-8") as fh:
+            txt = fh.read()
+        self.assertNotIn("for i in 0 1 2 3;", txt)
+        self.assertIn("for b in /sys/devices/system/bpu/bpu*;", txt)
+        self.assertIn("BOARD_NUM_CORES", txt)
+        # J6M Matrix V1.1 runs BusyBox: forbid GNU-only `date +%s%N` and `find ... -delete`
+        self.assertNotIn("date +%s%N", txt)
+        self.assertNotIn("-delete", txt)
+
+        # Verify idle_once.sh snippet works cleanly when only bpu0 exists
+        with tempfile.TemporaryDirectory() as tmp:
+            bpu0 = os.path.join(tmp, "bpu0")
+            os.makedirs(bpu0)
+            with open(os.path.join(bpu0, "ratio"), "w", encoding="utf-8") as fh:
+                fh.write("0\n")
+            with open(os.path.join(bpu0, "users"), "w", encoding="utf-8") as fh:
+                fh.write("pid ratio\n")
+            snippet = (
+                'busy=""; us=""; '
+                f'for b in "{tmp}"/bpu*; do '
+                '[ -d "$b" ] || continue; bname=$(basename "$b"); '
+                'r=$(cat "$b/ratio" 2>/dev/null); [ -z "$r" ] || [ "$r" = "0" ] || busy="$busy ${bname}.ratio=$r"; '
+                'u=$(awk \'$1 ~ /^[0-9]+$/ {print $1":"$2}\' "$b/users" 2>/dev/null | tr \'\\n\' \' \'); '
+                'us="$us ${bname}[${u% }]"; done; '
+                'if [ -z "$busy" ]; then echo "IDLE users=$us"; else echo "BUSY$busy"; fi'
+            )
+            res = subprocess.run(["sh", "-c", snippet], capture_output=True, text=True, check=False)
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertTrue(res.stdout.startswith("IDLE users= bpu0[]"), msg=res.stdout)
+
+    def test_board_pool_export_j6m_fields_and_runtime(self):
+        import board_pool
+        import chip_specs
+
+        j6m_boards = chip_specs.list_boards(chip="j6m")
+        entries = board_pool.build_agent_opt_boards(j6m_boards)
+        self.assertEqual(len(entries), 3)
+        for e in entries:
+            self.assertEqual(e["remote_runtime"], "/map/oe-skill-test/track_b_board")
+            self.assertEqual(e["chip"], "j6m")
+            self.assertEqual(e["max_cores"], 1)
+            self.assertAlmostEqual(e["ion_carveout_gb"], 1.62, places=2)
+        yaml_txt = board_pool._format_yaml_boards(entries)
+        self.assertIn("remote_runtime: /map/oe-skill-test/track_b_board", yaml_txt)
+        self.assertIn("chip: j6m", yaml_txt)
+        self.assertIn("max_cores: 1", yaml_txt)
+
+        # J6P export keeps /data/track_b_board and does not add J6M-only fields
+        j6p_entries = board_pool.build_agent_opt_boards(chip_specs.list_boards(chip="j6p")[:1])
+        self.assertEqual(j6p_entries[0]["remote_runtime"], "/data/track_b_board")
+        self.assertNotIn("chip", j6p_entries[0])
+
+    def test_board_pool_export_j6h_fields_and_runtime(self):
+        import board_pool
+        import chip_specs
+
+        j6h_boards = chip_specs.list_boards(chip="j6h")
+        self.assertEqual(
+            [b["board_ip"] for b in j6h_boards],
+            ["10.103.43.130", "10.64.32.133", "10.103.43.129"],
+        )
+        entries = board_pool.build_agent_opt_boards(j6h_boards)
+        self.assertEqual(len(entries), 3)
+        for e in entries:
+            self.assertEqual(e["remote_runtime"], "/map/oe-skill-test/track_b_board")
+            self.assertEqual(e["remote_tmp_root"], "/map/oe-skill-test/hbdk_agent_opt_board")
+            self.assertEqual(e["chip"], "j6h")
+            self.assertEqual(e["max_cores"], 3)
+            self.assertAlmostEqual(e["ion_carveout_gb"], 2.0, places=2)
+        yaml_txt = board_pool._format_yaml_boards(entries)
+        self.assertIn("remote_runtime: /map/oe-skill-test/track_b_board", yaml_txt)
+        self.assertIn("chip: j6h", yaml_txt)
+        self.assertIn("max_cores: 3", yaml_txt)
+        self.assertIn("ion_gb: 2.0", yaml_txt)
+
+    def test_b30ga_sub7_ldst_go_trigger_and_decode_vae_n3(self):
+        import struct
+        import extract_mem_occupancy as emo
+        import vpu_disas_engine as vde
+
+        def acu_word(eng: int, sub: int, reg_idx: int, val52: int) -> int:
+            return ((eng & 0x1F) << 59) | ((sub & 0x7) << 56) | ((reg_idx & 0xF) << 52) | (val52 & ((1 << 52) - 1))
+
+        # Verify decode_acu_vae_triggers_words parameterizes n_vae=3 vs default 5
+        fout_val = 3 | (3 << 16) | (7 << 32)  # 4*4*8 = 128 elems
+        cfg_val = (1 << 36) | (3 << 32)  # MULADD = 2 ops/elem
+        bcast_words = [
+            acu_word(29, 0, 0x02, fout_val),
+            acu_word(29, 1, 0x00, cfg_val),
+            acu_word(29, 5, 0x00, cfg_val),
+        ]
+        tr_j6m = vde.decode_acu_vae_triggers_words(bcast_words, n_vae=3)
+        tr_j6p = vde.decode_acu_vae_triggers_words(bcast_words)
+        self.assertEqual(tr_j6m[0]["ops"], 128 * 2 * 3)
+        self.assertEqual(tr_j6p[0]["ops"], 128 * 2 * 5)
+
+        # Verify B30GA Load0 (eng=8) and Store0 (eng=10) GO triggers encoded with sub=7 (B30AcuOpDummy)
+        with tempfile.TemporaryDirectory() as tmp:
+            # Load0: reg 0x12 (inner=32B -> 0<<32, sz0=1->0, sz1=1->0 => 32B), reg 0x18 (gpr=0), then bank3+GO (sub=7)
+            # Store0: reg 0x12 (32B), reg 0x18 (gpr=1), then bank3+GO (sub=7)
+            acu_words = [
+                acu_word(8, 1, 0x02, 0),
+                acu_word(8, 1, 0x08, 0),
+                acu_word(8, 7, 0x00, 1),
+                acu_word(10, 1, 0x02, 0),
+                acu_word(10, 1, 0x08, 1 << 32),
+                acu_word(10, 7, 0x00, 1),
+            ]
+            acu_text = struct.pack(f"<{len(acu_words)}Q", *acu_words)
+
+            def elf_sym(name_off: int, info: int, val: int, sz: int) -> bytes:
+                return struct.pack("<IBBHQQ", name_off, info, 0, 1, val, sz)
+
+            a_strtab = b"\x00funcCall_0\x00"
+            a_symtab = elf_sym(0, 0, 0, 0) + elf_sym(1, 0x12, 0, len(acu_text))
+            acu_elf = _pack_minimal_elf64(
+                [
+                    (".text", 1, 0, acu_text, 0, 0),
+                    (".strtab", 3, 0, a_strtab, 0, 0),
+                    (".symtab", 2, 0, a_symtab, 2, 24),
+                ],
+                e_machine=361,
+            )
+            top_hbm = _pack_minimal_elf64([(".horizon.acu_elf", 1, 0, acu_elf, 0, 0)], e_machine=0)
+            hbm_path = os.path.join(tmp, "j6m_sub7.hbm")
+            with open(hbm_path, "wb") as fh:
+                fh.write(top_hbm)
+
+            fake_disas = os.path.join(tmp, "mock_disas.sh")
+            with open(fake_disas, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "#!/bin/sh\n"
+                    "echo 'core_id: 0'\n"
+                    "echo 'key: Input; location: Ddr; reg_id: 0; name: region_0; size: 4096'\n"
+                    "echo 'key: Output; location: Ddr; reg_id: 1; name: region_1; size: 4096'\n"
+                    "echo '[tasks]:'\n"
+                    "echo 'key: Instruction; funcCall_0'\n"
+                )
+            os.chmod(fake_disas, 0o755)
+
+            perf_path = os.path.join(tmp, "perf.json")
+            with open(perf_path, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "summary": {
+                            "model info": {"BPU march": "nash-m"},
+                            "performance": {"latency (us)": 20.0, "latency (ms)": 0.02},
+                            "DDR access data": {
+                                "DDR loaded bytes per run": 32,
+                                "DDR stored bytes per run": 32,
+                                "L2M loaded bytes per run": 0,
+                                "L2M stored bytes per run": 0,
+                                "l2 memory": 0,
+                            },
+                            "layer details": [],
+                        },
+                        "details": [[]],
+                    },
+                    fh,
+                )
+
+            log_path = os.path.join(tmp, "j6m_sub7.core_0.log")
+            with open(log_path, "w", encoding="utf-8") as fh:
+                fh.write("ReportJobId130 0\n")
+                fh.write("Load0Start 1000\nLoad0End 5000\n")
+                fh.write("Store0Start 10000\nStore0End 15000\n")
+
+            res = emo.extract_core_occupancy(
+                hbm_path=hbm_path,
+                perf_json_path=perf_path,
+                hwperf_log_path=log_path,
+                label="j6m_sub7_test",
+                disas_bin=fake_disas,
+                bin_us=5,
+            )
+            self.assertEqual(res["selfcheck"]["engine_alignment_mismatches"], {})
+            self.assertEqual(res["selfcheck"]["ddr_load_diff_bytes"], 0)
+            self.assertEqual(res["selfcheck"]["ddr_store_diff_bytes"], 0)
 
 
 if __name__ == "__main__":

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Layer-2 (Deep B30 ACU) on-chip L1M/L2M occupancy and 5-way DDR traffic extractor.
 
-Supports both J6P (nash-p, 24 MiB whole-chip L2M) and S6P (nash-starry-p, 12 MiB whole-chip L2M)
-with board-queried dynamic BPU clock frequency and automatic HWPERF tick calibration.
-Preserves 100% API and `occ.json` schema compatibility for `bpu-qat-bc-hpc-opt`.
+Supports J6P (nash-p, 4 cores, 8 MiB L1M, 24 MiB L2M), J6H (nash-h, 3 cores, 8 MiB L1M,
+24 MiB L2M), J6M (nash-m, 1 core, 6 MiB L1M, 0 MiB L2M), and S6P (nash-starry-p, 4 cores,
+8 MiB L1M, 12 MiB L2M) with board-queried dynamic BPU clock frequency and automatic HWPERF
+tick calibration. Preserves 100% API and `occ.json` schema compatibility for `bpu-qat-bc-hpc-opt`.
 """
 from __future__ import annotations
 
@@ -109,6 +110,9 @@ def extract_core_occupancy(
         search_dir=os.path.dirname(os.path.abspath(hwperf_log_path)),
     )
     eff_l1m_mb = float(l1m_mb) if l1m_mb is not None else spec["l1m_per_core_mb"]
+    n_vae = int(spec.get("vae_engines_per_core", 5))
+    active_vae_names = {f"Vae{k}" for k in range(n_vae)}
+    active_vae_engs = [e for e, name in vde.VAE_ENG_MAP.items() if name in active_vae_names]
 
     with open(hbm_path, "rb") as fh:
         hbm_bytes = fh.read()
@@ -252,17 +256,20 @@ def extract_core_occupancy(
             b6 = (w >> 48) & 0xFF
             reg_idx = (sub << 4) | (b6 >> 4)
             val52 = w & ((1 << 52) - 1)
-            if sub != 5:
+            # Bit 2 of `sub` (sub & 4) is the B30 ACU GO trigger bit:
+            #   - B30PA (J6P/S6P): bank 1 + GO => sub == 5
+            #   - B30GA (J6M/J6E): Load/Store emits B30AcuOpDummy on bank 3 + GO => sub == 7 (`needSetClkBeforeLdStGo`)
+            if (sub & 4) == 0:
                 regs[eng][reg_idx] = val52
                 if eng == BROADCAST_VAE_ENG:
-                    for v_eng in vde.VAE_ENG_MAP:
+                    for v_eng in active_vae_engs:
                         regs[v_eng][reg_idx] = val52
                 continue
 
             go_reg_idx = ((sub & 0x3) << 4) | (b6 >> 4)
             regs[eng][go_reg_idx] = val52
             if eng == BROADCAST_VAE_ENG:
-                for v_eng in vde.VAE_ENG_MAP:
+                for v_eng in active_vae_engs:
                     regs[v_eng][go_reg_idx] = val52
 
             t_seq += 1
@@ -275,11 +282,11 @@ def extract_core_occupancy(
             seg_id = seg_idx_map[seg_name]
 
             if eng == BROADCAST_VAE_ENG:
-                if any(hw_idx[f"Vae{k}"] >= len(hw_intervals[f"Vae{k}"]) for k in range(5)):
-                    raise AlignmentMismatchError("Broadcast VAE ran past HWPERF Vae0..4 events", {})
-                t_s = min(hw_intervals[f"Vae{k}"][hw_idx[f"Vae{k}"]][0] for k in range(5))
-                t_e = max(hw_intervals[f"Vae{k}"][hw_idx[f"Vae{k}"]][1] for k in range(5))
-                for k in range(5):
+                if any(hw_idx[f"Vae{k}"] >= len(hw_intervals[f"Vae{k}"]) for k in range(n_vae)):
+                    raise AlignmentMismatchError(f"Broadcast VAE ran past HWPERF Vae0..{n_vae - 1} events", {})
+                t_s = min(hw_intervals[f"Vae{k}"][hw_idx[f"Vae{k}"]][0] for k in range(n_vae))
+                t_e = max(hw_intervals[f"Vae{k}"][hw_idx[f"Vae{k}"]][1] for k in range(n_vae))
+                for k in range(n_vae):
                     hw_idx[f"Vae{k}"] += 1
                 v = r.get(0x05, 0)
                 if v >> 48:
@@ -290,7 +297,7 @@ def extract_core_occupancy(
                 func_v = (cfg_v >> 36) & 0xF
                 tsz_v = r.get(0x06, 0) if func_v == 5 else (r.get(0x02, 0) or r.get(0x06, 0))
                 rep_v = max(1, (r.get(0x04, 0) >> 16) & 0xFFFF)
-                bcast_ops = vde._vae_tensor_elements(tsz_v) * rep_v * vde._vae_ops_per_elem(cfg_v) * 5
+                bcast_ops = vde._vae_tensor_elements(tsz_v) * rep_v * vde._vae_ops_per_elem(cfg_v) * n_vae
                 if bcast_ops > 0:
                     vae_total_ops += bcast_ops
                     seg_vae_ops[seg_name] += bcast_ops
@@ -459,6 +466,7 @@ def extract_core_occupancy(
         acu_bytes=acu_bytes,
         acu_secs=acu_secs,
         funccalls=funccalls,
+        l1m_max_bytes=int(round(eff_l1m_mb * 1048576)),
     )
     aligned_vpu_launches: List[Dict[str, Any]] = []
     vpu_total_ops = 0
@@ -747,6 +755,14 @@ def extract_core_occupancy(
         "label": label,
         "chip_spec": spec,
         "march": f"{spec['march_perf']} (core {core}, {spec['freq_ghz']} GHz [{spec['freq_source']}])",
+        "num_cores": int(spec.get("num_cores", 4)),
+        "bpu_arch": spec.get("bpu_arch"),
+        "internal_march": spec.get("internal_march"),
+        "tae_engines_per_core": int(spec.get("tae_engines_per_core", 4)),
+        "vae_engines_per_core": int(spec.get("vae_engines_per_core", 5)),
+        "aae_engines_per_core": int(spec.get("aae_engines_per_core", 6)),
+        "ddr_qos_per_core_gbps": float(spec.get("ddr_qos_per_core_gbps", 0.0)),
+        "cmn_bus_peak_gbps": float(spec.get("cmn_bus_peak_gbps", 0.0)),
         "has_debug_info": has_dbg,
         "latency_us": round(lat_us, 1),
         "latency_ms": round(lat_us / 1000.0, 3),
@@ -839,8 +855,19 @@ def extract_core_occupancy(
 
     # Offline L2M what-if occupancy & DDR spill simulator (0..24M J6P / 0..12M S6P)
     # Works for ANY compiled HBM (0M, 4M, 6M, 12M, 24M) by unifying DDR-Heap + L2M-Heap lifetimes.
+    # Chips with no physical L2M (e.g. J6M / B30GA) explicitly skip fake L2M What-If simulation.
     l2m_whatif = None
-    if heap_events_by_reg:
+    if spec["whole_chip_l2m_mb"] <= 0.0:
+        l2m_whatif = {
+            "supported": False,
+            "reason": f"{spec['name']} has no physical L2M",
+            "whole_chip_l2m_mb": 0.0,
+            "compiled_l2m_mb": 0.0,
+            "quotas_mb": [0.0],
+            "sweep_rows": [],
+            "results_by_quota": {},
+        }
+    elif heap_events_by_reg:
         non_heap_ddr_bytes = float(
             cat_totals["ddr_ld_wt"] + cat_totals["ddr_ld_in"] + cat_totals["ddr_st_out"]
         )

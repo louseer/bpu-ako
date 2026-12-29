@@ -18,6 +18,37 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 _ANCHOR_RE = re.compile(r"^([^:]+?)(?::(\d+)(?:-(\d+))?)?$")
 
+INTERNAL_MARCH_MAP: Dict[str, str] = {
+    "j6p": "b30p",
+    "b30p": "b30p",
+    "b30pa": "b30p",
+    "bpu_march_bpu30p": "b30p",
+    "nash-p": "b30p",
+    "nash_p": "b30p",
+    "j6h": "b30h",
+    "b30h": "b30h",
+    "bpu_march_bpu30h": "b30h",
+    "nash-h": "b30h",
+    "nash_h": "b30h",
+    "j6m": "b30g2",
+    "b30g2": "b30g2",
+    "b30ga": "b30g2",
+    "bpu_march_bpu30g2": "b30g2",
+    "nash-m": "b30g2",
+    "nash_m": "b30g2",
+    "j6e": "b30g",
+    "b30g": "b30g",
+    "bpu_march_bpu30g": "b30g",
+    "nash-e": "b30g",
+    "nash_e": "b30g",
+    "s6p": "b30gua",
+    "starry-p": "b30gua",
+    "b30gua": "b30gua",
+    "bpu_march_bpu30gua": "b30gua",
+    "nash-starry-p": "b30gua",
+    "nash_starry_p": "b30gua",
+}
+
 
 def parse_cpp_anchor(anchor: str) -> Tuple[str, Optional[int], Optional[int]]:
     m = _ANCHOR_RE.match(anchor.strip())
@@ -88,7 +119,8 @@ def extract_minimal_lit_reproducer(
     check_patterns: Sequence[str] = (),
 ) -> Dict[str, Any]:
     """Generate a weight-desensitized `llvm-lit` `.mlir` reproducer with `FileCheck` directives."""
-    mbpu = "b30g" if "starry" in march.lower() or march.lower() == "b30g" else "b30p"
+    march_key = str(march or "nash-p").strip().lower()
+    mbpu = INTERNAL_MARCH_MAP.get(march_key, march_key)
     run_hdr = (
         f"// RUN: hbdk-opt %s --{target_pass} | FileCheck %s\n"
         f"// AKO Track-B Minimal Reproducer for {gap_id} (target={mbpu})\n"

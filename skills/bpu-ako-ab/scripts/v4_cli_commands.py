@@ -71,14 +71,38 @@ def _read_json_opt(path: Optional[str]) -> Optional[Dict[str, Any]]:
     return data if isinstance(data, dict) else None
 
 
+_CHIP_DEFAULT_MARCH = {
+    "J6P": "nash-p",
+    "J6H": "nash-h",
+    "J6M": "nash-m",
+    "S6P": "nash-starry-p",
+}
+
+
+def _resolve_march_for_chip(chip: Optional[str], march: Optional[str]) -> str:
+    """Derive default `march` from `chip` when `--march` is omitted or left at `nash-p` for J6H/J6M/S6P."""
+    from fabric.board_fabric import _norm_chip  # noqa: E402
+
+    norm_chip = _norm_chip(chip or "J6P")
+    raw_march = str(march or "").strip()
+    if not raw_march:
+        return _CHIP_DEFAULT_MARCH.get(norm_chip, "nash-p")
+    if raw_march.lower() == "nash-p" and norm_chip in ("J6H", "J6M", "S6P"):
+        return _CHIP_DEFAULT_MARCH[norm_chip]
+    return raw_march
+
+
 def cmd_v4_onboard(args: argparse.Namespace) -> None:
     """Audit IO/NV12/Output-FQ/Locked-L2M contract, match global KB, and select profile-optimal board."""
+    eff_march = _resolve_march_for_chip(args.chip, args.march)
     bc_meta = _read_json_opt(args.bc_meta_json) or {"inputs": [], "outputs": []}
     ref_meta = _read_json_opt(args.ref_meta_json)
     alignment = audit_and_plan_io_alignment(
         bc_meta=bc_meta,
         ref_hbm_meta=ref_meta,
         explicit_max_l2m_bytes=args.locked_l2m_bytes,
+        chip=args.chip,
+        march=eff_march,
     )
 
     kb_match: Optional[Dict[str, Any]] = None
@@ -88,7 +112,7 @@ def cmd_v4_onboard(args: argparse.Namespace) -> None:
             kb_match = _rm.match_bc_against_kb(
                 bc_path=args.bc,
                 kb_path=kb_dir,
-                march=args.march,
+                march=eff_march,
                 allow_e1=False,
                 top_k=3,
             )
@@ -176,6 +200,7 @@ def cmd_v4_explore(args: argparse.Namespace) -> None:
     _ = CompileFabric(mode=args.compile_fabric)
     plan_doc = _read_json_opt(os.path.join(os.path.abspath(args.workspace), "plan.json")) or {}
     locked_cores = list(plan_doc.get("cores") or [0])
+    eff_chip = str(args.chip or plan_doc.get("chip") or "j6p").strip()
 
     cfg = DeepExploreConfig(
         workspace=args.workspace,
@@ -183,7 +208,7 @@ def cmd_v4_explore(args: argparse.Namespace) -> None:
         max_trials=int(args.max_trials),
         target_mac_pct=float(args.target_mac_pct),
         plateau_waves=int(args.plateau_waves),
-        chip=str(args.chip),
+        chip=eff_chip,
         core_num=max(1, len(locked_cores)),
         allow_shared_boards=bool(args.allow_shared_boards),
         enable_e1_stage=bool(args.enable_e1_stage),
@@ -498,11 +523,12 @@ def cmd_v4_gap_trackb(args: argparse.Namespace) -> None:
     if args.source_mlir and os.path.isfile(args.source_mlir):
         with open(args.source_mlir, encoding="utf-8") as fh:
             src_mlir = fh.read()
+    eff_march = _resolve_march_for_chip(getattr(args, "chip", None), args.march)
     lit_info = extract_minimal_lit_reproducer(
         out_mlir_path=lit_path,
         gap_id=args.gap_id,
         target_pass=args.target_pass,
-        march=args.march,
+        march=eff_march,
         source_mlir_text=src_mlir,
     )
     reg_plan = build_release_wheel_regression_plan(
@@ -538,7 +564,7 @@ def register_v4_subcommands(
     p_onb.add_argument("--ref-meta-json", default=None, help="Optional pre-extracted ref HBM metadata JSON")
     p_onb.add_argument("--locked-l2m-bytes", type=int, default=None, help="Explicit baseline L2M contract bytes")
     p_onb.add_argument("--chip", default="J6P")
-    p_onb.add_argument("--march", default="nash-p")
+    p_onb.add_argument("--march", default=None)
     p_onb.add_argument("--board", default=None)
     p_onb.add_argument("--allow-shared-board", action="store_true", default=False)
     p_onb.add_argument("--kb", default=None)
@@ -553,7 +579,7 @@ def register_v4_subcommands(
     p_diag.add_argument("--freq-ghz", type=float, default=1.5)
     p_diag.add_argument("--model", default=None)
     p_diag.add_argument("--family", default=None)
-    p_diag.add_argument("--chip", default="J6P")
+    p_diag.add_argument("--chip", default="J6P", help="Target chip (J6P / J6H / J6M / S6P; default: J6P)")
     p_diag.add_argument("--kb", default=None)
     p_diag.add_argument("--out-json", default=None)
     p_diag.set_defaults(func=cmd_v4_diagnose)
@@ -565,7 +591,7 @@ def register_v4_subcommands(
     p_exp.add_argument("--max-trials", type=int, default=40)
     p_exp.add_argument("--target-mac-pct", type=float, default=55.0)
     p_exp.add_argument("--plateau-waves", type=int, default=3)
-    p_exp.add_argument("--chip", default="j6p")
+    p_exp.add_argument("--chip", default=None, help="Target chip override (default: inherit from <workspace>/plan.json, else j6p)")
     p_exp.add_argument("--allow-shared-boards", action="store_true", default=False)
     p_exp.add_argument("--enable-e1-stage", action="store_true", default=False)
     p_exp.add_argument("--enable-post-fold", action="store_true", default=False)
@@ -612,7 +638,8 @@ def register_v4_subcommands(
     p_gtb = sub.add_parser("gap-trackb", help="AKO v4.0: Verify C++ anchors, extract minimal `lit` & wheel regression plan")
     p_gtb.add_argument("--gap-id", default="gap-seed-i16f-hilo-weight-reuse")
     p_gtb.add_argument("--target-pass", default="hbdk-fold-ddr-compose-subview")
-    p_gtb.add_argument("--march", default="nash-p")
+    p_gtb.add_argument("--chip", default=None)
+    p_gtb.add_argument("--march", default=None)
     p_gtb.add_argument("--model-name", default="model")
     p_gtb.add_argument("--hbdk-src-root", default=None)
     p_gtb.add_argument("--source-mlir", default=None)

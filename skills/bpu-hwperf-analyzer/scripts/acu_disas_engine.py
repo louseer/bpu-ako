@@ -2,8 +2,8 @@
 """B30 ACU 64-bit disassembly, GPR memory-space parser, calibrated 24-bit HWPERF
 timestamp unwrapping, and 1-us live-range occupancy engine.
 
-Works identically across J6P (nash-p) and S6P (nash-starry-p) because both share
-the homogeneous B30 ACU 64-bit instruction set and 28 hardware engine slots.
+Works across J6P (nash-p), J6H (nash-h), J6M (nash-m), and S6P (nash-starry-p) because
+all share the homogeneous B30 ACU 64-bit instruction set and hardware engine slot encoding.
 """
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ try:
 except ImportError:  # pragma: no cover - pure-stdlib fallback for python3 -I environments
     np = None
 
-# B30 (J6P nash-p & S6P nash-starry-p) ACU 5-bit engine_id -> HWPERF unit name
+# B30 (J6P nash-p, J6H nash-h, J6M nash-m & S6P nash-starry-p) ACU 5-bit engine_id -> HWPERF unit name
 HW_MAP_ENG: Dict[int, str] = {
     0: "Trans0", 2: "Trans1", 14: "Trans2", 16: "Trans3",
     1: "Aae0", 3: "Aae1", 15: "Aae2", 17: "Aae3", 19: "Aae4", 22: "Aae5",

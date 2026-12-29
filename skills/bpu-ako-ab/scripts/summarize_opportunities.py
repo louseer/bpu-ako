@@ -43,6 +43,59 @@ AAE_SKEW_TRIGGER_RATIO = 2.0
 AAE_SKEW_MIN_MAX_US = 500.0
 AAE_EXPOSED_TRIGGER_US = 300.0
 _AAE_SUB_RE = re.compile(r"^AAE([0-5])$", re.IGNORECASE)
+_J6M_CHIP_KEYS = frozenset({"j6m", "nash-m", "nash_m", "b30g2", "b30ga", "bpu_march_bpu30g2"})
+
+
+def _resolve_chip_limits(
+    prof_summary: Optional[Dict[str, Any]] = None,
+    occ_doc: Optional[Dict[str, Any]] = None,
+    plan: Optional[Dict[str, Any]] = None,
+) -> Tuple[int, float, float, float]:
+    """Return `(n_aae, l1m_cap_mb, l1m_low_watermark_mb, l1m_low_avg_mb)` for J6M vs J6P/J6H/S6P."""
+    occ_sum = (occ_doc or {}).get("summary") or {}
+    prof = prof_summary or {}
+    pl = plan or {}
+    raw_chip = str(
+        occ_sum.get("chip_key")
+        or occ_sum.get("chip")
+        or occ_sum.get("march")
+        or prof.get("chip")
+        or pl.get("chip")
+        or pl.get("march_perf")
+        or ""
+    ).strip().lower()
+
+    spec: Dict[str, Any] = {}
+    if raw_chip:
+        hwperf_dir = os.path.abspath(os.path.join(SCRIPT_DIR, "..", "..", "bpu-hwperf-analyzer", "scripts"))
+        if os.path.isdir(hwperf_dir) and hwperf_dir not in sys.path:
+            sys.path.insert(0, hwperf_dir)
+        try:
+            import chip_specs as _cs  # type: ignore
+            spec = _cs.resolve_chip_spec(raw_chip)
+        except Exception:
+            spec = {}
+
+    chip_key = str(spec.get("chip_key") or raw_chip).strip().lower()
+    is_j6m = chip_key in _J6M_CHIP_KEYS
+
+    if occ_sum.get("aae_engines_per_core") is not None:
+        n_aae = max(1, int(occ_sum["aae_engines_per_core"]))
+    elif spec.get("aae_engines_per_core") is not None:
+        n_aae = max(1, int(spec["aae_engines_per_core"]))
+    else:
+        n_aae = 3 if is_j6m else 6
+
+    if occ_sum.get("l1m_cap_mb") is not None:
+        l1m_cap_mb = float(occ_sum["l1m_cap_mb"])
+    elif spec.get("l1m_per_core_mb") is not None:
+        l1m_cap_mb = float(spec["l1m_per_core_mb"])
+    else:
+        l1m_cap_mb = 6.0 if is_j6m else L1M_CAP_MB
+
+    l1m_low_watermark_mb = round(l1m_cap_mb * (5.5 / 8.0), 2)
+    l1m_low_avg_mb = round(l1m_cap_mb * (3.5 / 8.0), 2)
+    return n_aae, l1m_cap_mb, l1m_low_watermark_mb, l1m_low_avg_mb
 _UNIT_NORM = {
     "LDDR": "LDDR", "LOAD": "LDDR", "LOAD0": "LDDR", "LOAD1": "LDDR", "LOAD2": "LDDR", "LOAD3": "LDDR",
     "STORE": "STORE", "STO": "STORE",
@@ -156,8 +209,9 @@ def _extract_timeline_events(
 def _extract_exposed_and_aae_from_decoded(
     decoded_doc: Dict[str, Any],
     occ_doc: Optional[Dict[str, Any]] = None,
+    n_aae: int = 6,
 ) -> Tuple[Dict[str, float], Dict[str, float], float, float]:
-    """Fallback calculation of `exposed_us` (`unit \\ TAE`) and 6-core AAE skew directly from
+    """Fallback calculation of `exposed_us` (`unit \\ TAE`) and chip-aware AAE skew directly from
     decoded hwperf JSON or `debug=False` ACU `occ.json` events."""
     ev_rows, _ = _extract_timeline_events(decoded_doc, occ_doc=occ_doc)
     if not ev_rows:
@@ -167,7 +221,7 @@ def _extract_exposed_and_aae_from_decoded(
     for norm_u, raw_u, s, e in ev_rows:
         unit_ivs.setdefault(norm_u, []).append((s, e))
         m = _AAE_SUB_RE.match(raw_u)
-        if m:
+        if m and int(m.group(1)) < n_aae:
             aae_sub_ivs.setdefault(f"AAE{m.group(1)}", []).append((s, e))
 
     tae_iv = unit_ivs.get("TAE", [])
@@ -177,7 +231,7 @@ def _extract_exposed_and_aae_from_decoded(
     }
     aae_total = round(_union_len(unit_ivs.get("AAE", [])), 3)
     aae_sub = (
-        {f"AAE{i}": round(_union_len(aae_sub_ivs.get(f"AAE{i}", [])), 3) for i in range(6)}
+        {f"AAE{i}": round(_union_len(aae_sub_ivs.get(f"AAE{i}", [])), 3) for i in range(n_aae)}
         if aae_sub_ivs
         else {}
     )
@@ -306,9 +360,13 @@ def identify_opportunities(
     evidence_paths: Optional[Dict[str, str]] = None,
     l2_advice: Optional[Dict[str, Any]] = None,
     mac_waterfall: Optional[Dict[str, Any]] = None,
+    plan: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """Derive ranked Opportunity Register entries from measured prof / occ / decoded artifacts."""
     ev = evidence_paths or {}
+    n_aae, l1m_cap_mb, l1m_low_watermark_mb, l1m_low_avg_mb = _resolve_chip_limits(
+        prof_summary=prof_summary, occ_doc=occ_doc, plan=plan
+    )
     c0 = prof_summary.get("core0") or {}
     span_us = float(c0.get("span_us") or prof_summary.get("span_us") or 0.0)
     unit_pct = c0.get("unit_pct") or {}
@@ -317,10 +375,12 @@ def identify_opportunities(
     ddr_ratio = prof_summary.get("ddr_ratio")
     top_stages = prof_summary.get("top_stages") or []
 
-    # AKO v3.4: Read `exposed_us` & 6-core `aae_sub_us`/`aae_skew_ratio` from prof_summary,
+    # AKO v3.4: Read `exposed_us` & chip-aware `aae_sub_us`/`aae_skew_ratio` from prof_summary,
     # falling back seamlessly to `decoded_doc` when analyzing older prof_summary.json files.
     exposed_us = dict(c0.get("exposed_us") or {})
     aae_sub_us = dict(c0.get("aae_sub_us") or {})
+    if aae_sub_us and n_aae < 6:
+        aae_sub_us = {k: v for k, v in aae_sub_us.items() if (m := _AAE_SUB_RE.match(k)) is None or int(m.group(1)) < n_aae}
     aae_total_us = float(c0.get("aae_total_us") or (c0.get("other_unit_busy_us") or {}).get("AAE") or 0.0)
     aae_skew_ratio = float(c0.get("aae_skew_ratio") or 0.0)
     occ_sum = (occ_doc or {}).get("summary") or {}
@@ -344,7 +404,7 @@ def identify_opportunities(
 
     if (not exposed_us or not aae_sub_us) and (decoded_doc or occ_doc):
         dec_exp, dec_sub, dec_aae_tot, dec_skew = _extract_exposed_and_aae_from_decoded(
-            decoded_doc or {}, occ_doc=occ_doc
+            decoded_doc or {}, occ_doc=occ_doc, n_aae=n_aae
         )
         if not exposed_us and dec_exp:
             exposed_us = dec_exp
@@ -443,17 +503,18 @@ def identify_opportunities(
             if aae_sub_us
             else f"AAE_total={aae_total_us:.1f}us"
         )
+        aae_range = f"AAE0..AAE{n_aae - 1}"
         raw_opps.append({
             "type": "AAE-skew",
-            "location": "b30.warp / AAE0..AAE5",
+            "location": f"b30.warp / {aae_range}",
             "metric_before": (
                 f"AAE_skew={aae_skew_ratio:.2f}x (max={aae_max_us:.1f}us, exposed={aae_exp_us:.1f}us; {sub_desc}) [measured]"
             ),
             "evidence": ", ".join(f"{k}={v}" for k, v in ev.items() if v) or "prof_summary.json",
             "hypothesis": (
-                "6-core AAE warp execution is heavily skewed onto 1-2 engines; enable "
+                f"{n_aae}-engine AAE warp execution is heavily skewed onto 1-2 engines; enable "
                 "DEV_B30_DISABLE_WARP_SPLIT_AT_HW=0 + HBDK_VPU_WARP2D_SI16_FAST=1 (Preset B1) "
-                "and test balance=90 to spread warp across AAE0..AAE5."
+                f"and test balance=90 to spread warp across {aae_range}."
             ),
             "candidate_layers": ["b (Compiler Preset B1: WARP_SPLIT_AT_HW=0 + balance=90)", "d (BC_EQUIV E-HOMOG-1D)"],
             "estimated_gain_us": est_aae_gain,
@@ -610,10 +671,10 @@ def identify_opportunities(
     spill_segs = [s for s in occ_segs if float(s.get("ddr_st_act_mb", s.get("ddr_act_store_mb", 0.0)) or 0.0) >= 0.5]
     mem_exp_us = float(exposed_us.get("LDDR") or 0.0) + float(exposed_us.get("STORE") or 0.0)
     high_ddr = (ddr_ratio is not None and float(ddr_ratio) >= 1.35) or lddr_pct >= 35.0 or store_pct >= 15.0 or bool(spill_segs) or mem_exp_us >= 400.0
-    low_l1m = (l1m_peak is not None and float(l1m_peak) < L1M_LOW_WATERMARK_MB) or (l1m_avg is not None and float(l1m_avg) < 3.5)
+    low_l1m = (l1m_peak is not None and float(l1m_peak) < l1m_low_watermark_mb) or (l1m_avg is not None and float(l1m_avg) < l1m_low_avg_mb)
     if high_ddr or low_l1m:
         ddr_mb = float(ddr.get("whole_chip_total_bytes") or ddr.get("total_bytes_per_core") or 0.0) / 1e6
-        l1_str = f", L1M_avg/peak={l1m_avg}/{l1m_peak} MiB (cap {L1M_CAP_MB} MiB)" if l1m_peak is not None else ""
+        l1_str = f", L1M_avg/peak={l1m_avg}/{l1m_peak} MiB (cap {l1m_cap_mb} MiB)" if l1m_peak is not None else ""
         exp_mem_s = f", exposed_LDDR+ST={mem_exp_us:.0f}us" if mem_exp_us > 0.0 else ""
         loc = (
             spill_segs[0].get("seg") or spill_segs[0].get("name")
@@ -639,7 +700,7 @@ def identify_opportunities(
             ),
             "evidence": ", ".join(f"{k}={v}" for k, v in ev.items() if v) or "prof_summary.json",
             "hypothesis": (
-                "High off-chip DDR traffic / activation spill while on-chip 8 MiB L1M is under-utilized; "
+                f"High off-chip DDR traffic / activation spill while on-chip {l1m_cap_mb:g} MiB L1M is under-utilized; "
                 "eliminate repeated reads via E-CSE/E-FUSE, apply B1/B2/B3 coalesce + OOO-load, and gate HpcContext on spill."
             ),
             "candidate_layers": layers,
@@ -779,6 +840,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             "mac_waterfall": args.mac_waterfall or "",
         },
         mac_waterfall=mac_wf_doc or None,
+        plan=plan,
     )
 
     l2_advice: Optional[Dict[str, Any]] = None

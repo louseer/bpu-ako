@@ -107,15 +107,43 @@ def load_agentic_hbdk_modules() -> Dict[str, Any]:
     return loaded
 
 
+_NO_L2M_CHIP_KEYS = frozenset({
+    "j6m", "nash-m", "nash_m", "b30g2", "b30ga", "bpu_march_bpu30g2",
+})
+
+
+def _is_no_l2m_hardware(chip: Optional[str] = None, march: Optional[str] = None) -> bool:
+    for val in (chip, march):
+        if val and str(val).strip().lower() in _NO_L2M_CHIP_KEYS:
+            return True
+    return False
+
+
 def resolve_authorized_l2m_quota(
     *,
     explicit_max_l2m_bytes: Optional[int] = None,
     ref_hbm_meta: Optional[Mapping[str, Any]] = None,
+    chip: Optional[str] = None,
+    march: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Fail-closed baseline L2M contract resolver (read-only lock, NEVER searched):
     NEVER infer compile ceiling `max_l2m_size` from `modelMemoryRequirement.l2Memory` allocation,
     and NEVER silently coerce `None` to `0`.
+    On L2M-less hardware (J6M / nash-m / b30g2 / B30GA), locks quota to 0 and rejects >0 requests.
     """
+    if _is_no_l2m_hardware(chip, march):
+        if explicit_max_l2m_bytes is not None and int(explicit_max_l2m_bytes) > 0:
+            raise ValueError(
+                f"Target hardware ({chip or march}) has no L2M; explicit_max_l2m_bytes={explicit_max_l2m_bytes} > 0 is invalid"
+            )
+        if explicit_max_l2m_bytes is not None and int(explicit_max_l2m_bytes) < 0:
+            raise ValueError(f"explicit_max_l2m_bytes must be >= 0, got {explicit_max_l2m_bytes}")
+        return {
+            "authorized_l2m_bytes": 0,
+            "source": "hardware_no_l2m",
+            "searchable": False,
+            "status": "LOCKED_HARDWARE_NO_L2M",
+        }
     if explicit_max_l2m_bytes is not None:
         if int(explicit_max_l2m_bytes) < 0:
             raise ValueError(f"explicit_max_l2m_bytes must be >= 0, got {explicit_max_l2m_bytes}")
@@ -196,11 +224,15 @@ def audit_and_plan_io_alignment(
     bc_meta: Mapping[str, Any],
     ref_hbm_meta: Optional[Mapping[str, Any]] = None,
     explicit_max_l2m_bytes: Optional[int] = None,
+    chip: Optional[str] = None,
+    march: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Interface `I-1`: Static IO / NV12 / Output-FQ / Locked-L2M contract audit + repair spec."""
     l2m_audit = resolve_authorized_l2m_quota(
         explicit_max_l2m_bytes=explicit_max_l2m_bytes,
         ref_hbm_meta=ref_hbm_meta,
+        chip=chip,
+        march=march,
     )
     if not ref_hbm_meta:
         return {

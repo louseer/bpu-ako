@@ -48,6 +48,69 @@ B30_H_TILE = 4
 B30_W_TILE = 16
 B30_C_TILE = 8
 B30_K_TILE = 32
+_J6M_MARCH_TOKENS = frozenset({"j6m", "nash-m", "nash_m", "b30g2", "b30ga", "bpu_march_bpu30g2"})
+_J6H_MARCH_TOKENS = frozenset({"j6h", "nash-h", "nash_h", "b30h", "bpu_march_bpu30h"})
+_S6P_MARCH_TOKENS = frozenset({"s6p", "nash-starry-p", "nash_starry_p", "starry-p", "b30gua", "bpu_march_bpu30gua"})
+
+
+def resolve_b30_mac_topology(march: Optional[str] = None) -> Dict[str, Any]:
+    """Return B30 per-core MAC/VPU/memory topology metadata for J6P, J6H, J6M, or S6P."""
+    norm = str(march or "").strip().lower()
+    if norm in _J6M_MARCH_TOKENS or norm.startswith(("nash-m", "nash_m", "b30g2", "b30ga")):
+        return {
+            "chip_key": "j6m",
+            "num_cores": 1,
+            "tae_engines_per_core": 3,
+            "vpu_ees_per_instance": 1,
+            "has_fp24_vae": False,
+            "l1m_per_core_mb": 6.0,
+            "whole_chip_l2m_mb": 0.0,
+            "tile_h": B30_H_TILE,
+            "tile_w": B30_W_TILE,
+            "tile_c": B30_C_TILE,
+            "tile_k": B30_K_TILE,
+        }
+    if norm in _J6H_MARCH_TOKENS or norm.startswith(("nash-h", "nash_h", "b30h")):
+        return {
+            "chip_key": "j6h",
+            "num_cores": 3,
+            "tae_engines_per_core": 4,
+            "vpu_ees_per_instance": 2,
+            "has_fp24_vae": True,
+            "l1m_per_core_mb": 8.0,
+            "whole_chip_l2m_mb": 24.0,
+            "tile_h": B30_H_TILE,
+            "tile_w": B30_W_TILE,
+            "tile_c": B30_C_TILE,
+            "tile_k": B30_K_TILE,
+        }
+    if norm in _S6P_MARCH_TOKENS or norm.startswith(("nash-starry-p", "nash_starry_p", "b30gua")):
+        return {
+            "chip_key": "s6p",
+            "num_cores": 4,
+            "tae_engines_per_core": 4,
+            "vpu_ees_per_instance": 2,
+            "has_fp24_vae": True,
+            "l1m_per_core_mb": 8.0,
+            "whole_chip_l2m_mb": 12.0,
+            "tile_h": B30_H_TILE,
+            "tile_w": B30_W_TILE,
+            "tile_c": B30_C_TILE,
+            "tile_k": B30_K_TILE,
+        }
+    return {
+        "chip_key": "j6p",
+        "num_cores": 4,
+        "tae_engines_per_core": 4,
+        "vpu_ees_per_instance": 2,
+        "has_fp24_vae": True,
+        "l1m_per_core_mb": 8.0,
+        "whole_chip_l2m_mb": 24.0,
+        "tile_h": B30_H_TILE,
+        "tile_w": B30_W_TILE,
+        "tile_c": B30_C_TILE,
+        "tile_k": B30_K_TILE,
+    }
 MAX_WEIGHT_GROWTH_BYTES = 32 * 1024
 MAX_CHANNEL_PAD_RATIO = 0.20
 DEFAULT_MAX_TOKEN_PAD_RATIO = 0.02
@@ -313,7 +376,7 @@ def _infer_weight_elem_bytes(op: Any) -> int:
     return 1
 
 
-def scan_mac_shaping_opportunities(module: Any) -> Dict[str, Any]:
+def scan_mac_shaping_opportunities(module: Any, march: Optional[str] = None) -> Dict[str, Any]:
     """Non-destructively scan a pre-convert QAT HBIR module for Token-2D & K32 channel pad sites."""
     from equiv_passes_cse_redund import parse_mod_from_loc
 
@@ -379,12 +442,15 @@ def scan_mac_shaping_opportunities(module: Any) -> Dict[str, Any]:
                 if ev.get("accepted"):
                     channel_sites.append({"mod": mod_name, "op": name, **ev})
 
-    return {
+    result: Dict[str, Any] = {
         "token_2d_balance_count": len(token_sites),
         "token_2d_sites": token_sites[:20],
         "channel_pad_align_count": len(channel_sites),
         "channel_pad_sites": channel_sites[:20],
     }
+    if march is not None:
+        result["chip_topology"] = resolve_b30_mac_topology(march)
+    return result
 
 
 def _val_of(x: Any) -> Any:

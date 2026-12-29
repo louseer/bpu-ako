@@ -6,7 +6,7 @@ Supports BOTH optimization backends under the same CORR / NOISE / HACK gates:
   - `--backend qat_bc`: Export-free QAT `.bc` optimization orchestrated via `bpu-qat-bc-equiv-opt` + `bpu-qat-bc-hpc-opt`
     (pre-convert algebraic equivalence passes, L1M/L2M block-level HpcContext, baseline L2M lock, and single-point `lg=60` compile options)
 
-Supports all 7 J6P & S6P development boards in `~/.horizon/.env.board` / `boards.json`
+Supports all 15 J6P / J6H / J6M / S6P development boards in `~/.horizon/.env.board` / `boards.json`
 (including `--board auto` live pool selection via `board_pool.py`) and dynamically scales
 compute peak TOPS from live on-board BPU clock frequency (`--freq-hz` / `--probe-live-freq`).
 """
@@ -47,6 +47,26 @@ except ImportError:
 
 BOARDS = {
     "10.64.32.229": {
+        "chip": "J6P",
+        "march_perf": "nash-p",
+        "march_compile": "nash_p",
+        "clock_ghz": 1.5,
+        "ddr_peak_gbps": 204.0,
+        "whole_chip_l2m_mb": 24.0,
+        "is_shared": False,
+        "workdir": "/map/oe-skill-test",
+    },
+    "10.64.32.237": {
+        "chip": "J6P",
+        "march_perf": "nash-p",
+        "march_compile": "nash_p",
+        "clock_ghz": 1.5,
+        "ddr_peak_gbps": 204.0,
+        "whole_chip_l2m_mb": 24.0,
+        "is_shared": False,
+        "workdir": "/tmp",
+    },
+    "10.103.122.129": {
         "chip": "J6P",
         "march_perf": "nash-p",
         "march_compile": "nash_p",
@@ -106,6 +126,69 @@ BOARDS = {
         "is_shared": True,
         "workdir": "/tmp",
     },
+    "10.103.43.130": {
+        "chip": "J6H",
+        "march_perf": "nash-h",
+        "march_compile": "nash_h",
+        "clock_ghz": 1.5,
+        "ddr_peak_gbps": 204.0,
+        "whole_chip_l2m_mb": 24.0,
+        "is_shared": False,
+        "workdir": "/map/oe-skill-test",
+    },
+    "10.64.32.133": {
+        "chip": "J6H",
+        "march_perf": "nash-h",
+        "march_compile": "nash_h",
+        "clock_ghz": 1.5,
+        "ddr_peak_gbps": 204.0,
+        "whole_chip_l2m_mb": 24.0,
+        "is_shared": False,
+        "workdir": "/map/oe-skill-test",
+    },
+    "10.103.43.129": {
+        "chip": "J6H",
+        "march_perf": "nash-h",
+        "march_compile": "nash_h",
+        "clock_ghz": 1.5,
+        "ddr_peak_gbps": 204.0,
+        "whole_chip_l2m_mb": 24.0,
+        "is_shared": False,
+        "workdir": "/map/oe-skill-test",
+    },
+    "10.64.32.91": {
+        "chip": "J6M",
+        "march_perf": "nash-m",
+        "march_compile": "nash_m",
+        "clock_ghz": 1.5,
+        "ddr_peak_gbps": 76.8,
+        "whole_chip_l2m_mb": 0.0,
+        "tae_per_core": 3,
+        "is_shared": False,
+        "workdir": "/map/oe-skill-test",
+    },
+    "10.64.32.86": {
+        "chip": "J6M",
+        "march_perf": "nash-m",
+        "march_compile": "nash_m",
+        "clock_ghz": 1.5,
+        "ddr_peak_gbps": 76.8,
+        "whole_chip_l2m_mb": 0.0,
+        "tae_per_core": 3,
+        "is_shared": False,
+        "workdir": "/map/oe-skill-test",
+    },
+    "10.64.32.90": {
+        "chip": "J6M",
+        "march_perf": "nash-m",
+        "march_compile": "nash_m",
+        "clock_ghz": 1.5,
+        "ddr_peak_gbps": 76.8,
+        "whole_chip_l2m_mb": 0.0,
+        "tae_per_core": 3,
+        "is_shared": False,
+        "workdir": "/map/oe-skill-test",
+    },
     "10.103.122.120": {
         "chip": "S6P",
         "march_perf": "nash-starry-p",
@@ -126,9 +209,11 @@ def die(msg) -> NoReturn:
     sys.exit(2)
 
 
-def compute_tops_from_ghz(clock_ghz: float):
-    # 4 TAE * 4096 MAC/cycle * 2 ops/MAC * freq_ghz / 1e3 = 32.768 * freq_ghz
-    return round(32.768 * clock_ghz, 1), round(16.384 * clock_ghz, 1)
+def compute_tops_from_ghz(clock_ghz: float, tae_per_core: int = 4):
+    # TAE * 4096 MAC/cycle * 2 ops/MAC * freq_ghz / 1e3 = 8.192 * TAE * freq_ghz (INT8);
+    # INT16 is half of INT8.
+    tae = max(1, int(tae_per_core or 4))
+    return round(8.192 * tae * clock_ghz, 1), round(4.096 * tae * clock_ghz, 1)
 
 
 def resolve_board_and_clock(board_ip: str, chip_arg: str, freq_hz: Optional[int] = None, probe_live: bool = False):
@@ -154,6 +239,7 @@ def resolve_board_and_clock(board_ip: str, chip_arg: str, freq_hz: Optional[int]
             "clock_ghz": base["ref_freq_hz"] / 1e9,
             "ddr_peak_gbps": base["ddr_peak_gbps"],
             "whole_chip_l2m_mb": base["whole_chip_l2m_mb"],
+            "tae_per_core": round(float(base.get("int8_tops_per_ghz", 32.768)) / 8.192),
             "is_shared": bcfg["is_shared"],
             "workdir": bcfg["workdir"],
         }
@@ -173,10 +259,38 @@ def resolve_board_and_clock(board_ip: str, chip_arg: str, freq_hz: Optional[int]
             info["clock_ghz"] = round(live["bpu_freq_hz"] / 1e9, 4)
             freq_source = "live_board_sysfs"
 
-    int8_t, int16_t = compute_tops_from_ghz(info["clock_ghz"])
+    int8_t, int16_t = compute_tops_from_ghz(info["clock_ghz"], info.get("tae_per_core", 4))
     info["int8_tops"] = int8_t
     info["int16_tops"] = int16_t
     info["freq_source"] = freq_source
+
+    ck_lo = info["chip"].lower()
+    is_j6m = ck_lo == "j6m"
+    c_spec = {}
+    if _chip_specs is not None:
+        try:
+            c_spec = _chip_specs.resolve_chip_spec(ck_lo, freq_ghz=info["clock_ghz"])
+        except Exception:
+            c_spec = {}
+    info["num_cores"] = int(c_spec.get("num_cores", 1 if is_j6m else 4))
+    info["l1m_per_core_mb"] = float(c_spec.get("l1m_per_core_mb", 6.0 if is_j6m else 8.0))
+    info["aae_engines_per_core"] = int(c_spec.get("aae_engines_per_core", 3 if is_j6m else 6))
+    info["vae_engines_per_core"] = int(c_spec.get("vae_engines_per_core", 3 if is_j6m else 4))
+    info["ddr_qos_per_core_gbps"] = (
+        float(c_spec["ddr_qos_per_core_gbps"])
+        if c_spec.get("ddr_qos_per_core_gbps") is not None
+        else (40.0 if is_j6m else None)
+    )
+    info["cmn_bus_peak_gbps"] = (
+        float(c_spec["cmn_bus_peak_gbps"])
+        if c_spec.get("cmn_bus_peak_gbps") is not None
+        else (52.8 if is_j6m else None)
+    )
+    info["internal_march"] = str(
+        c_spec.get("internal_march")
+        or ("b30g2" if is_j6m else ("b30gua" if ck_lo == "s6p" else "b30p"))
+    )
+    info["bpu_arch"] = str(c_spec.get("bpu_arch") or ("B30GA" if is_j6m else "B30PA"))
     return info
 
 
@@ -282,7 +396,16 @@ def create(args):
     )
     args.board = info["board_ip"]
 
-    cores = parse_cores(args.cores)
+    raw_cores = args.cores
+    if raw_cores is None or str(raw_cores).strip() == "":
+        raw_cores = "0" if info["num_cores"] == 1 else "0,1"
+    cores = parse_cores(raw_cores)
+    max_cores = int(info["num_cores"])
+    if len(cores) > max_cores or any(c >= max_cores for c in cores):
+        die(
+            f"--cores {cores} exceeds {info['chip']} physical core count ({max_cores}; "
+            f"valid indices 0..{max_cores - 1})"
+        )
     runner = os.path.abspath(os.path.expanduser(args.runner_dir))
     if not os.path.isdir(runner):
         die(f"--runner-dir not found: {runner}")
@@ -336,6 +459,16 @@ def create(args):
     n_cores = len(cores)
     mem_floor = (args.defined_bytes / (info["ddr_peak_gbps"] * 1e3)
                  if args.defined_bytes else None)
+    mem_floor_qos = (
+        args.defined_bytes / (info["ddr_qos_per_core_gbps"] * n_cores * 1e3)
+        if (args.defined_bytes and info.get("ddr_qos_per_core_gbps"))
+        else None
+    )
+    mem_floor_cmn = (
+        args.defined_bytes / (info["cmn_bus_peak_gbps"] * 1e3)
+        if (args.defined_bytes and info.get("cmn_bus_peak_gbps"))
+        else None
+    )
     compute_floor = (2.0 * args.total_macs / (info["int8_tops"] * n_cores * 1e6)
                      if args.total_macs else None)
     if mem_floor is not None and compute_floor is not None:
@@ -384,6 +517,17 @@ def create(args):
         "whole_chip_l2m_mb": info["whole_chip_l2m_mb"],
         "ddr_peak_gbps": info["ddr_peak_gbps"],
         "int8_peak_tops_per_core": info["int8_tops"],
+        "num_cores": info["num_cores"],
+        "l1m_per_core_mb": info["l1m_per_core_mb"],
+        "aae_engines_per_core": info["aae_engines_per_core"],
+        "vae_engines_per_core": info["vae_engines_per_core"],
+        "ddr_qos_per_core_gbps": info["ddr_qos_per_core_gbps"],
+        "cmn_bus_peak_gbps": info["cmn_bus_peak_gbps"],
+        "internal_march": info["internal_march"],
+        "bpu_arch": info["bpu_arch"],
+        "mem_floor_qos_us": round(mem_floor_qos, 6) if mem_floor_qos is not None else None,
+        "mem_floor_cmn_us": round(mem_floor_cmn, 6) if mem_floor_cmn is not None else None,
+        **({"baseline_l2m_mb": 0.0} if float(info["whole_chip_l2m_mb"]) == 0.0 else {}),
         "cores": cores,
         "levels": levels,
         "allow_iface_change": bool(args.allow_iface_change),
@@ -434,6 +578,14 @@ def create(args):
     floor["clock_ghz"] = info["clock_ghz"]
     floor["freq_source"] = info["freq_source"]
     floor["whole_chip_l2m_mb"] = info["whole_chip_l2m_mb"]
+    floor["num_cores"] = info["num_cores"]
+    floor["l1m_per_core_mb"] = info["l1m_per_core_mb"]
+    floor["aae_engines_per_core"] = info["aae_engines_per_core"]
+    floor["vae_engines_per_core"] = info["vae_engines_per_core"]
+    floor["ddr_qos_per_core_gbps"] = info["ddr_qos_per_core_gbps"]
+    floor["cmn_bus_peak_gbps"] = info["cmn_bus_peak_gbps"]
+    floor["mem_floor_qos_us"] = round(mem_floor_qos, 6) if mem_floor_qos is not None else None
+    floor["mem_floor_cmn_us"] = round(mem_floor_cmn, 6) if mem_floor_cmn is not None else None
     write_file(os.path.join(root, "shared", "floor.json"),
                json.dumps(floor, indent=2) + "\n")
     write_file(os.path.join(root, "shared", "reference", "reference_runner.py"),
@@ -592,12 +744,12 @@ def main():
                     help="offline test only: allow matching mock recipes inside --recipe-kb")
     ap.add_argument(
         "--board",
-        help="10.64.32.229 / 10.64.32.115 / 10.64.32.232 / 10.64.61.147 / 10.68.6.101 / 10.64.61.25 (J6P), 10.103.122.120 (S6P), or 'auto'",
+        help="10.64.32.229 / 10.64.32.237 / 10.103.122.129 / 10.64.32.115 / 10.64.32.232 / 10.64.61.147 / 10.68.6.101 / 10.64.61.25 (J6P), 10.103.43.130 / 10.64.32.133 / 10.103.43.129 (J6H), 10.64.32.91 / 10.64.32.86 / 10.64.32.90 (J6M), 10.103.122.120 (S6P), or 'auto'",
     )
-    ap.add_argument("--chip", help="J6P or S6P")
+    ap.add_argument("--chip", help="J6P, J6H, J6M or S6P (J6M is 1 core: use --cores 0; J6H is 3 cores)")
     ap.add_argument("--freq-hz", type=int, default=None, help="explicit BPU clock in Hz (e.g. 1650000000 for boosted J6P)")
     ap.add_argument("--probe-live-freq", action="store_true", help="query live BPU devfreq from --board over SSH")
-    ap.add_argument("--cores", default="0,1", help="BPU cores to use, for example 0,1")
+    ap.add_argument("--cores", default=None, help="BPU cores to use (default: 0 for 1-core J6M, 0,1 for J6P/J6H/S6P)")
     ap.add_argument("--runner-dir", help="hbdk4 aarch64_unknown_linux_gnu/nash runtime dir")
     ap.add_argument("--perf-skill-dir", default="~/.claude/skills/bpu-hwperf-analyzer",
                     help="companion bpu-hwperf-analyzer skill directory")

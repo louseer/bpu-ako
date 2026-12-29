@@ -2,10 +2,10 @@
 """Top-level one-command orchestrator for `bpu-hwperf-analyzer`.
 
 Automatically chains:
-  1. Optional on-board execution (`board_bench.sh` across all 4 J6P/S6P boards + live devfreq)
+  1. Optional on-board execution (`board_bench.sh` across all 15 J6P/J6H/J6M/S6P boards + live devfreq)
   2. Optional `hbdk4-perf --enable-log` decoding of 1..N `hwperf*.bin` runs
   3. Layer-1 whole-chip & multi-core analysis (`parse_hwperf_inputs.py`, + `.bc` defined bytes)
-  4. Layer-2 B30 ACU 1:1 disassembly (`extract_mem_occupancy.py` on J6P & S6P; auto-degrades
+  4. Layer-2 B30 ACU 1:1 disassembly (`extract_mem_occupancy.py` on J6P, J6H, J6M & S6P; auto-degrades
      gracefully on MoE conditional sub-devices without aborting)
   5. Single-file All-in-One HTML generation (`build_unified_html.py`) + Playwright check
   6. Optional OE-bucket persistence & `hviz` static URL generation.
@@ -84,6 +84,7 @@ def analyze_one_variant(
     disas_bin: Optional[str] = None,
     active_experts: Optional[str] = None,
     sim_l2m_quotas: Optional[List[float]] = None,
+    unique_weight_mb: Optional[float] = None,
 ) -> Dict[str, Any]:
     os.makedirs(out_dir, exist_ok=True)
     if freq_hz is None and probe_live_freq and board:
@@ -183,7 +184,16 @@ def analyze_one_variant(
             degrade_reason = f"条件分支/MoE 动态指令非 1:1 对齐，已自动降级 L1 ({exc})"
             print(f"[{label}] [AUTO-DEGRADE -> L1] {degrade_reason}", file=sys.stderr)
 
-    mac_wf = mew.analyze_mac_waterfall(l1_payload, l2_payload)
+    eff_unique_wt_mb = (
+        unique_weight_mb
+        if unique_weight_mb is not None
+        else l1_payload.get("unique_weight_mb")
+    )
+    mac_wf = mew.analyze_mac_waterfall(
+        l1_payload,
+        l2_payload,
+        unique_weight_mb=float(eff_unique_wt_mb) if isinstance(eff_unique_wt_mb, (int, float)) else None,
+    )
     wf_out = os.path.join(out_dir, f"mac_waterfall_{label}.json")
     with open(wf_out, "w", encoding="utf-8") as fh:
         json.dump(mac_wf, fh, separators=(",", ":"), ensure_ascii=False)
@@ -235,6 +245,8 @@ def main() -> None:
     ap.add_argument("--active-experts", default=None, help="e.g. 8/256 for MoE decode")
     ap.add_argument("--sim-l2m-quotas", default=None,
                     help="Comma-separated L2M what-if quotas in MiB (default: 0,2,4,6,8,12,16,20,24 on J6P; 0,2,4,6,8,12 on S6P)")
+    ap.add_argument("--unique-weight-mb", type=float, default=None,
+                    help="Optional unique constant weight MiB in .bc for I16F weight-reread compiler-gap detection")
     ap.add_argument("--extra-bundle", action="append", default=[],
                     help="Additional bundle_<other>.json path(s) for multi-variant comparison")
     ap.add_argument("--title", default=None)
@@ -267,6 +279,7 @@ def main() -> None:
         disas_bin=args.disas_bin,
         active_experts=args.active_experts,
         sim_l2m_quotas=quotas,
+        unique_weight_mb=args.unique_weight_mb,
     )
 
     variants = [bundle]

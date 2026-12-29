@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Multi-board BPU pool probe, selector, lease coordinator, and hbdk-agent-opt exporter.
 
-Discovers all configured J6P / S6P boards via `chip_specs.parse_env_board_file()`
+Discovers all configured J6P / J6H / J6M / S6P boards via `chip_specs.parse_env_board_file()`
 (`~/.horizon/.env.board` + `~/.horizon/boards.json` + `~/.dsh/oe-skills/workspace/.horizon/`),
 probes live reachability / BPU idle status / ION carveout free / workdir & root disk free /
 NIC speed / live temperature / active board leases in parallel over passwordless SSH, and provides:
@@ -357,8 +357,11 @@ def probe_pool(
 def _default_board_priority(st: Dict[str, Any]) -> Tuple[int, int]:
     """Return (pool_rank, priority) where smaller is more preferred.
 
-    New Matrix B J6P boards (.229/.115/.232) carry priority 10/20/30 (pool_rank 0/1/2),
-    ahead of legacy-kernel boards (.101 priority 40, .147 priority 50) and shared boards (80).
+    Dedicated J6P boards follow `BOARD_POOL_NASH_P` order (.229 priority 10, .237 15, .129 25,
+    .115 20, .232 30), ahead of legacy-kernel boards (.101 priority 40, .147 priority 50) and shared
+    boards (80). Dedicated J6H boards follow `BOARD_POOL_NASH_H` order (.43.130/.32.133/.43.129
+    priorities 52/54/56). Dedicated J6M boards follow `BOARD_POOL_NASH_M` order (.91/.86/.90
+    priorities 60/65/70).
     """
     pool_rank = st.get("pool_rank")
     prio = st.get("priority")
@@ -415,8 +418,9 @@ def rank_and_select(
         # 5. Model-size split:
         #    - Large HBM (min_ion_gb > 2.0): highest free ION first (.115 16G -> .101 5.79G),
         #      then pool priority / NIC / disk.
-        #    - Regular HBM (<= 2.0): configured pool priority (newest Matrix B .229 -> .115 -> .232
+        #    - Regular HBM (<= 2.0): configured pool priority (.229 -> .237 -> .129 -> .115 -> .232
         #      ahead of legacy .101/.147), then NIC speed, disk, ION.
+        #    - J6H pool uses priorities 52/54/56 (.43.130 -> .32.133 -> .43.129), J6M 60/65/70.
         pref_rank = pref_order.get(st["board_ip"], pref_order.get(st["name"], 999))
         large_model = min_ion_gb > LARGE_ION_THRESHOLD_GB
         disk_tier = 0 if st["disk_free_gb"] >= AMPLE_DISK_GB else 1
@@ -454,7 +458,7 @@ def rank_and_select(
 def build_agent_opt_boards(
     boards: Sequence[Dict[str, Any]],
     *,
-    remote_runtime: str = "/data/track_b_board",
+    remote_runtime: Optional[str] = None,
     runs: int = 4,
     core_index: int = 0,
 ) -> List[Dict[str, Any]]:
@@ -462,21 +466,38 @@ def build_agent_opt_boards(
     entries: List[Dict[str, Any]] = []
     for idx, b in enumerate(boards):
         ip = b["board_ip"]
+        chip_key = str(b.get("chip_key") or "j6p").lower()
         wd = str(b.get("workdir") or "/tmp").rstrip("/")
         tmp_root = f"{wd}/hbdk_agent_opt_board" if wd != "/tmp" else "/tmp/hbdk_agent_opt_board"
-        entries.append(
-            {
-                "name": b.get("name") or f"{b['chip_key']}-{ip.split('.')[-1]}",
-                "host": ip,
-                "port": 22,
-                "user": b.get("ssh_user", "root"),
-                "role": "primary" if idx == 0 else "secondary",
-                "remote_runtime": remote_runtime,
-                "remote_tmp_root": tmp_root,
-                "core_index": core_index,
-                "runs": runs,
-            }
+        eff_runtime = (
+            remote_runtime
+            if remote_runtime is not None
+            else (
+                f"{wd}/track_b_board"
+                if chip_key in ("j6m", "j6h") and wd != "/tmp"
+                else "/data/track_b_board"
+            )
         )
+        entry: Dict[str, Any] = {
+            "name": b.get("name") or f"{chip_key}-{ip.split('.')[-1]}",
+            "host": ip,
+            "port": 22,
+            "user": b.get("ssh_user", "root"),
+            "role": "primary" if idx == 0 else "secondary",
+            "remote_runtime": eff_runtime,
+            "remote_tmp_root": tmp_root,
+            "core_index": core_index,
+            "runs": runs,
+        }
+        if chip_key in ("j6m", "j6h"):
+            entry["chip"] = chip_key
+            entry["max_cores"] = int(
+                chip_specs.BASE_CHIP_SPECS.get(chip_key, {}).get("num_cores", 1)
+            )
+            entry["ion_carveout_gb"] = float(
+                b.get("ion_carveout_gb", 1.62 if chip_key == "j6m" else 2.0)
+            )
+        entries.append(entry)
     return entries
 
 
@@ -522,6 +543,13 @@ def _format_yaml_boards(entries: Sequence[Dict[str, Any]]) -> str:
         lines.append(f"    port: {e['port']}")
         lines.append(f"    user: {e['user']}")
         lines.append(f"    role: {e['role']}")
+        if "chip" in e:
+            lines.append(f"    chip: {e['chip']}")
+        if "max_cores" in e:
+            lines.append(f"    max_cores: {e['max_cores']}")
+        if "ion_carveout_gb" in e:
+            # BoardTarget schema field name is `ion_gb`
+            lines.append(f"    ion_gb: {e['ion_carveout_gb']}")
         lines.append(f"    remote_runtime: {e['remote_runtime']}")
         lines.append(f"    remote_tmp_root: {e['remote_tmp_root']}")
         lines.append(f"    core_index: {e['core_index']}")
@@ -534,14 +562,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_st = sub.add_parser("status", help="Probe and print live status of all configured boards")
-    p_st.add_argument("--chip", default=None, help="Filter by chip: j6p / s6p (default: all)")
+    p_st.add_argument("--chip", default=None, help="Filter by chip: j6p / j6h / j6m / s6p (default: all)")
     p_st.add_argument("--env-path", default="~/.horizon/.env.board")
     p_st.add_argument("--timeout", type=int, default=DEFAULT_SSH_TIMEOUT_S)
     p_st.add_argument("--lease-dir", default=LOCAL_LEASE_DIR)
     p_st.add_argument("--json", action="store_true", help="Emit JSON instead of table")
 
     p_pk = sub.add_parser("pick", help="Select optimal idle board(s) matching constraints")
-    p_pk.add_argument("--chip", default="j6p", help="Target chip (default: j6p)")
+    p_pk.add_argument("--chip", default="j6p", help="Target chip: j6p / j6h / j6m / s6p (default: j6p)")
     p_pk.add_argument("--count", type=int, default=1, help="Number of boards to pick")
     p_pk.add_argument("--min-ion-gb", type=float, default=0.0, help="Required free ION carveout in GiB")
     p_pk.add_argument("--min-disk-gb", type=float, default=1.0, help="Required free workdir disk in GiB")
@@ -565,12 +593,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_rel.add_argument("--lease-dir", default=LOCAL_LEASE_DIR)
 
     p_ex = sub.add_parser("export-agent-opt", help="Export boards YAML/JSON for hbdk-agent-opt")
-    p_ex.add_argument("--chip", default="j6p", help="Target chip (default: j6p)")
+    p_ex.add_argument("--chip", default="j6p", help="Target chip: j6p / j6h / j6m / s6p (default: j6p)")
     p_ex.add_argument("--only-healthy", action="store_true", help="Live-probe and include only reachable healthy boards")
     p_ex.add_argument("--no-shared", action="store_true", help="Exclude shared (120s guard) boards")
     p_ex.add_argument("--min-ion-gb", type=float, default=0.0)
     p_ex.add_argument("--min-root-gb", type=float, default=DEFAULT_MIN_ROOT_GB)
-    p_ex.add_argument("--remote-runtime", default="/data/track_b_board")
+    p_ex.add_argument("--remote-runtime", default=None)
     p_ex.add_argument("--runs", type=int, default=4)
     p_ex.add_argument("--core-index", type=int, default=0)
     p_ex.add_argument("--env-path", default="~/.horizon/.env.board")

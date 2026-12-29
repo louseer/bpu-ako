@@ -472,7 +472,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     ① <b>账本一（定义字节有效带宽）</b>：从编译前部署 <code>.bc</code> 提取最小必需张量字节并对多核 <code>repeat/split/onlycore</code> 去重；
     ② <b>账本二（DDR 五分类流量与 Spill）</b>：依据 <code>hbrt4-disas --internal</code> GPR 映射表将每条 Load/Store 精确归入 <code>Weight/Const</code>、<code>Temp Activation (Spill)</code>、<code>ModelInput/Output</code> 与 <code>L2M</code>，与 <code>hbdk4-perf</code> 官方计数器 0 字节误差对齐；
     ③ <b>账本三（1μs L1M/L2M 精确活区）</b>：按 B30 64-bit ACU 指令槽位与板端 <code>hwperf</code> 硬件时间戳逐条 1:1 追踪代际生命周期（支持一键切换 VPU/SPU 层包络上界、严格下界与纯 ACU 基线）；
-    ④ <b>账本四（动态频率双分母 TOPS）</b>：读取板端 <code>devfreq</code> 实际频率线性换算理论代价模型峰值与微基准实测上限（原生同构支持 J6P、提频版 J6P 与 S6P）；
+    ④ <b>账本四（动态频率双分母 TOPS）</b>：读取板端 <code>devfreq</code> 实际频率线性换算理论代价模型峰值与微基准实测上限（原生同构支持 J6P、提频版 J6P、J6H、J6M 与 S6P）；
     ⑤ <b>VPU &amp; VAE 矢量有效算力反汇编</b>：无需 <code>debug_info</code>，直接解码 HBM 内嵌 <code>.horizon.vpu_elf</code>（64-bit VPU ISA / 循环行程 / <code>CB0</code> 标量）与 <code>.horizon.acu_elf</code>（<code>Ipb32Vpu</code> / <code>Apb32Iaid</code> / <code>VAE</code> 触发链），与板端 <code>.core_0.log</code> <code>Vpu0/Vpu1</code> 硬件时间戳 1:1 对齐还原微秒级 GOPS 曲线与 Kernel 算术强度。
   </footer>
 </div>
@@ -605,12 +605,19 @@ function setL2mQuotaMode(modeKey) {
 function renderL2mWhatIfControls() {
   const v = curVar();
   const wi = v.l2_whatif;
+  const cs = v.chip_spec || {};
+  const noPhysL2m = (cs.whole_chip_l2m_mb !== undefined && cs.whole_chip_l2m_mb <= 0) || (wi && wi.supported === false);
   const sel = document.getElementById("l2mQuotaSel");
   const strip = document.getElementById("l2mWhatIfStrip");
   if (!sel || !strip) return;
-  if (!v.has_l2 || !wi || !wi.quota_keys || !wi.quota_keys.length) {
+  if (!v.has_l2 || noPhysL2m || !wi || !wi.quota_keys || !wi.quota_keys.length) {
     sel.style.display = "none";
-    strip.style.display = "none";
+    if (v.has_l2 && noPhysL2m) {
+      strip.style.display = "flex";
+      strip.innerHTML = `<span class="wi-lbl">L2M 容量推演:</span><span class="wi-meta">物理无 L2M (${cs.bpu_arch || "B30GA"})</span>`;
+    } else {
+      strip.style.display = "none";
+    }
     state.l2mQuotaMode = "actual";
     return;
   }
@@ -900,8 +907,10 @@ function renderTopAndKpis() {
 
   const gov = cs.governor ? ` · ${cs.governor}` : "";
   const instInfo = l2s ? ` · ${Number(l2s.n_acu_insts || 0).toLocaleString()} insts` : "";
+  const hasPhysL2m = !(cs.whole_chip_l2m_mb !== undefined && cs.whole_chip_l2m_mb <= 0);
+  const l2mBadgeTxt = hasPhysL2m ? `总L2M ${fmt(cs.whole_chip_l2m_mb, 0)}M` : `物理无 L2M (${cs.bpu_arch || "B30GA"})`;
   document.getElementById("chipBadge").textContent =
-    `${cs.name || "BPU"} · ${fmt(cs.freq_ghz, 2)} GHz${gov} · 总L2M ${fmt(cs.whole_chip_l2m_mb, 0)}M · DDR峰值 ${fmt(cs.ddr_peak_gbps, 0)} GB/s${instInfo}`;
+    `${cs.name || "BPU"} · ${fmt(cs.freq_ghz, 2)} GHz${gov} · ${l2mBadgeTxt} · DDR峰值 ${fmt(cs.ddr_peak_gbps, 0)} GB/s${instInfo}`;
 
   const sb = document.getElementById("statusBadge");
   if (v.has_l2) {
@@ -947,7 +956,9 @@ function renderTopAndKpis() {
       : "";
     document.getElementById("rangeSummary").innerHTML =
       `L1M 均 <b>${fmt(l1Avg)} MiB (${fmt(l1Avg/l1Cap*100,1)}%)</b> / 峰 ${fmt(l1Pk)} MiB &nbsp;|&nbsp; ` +
-      `L2M [${l2Tag}] 均 <b>${fmt(l2Avg)} MiB (${l2Cap>0?fmt(l2Avg/l2Cap*100,1)+'%':'-'})</b> / 峰 ${fmt(l2Pk)} MiB &nbsp;|&nbsp; ` +
+      (hasPhysL2m
+        ? `L2M [${l2Tag}] 均 <b>${fmt(l2Avg)} MiB (${l2Cap>0?fmt(l2Avg/l2Cap*100,1)+'%':'-'})</b> / 峰 ${fmt(l2Pk)} MiB &nbsp;|&nbsp; `
+        : `L2M <b>物理无 L2M (${cs.bpu_arch || "B30GA"})</b> &nbsp;|&nbsp; `) +
       `激活 Spill 写 <b style="color:#dc2626">${fmt(sAct, 2)} MiB</b> / 重读 <b>${fmt(lAct, 2)} MiB</b>` + vpuTagSummary;
 
     const effBwFull = v.defined_bytes_mb ? (v.defined_bytes_mb * 1048.576 / Math.max(v.latency_us, 0.001)) : null;
@@ -977,7 +988,7 @@ function renderTopAndKpis() {
     const cards = [
       {cls: "", lbl: full ? "端到端中位数延迟 (5 runs)" : "当前视窗/选区跨度", val: full ? `${fmt(v.latency_ms, 3)} ms` : fmtTimeSpan(m.durUs), sub: full ? `${fmt(1000.0/Math.max(1e-3,v.latency_ms), 2)} FPS · 极差噪声 ${fmt(v.noise_us, 1)} μs · ${v.n_cores} 核` : `[${fmtMs(rt0)} ~ ${fmtMs(rt1)}] · 占整网 ${fmt(m.durUs/v.latency_us*100,1)}%`},
       {cls: "hi-blue", lbl: `L1M Occupancy (${l1Cap} MiB/核)`, val: `${fmt(l1Avg)} MiB (${fmt(l1Avg/l1Cap*100, 1)}%)`, sub: `峰值 ${fmt(l1Pk)} MiB (${fmt(l1Pk/l1Cap*100, 1)}%)` + (full && l2s.vpu_l1m_ext_events ? ` · 纯ACU峰 ${l2s.l1m_peak_mb_acu}M` : "")},
-      {cls: "hi-amber", lbl: `L2M Occupancy (${effL2.isSim ? "推算 " + l2Cap + " MiB" : "配额 " + l2Cap + " MiB"})`, val: l2Cap > 0 ? `${fmt(l2Avg)} MiB (${fmt(l2Avg/l2Cap*100, 1)}%)` : (effL2.isSim ? "0 MiB (全 DDR)" : "未启用 L2M"), sub: l2Cap > 0 ? (`峰值 ${fmt(l2Pk)} MiB` + l2SubExtra) : `整芯片总 L2M ${fmt(cs.whole_chip_l2m_mb,0)}M` + (effL2.isSim ? " · 全部 Heap 落 DDR" : "")},
+      {cls: "hi-amber", lbl: hasPhysL2m ? `L2M Occupancy (${effL2.isSim ? "推算 " + l2Cap + " MiB" : "配额 " + l2Cap + " MiB"})` : `L2M Occupancy`, val: hasPhysL2m ? (l2Cap > 0 ? `${fmt(l2Avg)} MiB (${fmt(l2Avg/l2Cap*100, 1)}%)` : (effL2.isSim ? "0 MiB (全 DDR)" : "未启用 L2M")) : `物理无 L2M (${cs.bpu_arch || "B30GA"})`, sub: hasPhysL2m ? (l2Cap > 0 ? (`峰值 ${fmt(l2Pk)} MiB` + l2SubExtra) : `整芯片总 L2M ${fmt(cs.whole_chip_l2m_mb,0)}M` + (effL2.isSim ? " · 全部 Heap 落 DDR" : "")) : "全部激活/权重经 DDR 访存"},
       {cls: "hi-red", lbl: effL2.isSim ? `推算 DDR 激活溢出 (@${l2Cap}M)` : "DDR 激活溢出 (Temp Spill)", val: `写 ${fmt(sAct, 1)} · 读 ${fmt(lAct, 1)} M`, sub: `权重读 ${fmt(wtMb, 1)} MiB · 区间 DDR 共 ${fmt(ddrTot, 1)} MiB`, vcls: sAct > 0.1 ? "kpi-spill" : ""},
       {cls: "", lbl: effL2.isSim ? `推算 DDR 带宽 (@${l2Cap}M)` : "定义有效带宽 vs 实测带宽", val: (full && !effL2.isSim && effBwFull !== null) ? `${fmt(effBwFull, 1)} / ${fmt(measBw, 1)} GB/s` : `${fmt(measBw, 1)} GB/s (${effL2.isSim ? "推算" : "实测"})`, sub: (full && v.defined_bytes_mb) ? `定义 ${fmt(v.defined_bytes_mb, 1)}M · 流量放大比 ${fmt(ddrTot/v.defined_bytes_mb, 2)}×` : `区间平均带宽 (峰值 ${cs.ddr_peak_gbps} GB/s)`},
       {cls: "hi-green", lbl: (full && hasIdealMac) ? "有效算力 & 三档 MAC 利用率" : "有效算力 & 计算单元忙碌", val: kpiTopsVal, sub: kpiTopsSub},
@@ -994,7 +1005,7 @@ function renderTopAndKpis() {
       {lbl: "端到端中位数延迟", val: `${fmt(v.latency_ms, 3)} ms`, sub: `${v.n_cores} 核 · 噪声 ${fmt(v.noise_us, 1)} μs`},
       {lbl: "有效带宽 vs 实测带宽", val: effBw !== null ? `${fmt(effBw, 1)} / ${fmt(measBw, 1)} GB/s` : `${fmt(measBw, 1)} GB/s`, sub: v.defined_bytes_mb ? `定义 ${fmt(v.defined_bytes_mb,1)}M / 实测 ${fmt(v.ddr_measured_total_mb,1)}M` : `实测 ${fmt(v.ddr_measured_total_mb,1)}M`},
       {lbl: "L1M 活区水位", val: "— (L1 模式)", sub: v.degrade_reason || "无 .core_0.log"},
-      {lbl: "L2M 活区水位", val: "— (L1 模式)", sub: `整芯片上限 ${fmt(cs.whole_chip_l2m_mb,0)} MiB`},
+      {lbl: "L2M 活区水位", val: hasPhysL2m ? "— (L1 模式)" : `物理无 L2M (${cs.bpu_arch || "B30GA"})`, sub: hasPhysL2m ? `整芯片上限 ${fmt(cs.whole_chip_l2m_mb,0)} MiB` : "全部激活/权重经 DDR 访存"},
       {lbl: "当前视窗跨度", val: fmtTimeSpan(m.durUs), sub: `${fmtMs(rt0)} ~ ${fmtMs(rt1)}`},
       {lbl: "整芯片有效算力 & MAC 利用率", val: v.whole_tops_a ? `${fmt(v.whole_tops_a, 2)} T${mwL1 && mwL1.ideal_mac_us > 0 ? " · MAC " + fmt(mwL1.effective_mac_util_pct, 1) + "%" : ""}` : "—", sub: `单核峰值 ${taeDen.cost_model_peak} / ${taeDen.measured_limit} TOPS`},
     ];
@@ -1443,11 +1454,12 @@ function drawCurves() {
 
   notice.style.display = "none";
   cardOcc.style.display = "block";
-  cardL2m.style.display = "block";
-  cardTops.style.display = "block";
-
   const c = v.l2_curves, s = v.l2_summary, b = v.l2_bin_us, nB = v.l2_n_bins;
   const cs = v.chip_spec || {};
+  const hasPhysL2m = !(cs.whole_chip_l2m_mb !== undefined && cs.whole_chip_l2m_mb <= 0);
+  cardL2m.style.display = hasPhysL2m ? "block" : "none";
+  cardTops.style.display = "block";
+
   const taeDen = (cs.tae_denom && cs.tae_denom.int8) ? cs.tae_denom.int8 : {cost_model_peak: 49.2, measured_limit: 47.4};
   const i0 = Math.max(0, Math.floor(state.viewT0 / b) - 1);
   const i1 = Math.min(nB - 1, Math.ceil(state.viewT1 / b) + 1);
@@ -1455,14 +1467,16 @@ function drawCurves() {
 
   const l1Cap = s.l1m_cap_mb || 8.0;
   const effL2 = getEffectiveL2mState(v);
-  const l2Cap = effL2.capMb || 0.0;
+  const l2Cap = hasPhysL2m ? (effL2.capMb || 0.0) : 0.0;
   const compiledL2Cap = effL2.compiledCapMb || 0.0;
   const yMaxOcc = Math.max(l1Cap, l2Cap, effL2.isSim ? compiledL2Cap : 0.0, 8.0);
   const occTicks = yMaxOcc <= 12 ? Math.round(yMaxOcc / 2) : 6;
   const l1Arr = getL1mArrays(c);
-  document.getElementById("titleOcc").textContent = effL2.isSim
-    ? `1. L1M (${l1Cap} MiB/核) & L2M [离线推算 ${l2Cap} MiB vs 实测 ${compiledL2Cap} MiB] 活区占用率 (bin=${b}μs)`
-    : `1. L1M (${l1Cap} MiB/核) & L2M (配额 ${l2Cap} MiB / 整芯片 ${cs.whole_chip_l2m_mb} MiB) 活区占用率 (bin=${b}μs)`;
+  document.getElementById("titleOcc").textContent = !hasPhysL2m
+    ? `1. L1M (${l1Cap} MiB/核) 活区占用率（物理无 L2M (${cs.bpu_arch || "B30GA"})）(bin=${b}μs)`
+    : (effL2.isSim
+      ? `1. L1M (${l1Cap} MiB/核) & L2M [离线推算 ${l2Cap} MiB vs 实测 ${compiledL2Cap} MiB] 活区占用率 (bin=${b}μs)`
+      : `1. L1M (${l1Cap} MiB/核) & L2M (配额 ${l2Cap} MiB / 整芯片 ${cs.whole_chip_l2m_mb} MiB) 活区占用率 (bin=${b}μs)`);
 
   const strokeSeries = (ctx, arr, yOf, col, lw) => {
     if (!arr) return;
@@ -1630,7 +1644,7 @@ function drawCurves() {
   });
 
   // Curve 4: Strictly Single-Y-Axis Compute / Utilization Switcher (#compChartMode)
-  const vpuDen = cs.vpu_denom || { fp32_alu_gops: 341.3, fp16_alu_gops: 682.5, fp16_fma_gops: 1365.0 };
+  const vpuDen = cs.vpu_denom || { fp32_alu_gops: 170.6, fp16_alu_gops: 341.2, fp16_fma_gops: 682.5 };
   const vpuFreqGhz = cs.vpu_freq_ghz || 1.333;
   const modeSel = document.getElementById("compChartMode");
   if (modeSel && modeSel.value !== state.compChartMode) modeSel.value = state.compChartMode;
@@ -1859,7 +1873,7 @@ function renderStatsAndTable() {
     vpuWrap.style.display = "block";
     const ls = v.l2_summary;
     const cs = v.chip_spec || {};
-    const vden = cs.vpu_denom || { fp32_alu_gops: 341.3, fp16_alu_gops: 682.5, fp16_fma_gops: 1365.0 };
+    const vden = cs.vpu_denom || { fp32_alu_gops: 170.6, fp16_alu_gops: 341.2, fp16_fma_gops: 682.5 };
     const vghz = cs.vpu_freq_ghz || 1.333;
     const alignBadge = ls.vpu_align_ok
       ? `<span class="wi-badge-pass">ACU Ipb32Vpu ↔ hwperf Vpu0/Vpu1 1:1 精确对齐 (${ls.vpu_launches} launches)</span>`
@@ -1905,7 +1919,12 @@ function renderStatsAndTable() {
   // Offline L2M What-If Capacity Sweep Comparison Table (clickable to switch curves)
   const wiWrap = document.getElementById("l2mWhatIfWrap");
   const wi = v.l2_whatif;
-  if (wiWrap && wi && wi.sweep_summary && wi.sweep_summary.length) {
+  const csWi = v.chip_spec || {};
+  const noPhysL2mWi = (csWi.whole_chip_l2m_mb !== undefined && csWi.whole_chip_l2m_mb <= 0) || (wi && wi.supported === false);
+  if (wiWrap && noPhysL2mWi) {
+    wiWrap.style.display = "block";
+    wiWrap.innerHTML = `<div class="whatif-panel"><div class="wp-hdr"><span>物理无 L2M (${csWi.bpu_arch || "B30GA"})</span><span style="font-weight:500;font-size:10.5px">跳过 L2M What-If 容量推演</span></div></div>`;
+  } else if (wiWrap && wi && wi.sweep_summary && wi.sweep_summary.length) {
     wiWrap.style.display = "block";
     const vc = wi.validation_at_compiled;
     const occValTxt = (vc && vc.occ_mae_mb !== undefined)

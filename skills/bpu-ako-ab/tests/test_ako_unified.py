@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit and integration tests for unified bpu-ako-ab (7 boards, dynamic clock, qat_bc + pytorch)."""
+"""Unit and integration tests for unified bpu-ako-ab (15 boards, dynamic clock, qat_bc + pytorch)."""
 import json
 import os
 import subprocess
@@ -24,16 +24,50 @@ class TestAkoUnifiedBackends(unittest.TestCase):
 
         for ip, expected_chip in (
             ("10.64.32.229", "J6P"),
+            ("10.64.32.237", "J6P"),
+            ("10.103.122.129", "J6P"),
             ("10.64.32.115", "J6P"),
             ("10.64.32.232", "J6P"),
             ("10.64.61.147", "J6P"),
             ("10.68.6.101", "J6P"),
             ("10.64.61.25", "J6P"),
+            ("10.103.43.130", "J6H"),
+            ("10.64.32.133", "J6H"),
+            ("10.103.43.129", "J6H"),
+            ("10.64.32.91", "J6M"),
+            ("10.64.32.86", "J6M"),
+            ("10.64.32.90", "J6M"),
             ("10.103.122.120", "S6P"),
         ):
             info = iw.resolve_board_and_clock(ip, expected_chip)
             self.assertEqual(info["chip"], expected_chip)
             self.assertEqual(info["board_ip"], ip)
+
+        j6m = iw.resolve_board_and_clock("10.64.32.91", "J6M")
+        self.assertEqual(j6m["march_perf"], "nash-m")
+        self.assertEqual(j6m["march_compile"], "nash_m")
+        self.assertAlmostEqual(j6m["clock_ghz"], 1.5)
+        self.assertAlmostEqual(j6m["ddr_peak_gbps"], 76.8)
+        self.assertAlmostEqual(j6m["whole_chip_l2m_mb"], 0.0)
+        # 3 TAE * 4096 MAC * 2 ops * 1.5 GHz = 36.9 TOPS; INT16 half = 18.4
+        self.assertAlmostEqual(j6m["int8_tops"], 36.9, places=1)
+        self.assertAlmostEqual(j6m["int16_tops"], 18.4, places=1)
+
+        j6h = iw.resolve_board_and_clock("10.103.43.130", "J6H")
+        self.assertEqual(j6h["march_perf"], "nash-h")
+        self.assertEqual(j6h["march_compile"], "nash_h")
+        self.assertAlmostEqual(j6h["clock_ghz"], 1.5)
+        self.assertAlmostEqual(j6h["ddr_peak_gbps"], 204.0)
+        self.assertAlmostEqual(j6h["whole_chip_l2m_mb"], 24.0)
+        self.assertEqual(j6h["num_cores"], 3)
+        self.assertAlmostEqual(j6h["l1m_per_core_mb"], 8.0)
+        self.assertEqual(j6h["aae_engines_per_core"], 6)
+        self.assertEqual(j6h["vae_engines_per_core"], 5)
+        self.assertEqual(j6h["internal_march"], "b30h")
+        self.assertEqual(j6h["bpu_arch"], "B30PA")
+        # 4 TAE * 4096 MAC * 2 ops * 1.5 GHz = 49.2 TOPS; INT16 half = 24.6
+        self.assertAlmostEqual(j6h["int8_tops"], 49.2, places=1)
+        self.assertAlmostEqual(j6h["int16_tops"], 24.6, places=1)
 
         # Boosted J6P @ 1.65 GHz -> 54.1 TOPS per core
         boost = iw.resolve_board_and_clock("10.64.61.147", "J6P", freq_hz=1_650_000_000)

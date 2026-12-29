@@ -275,7 +275,7 @@ class TestDistillerAndTrackB(unittest.TestCase):
                 march="nash-starry-p",
                 source_mlir_text=raw_mlir,
             )
-            self.assertEqual(lit["mbpu"], "b30g")
+            self.assertEqual(lit["mbpu"], "b30gua")
             txt = open(lit_out, encoding="utf-8").read()
             self.assertIn("// RUN: hbdk-opt %s --hbdk-fold-ddr-compose-subview | FileCheck %s", txt)
             self.assertIn("dense<1>", txt)

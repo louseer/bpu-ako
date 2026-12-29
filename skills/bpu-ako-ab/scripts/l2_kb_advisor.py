@@ -37,8 +37,11 @@ import compiler_presets as _presets
 import kb_config as _kb_config
 
 PLATFORM_ALIASES = {
-    "j6p": "j6p", "b30p": "j6p", "b30": "j6p", "nash-p": "j6p", "nash_p": "j6p",
-    "s6p": "s6p", "b30g": "s6p", "b30gua": "s6p", "nash-starry-p": "s6p", "nash_starry_p": "s6p",
+    "j6p": "j6p", "b30p": "j6p", "b30pa": "j6p", "b30": "j6p", "nash-p": "j6p", "nash_p": "j6p", "bpu_march_bpu30p": "j6p",
+    "j6h": "j6h", "b30h": "j6h", "nash-h": "j6h", "nash_h": "j6h", "bpu_march_bpu30h": "j6h",
+    "j6m": "j6m", "b30g2": "j6m", "b30ga": "j6m", "nash-m": "j6m", "nash_m": "j6m", "bpu_march_bpu30g2": "j6m",
+    "j6e": "j6e", "b30g": "j6e", "nash-e": "j6e", "nash_e": "j6e", "bpu_march_bpu30g": "j6e",
+    "s6p": "s6p", "b30gua": "s6p", "starry-p": "s6p", "nash-starry-p": "s6p", "nash_starry_p": "s6p", "bpu_march_bpu30gua": "s6p",
     "any": "any", "all": "any",
 }
 
@@ -83,6 +86,15 @@ OPP_TYPE_KEYWORDS: Dict[str, Tuple[str, ...]] = {
 EVIDENCE_BONUS = {"A": 4.0, "B": 3.0, "C": 2.0, "D": 1.0}
 
 
+# B30PA micro-architecture inheritance: J6H (`nash-h` / `b30h`, 3 cores) shares identical
+# per-core TAE/VAE/AAE/TRANS/VPU/L1M(8 MiB)/L2M(24 MiB)/DDR(204 GB/s) hardware with J6P
+# (`nash-p` / `b30p`, 4 cores), so J6H inherits J6P cards & executable negative guardrails
+# unless a card explicitly declares `four_core_only: True`.
+_PLATFORM_INHERITANCE: Dict[str, Tuple[str, ...]] = {
+    "j6h": ("j6h", "j6p"),
+}
+
+
 def _canon_platform(val: Optional[str]) -> str:
     if not val:
         return "j6p"
@@ -94,13 +106,18 @@ def _platform_ok(card: Mapping[str, Any], target_platform: Optional[str]) -> boo
     if not target_platform or str(target_platform).lower() in ("any", "all"):
         return True
     t = _canon_platform(target_platform)
+    if t == "j6h" and bool(card.get("four_core_only")):
+        return False
     plats = card.get("platforms") or card.get("platform_scope") or []
     if isinstance(plats, str):
         plats = [plats]
     if not plats:
         return True
     norm = {_canon_platform(str(p)) for p in plats}
-    return "any" in norm or t in norm
+    if "any" in norm:
+        return True
+    accepted = _PLATFORM_INHERITANCE.get(t, (t,))
+    return any(p in norm for p in accepted)
 
 
 def load_l2_kb_index(kb_dir: Optional[str] = None) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:

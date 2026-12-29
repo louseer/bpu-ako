@@ -530,6 +530,114 @@ class TestAuditFixesCriticalAndHigh(unittest.TestCase):
                 self.assertEqual(len(st2.list_ablations()), 1)
                 self.assertEqual(len(st2.list_l2_drafts()), 1)
 
+    def test_pv_dt_r2_audit_fixes_soft_mutex_waterfall_and_probe_cache(self) -> None:
+        # 1. Soft mutex `mutex_i16f_weight_reuse_vs_ffn_split_k` MUST NOT silently strip
+        #    `HBDK_I16F_FFN_SPLIT_K_SIZE` from an inherited/explicit champion stack by default,
+        #    while `enforce_soft_mutexes=True` (cold-start presets) still drops it cleanly.
+        champ_env = {
+            "HBDK_I16F_CONV_WEIGHT_REUSE": "1",
+            "HBDK_I16F_FFN_SPLIT_K_SIZE": "2048",
+        }
+        kept, warn_notes = cp.resolve_pairwise_env_mutexes(champ_env, core_num=1)
+        self.assertEqual(kept["HBDK_I16F_FFN_SPLIT_K_SIZE"], "2048")
+        self.assertEqual(kept["HBDK_I16F_CONV_WEIGHT_REUSE"], "1")
+        self.assertTrue(
+            any(n["rule"] == "mutex_i16f_weight_reuse_vs_ffn_split_k" and n["dropped"] is None for n in warn_notes)
+        )
+        dropped, drop_notes = cp.resolve_pairwise_env_mutexes(champ_env, core_num=1, enforce_soft_mutexes=True)
+        self.assertNotIn("HBDK_I16F_FFN_SPLIT_K_SIZE", dropped)
+        self.assertTrue(
+            any(
+                n["rule"] == "mutex_i16f_weight_reuse_vs_ffn_split_k"
+                and n["dropped"] == "HBDK_I16F_FFN_SPLIT_K_SIZE"
+                for n in drop_notes
+            )
+        )
+
+        # 2. `probe_supported_compiler_envs` MUST honor `HBDK4_COMPILER_PKG_DIR` and invalidate
+        #    stale cache when `pkg_dir` changes (e.g. stock venv -> internal `pylib_fb7d`).
+        with tempfile.TemporaryDirectory() as td:
+            pkg_a = os.path.join(td, "pkg_a")
+            pkg_b = os.path.join(td, "pkg_b")
+            os.makedirs(pkg_a)
+            os.makedirs(pkg_b)
+            with open(os.path.join(pkg_a, "liba.so"), "wb") as fh:
+                fh.write(b"HBDK_ENV_ONLY_IN_A\x00")
+            with open(os.path.join(pkg_b, "libb.so"), "wb") as fh:
+                fh.write(b"HBDK_ENV_ONLY_IN_B\x00MIX_SOFTMAX_DETECT\x00")
+            cache_p = os.path.join(td, "probe.json")
+            res_a = cp.probe_supported_compiler_envs(pkg_a, cache_json=cache_p)
+            self.assertIn("HBDK_ENV_ONLY_IN_A", res_a["supported_envs"])
+            prev_env = os.environ.get("HBDK4_COMPILER_PKG_DIR")
+            try:
+                os.environ["HBDK4_COMPILER_PKG_DIR"] = pkg_b
+                res_b = cp.probe_supported_compiler_envs(cache_json=cache_p)
+            finally:
+                if prev_env is None:
+                    os.environ.pop("HBDK4_COMPILER_PKG_DIR", None)
+                else:
+                    os.environ["HBDK4_COMPILER_PKG_DIR"] = prev_env
+            self.assertIn("HBDK_ENV_ONLY_IN_B", res_b["supported_envs"])
+            self.assertIn("MIX_SOFTMAX_DETECT", res_b["supported_envs"])
+            self.assertNotIn("HBDK_ENV_ONLY_IN_A", res_b["supported_envs"])
+
+        # 3. `mac_efficiency_waterfall` MUST recognize `int16x8` / `int16x16` L1 segment dtypes
+        #    and prefer high-resolution L2 ACU events over coarsened L1 UI bars (`n > 1`) on 1-core!
+        self.assertEqual(mew._normalize_dtype_tier("int16x8"), "i16f")
+        self.assertEqual(mew._normalize_dtype_tier("int16x16"), "i16fw")
+        l1_coarsened = {
+            "chip_spec": {"chip_key": "j6p", "freq_hz": 1_500_000_000},
+            "n_cores": 1,
+            "latency_us": 1000.0,
+            "units": ["TAE", "VPU"],
+            "seg_order": ["ate_i16f", "fusion_i16fw"],
+            "segments": [
+                {
+                    "seg": "ate_i16f",
+                    "seg_idx": 0,
+                    "tae_dtype": "int16x8",
+                    "start": 0.0,
+                    "end": 1000.0,
+                    "busy_total": [800.0],
+                    "unit_busy_total": [{"TAE": 500.0, "VPU": 300.0}],
+                    "ops_core": [24.576 * 1e6 * 200.0],
+                    "ops_wholechip": 24.576 * 1e6 * 200.0,
+                },
+                {
+                    "seg": "fusion_i16fw",
+                    "seg_idx": 1,
+                    "tae_dtype": "int16x16",
+                    "start": 0.0,
+                    "end": 1000.0,
+                    "busy_total": [200.0],
+                    "unit_busy_total": [{"TAE": 100.0, "VPU": 0.0}],
+                    "ops_core": [12.288 * 1e6 * 50.0],
+                    "ops_wholechip": 12.288 * 1e6 * 50.0,
+                },
+            ],
+            # Coarsened L1 UI bar bridges a 400us gap (`n=50`) -> fake 900us TAE!
+            "events": [
+                {"core": 0, "unit": 0, "seg": 0, "start": 0.0, "end": 900.0, "n": 50, "op": "conv2d"},
+            ],
+        }
+        l2_exact = {
+            "units": ["TAE", "VPU"],
+            "summary": {"latency_us": 1000.0, "ddr_ld_wt_mb": 100.0, "ddr_ld_act_mb": 0.0, "ddr_ld_total_mb": 100.0},
+            "events": [
+                [0, 0, 0.0, 500.0, 1],
+                [1, 0, 500.0, 900.0, 1],
+            ],
+        }
+        wf = mew.analyze_mac_waterfall(l1_coarsened, l2_exact)
+        wc = wf["whole_chip"]
+        self.assertEqual(wc["timeline_source"], "l2_acu")
+        self.assertAlmostEqual(wc["tae_busy_us"], 500.0, places=3)
+        self.assertAlmostEqual(wc["exposed_breakdown_us"]["VPU"], 400.0, places=3)
+        self.assertAlmostEqual(wc["ideal_mac_us"], 250.0, places=3)
+        hs_dtypes = {h["seg"]: h["tae_dtype"] for h in wf["top_hotspots"]}
+        self.assertEqual(hs_dtypes["ate_i16f"], "i16f")
+        self.assertEqual(hs_dtypes["fusion_i16fw"], "i16fw")
+
 
 if __name__ == "__main__":
     unittest.main()

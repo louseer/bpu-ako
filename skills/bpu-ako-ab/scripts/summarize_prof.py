@@ -61,6 +61,33 @@ UNIT_ALIASES = {
 
 AAE_SUB_RE = re.compile(r"^AAE([0-5])$", re.IGNORECASE)
 
+_J6M_CHIP_KEYS = frozenset({"j6m", "nash-m", "nash_m", "b30g2", "b30ga", "bpu_march_bpu30g2"})
+
+
+def _resolve_aae_engine_count(chip_or_march="", summary_doc=None):
+    """Resolve per-core AAE engine count (J6M=3, J6P/S6P=6) with safe fallback."""
+    sdoc = summary_doc if isinstance(summary_doc, dict) else {}
+    if sdoc.get("aae_engines_per_core") is not None:
+        return max(1, int(sdoc["aae_engines_per_core"]))
+    raw = str(chip_or_march or sdoc.get("chip_key") or sdoc.get("chip") or sdoc.get("march") or "").strip().lower()
+    if raw:
+        hwperf_dir = os.path.abspath(
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "bpu-hwperf-analyzer", "scripts")
+        )
+        if os.path.isdir(hwperf_dir) and hwperf_dir not in sys.path:
+            sys.path.insert(0, hwperf_dir)
+        try:
+            import chip_specs as _cs  # type: ignore
+            spec = _cs.resolve_chip_spec(raw)
+            if spec.get("aae_engines_per_core") is not None:
+                return max(1, int(spec["aae_engines_per_core"]))
+            raw = str(spec.get("chip_key") or raw).strip().lower()
+        except Exception:
+            pass
+    if raw in _J6M_CHIP_KEYS:
+        return 3
+    return 6
+
 DBG = re.compile(r'"OP"\s*:\s*"([^"]*)",\s*"Mod"\s*:\s*"([^"]*)"')
 HOP = re.compile(r"unamed_([A-Za-z0-9]+)\.([A-Za-z0-9_]+?)_id_\d+")
 CODE = re.compile(r"File '[^']*/([A-Za-z0-9_]+\.py)', line (\d+), in ([A-Za-z0-9_]+)")
@@ -329,7 +356,8 @@ def main():
     pct = {u: (100.0 * t / span0 if span0 else 0.0) for u, t in unit_busy.items()}
     top = max(CORE_UNITS, key=lambda u: unit_busy[u]) if span0 else "na"
 
-    # AKO v3.4: Exact non-TAE-overlapped exposed time (`unit \\ TAE`) + 6-core AAE skew
+    # AKO v3.4: Exact non-TAE-overlapped exposed time (`unit \\ TAE`) + chip-aware AAE skew
+    n_aae = _resolve_aae_engine_count(args.chip, picked.get("summary"))
     tae_iv0 = unit_iv[0].get("TAE", [])
     exposed_us0 = {
         u: round(union_len(subtract_intervals(unit_iv[0].get(u, []), tae_iv0)), 3)
@@ -337,7 +365,7 @@ def main():
     }
     aae_total_us0 = round(union_len(unit_iv[0].get("AAE", [])), 3)
     aae_sub_us0 = (
-        {f"AAE{i}": round(union_len(aae_sub_iv[0].get(f"AAE{i}", [])), 3) for i in range(6)}
+        {f"AAE{i}": round(union_len(aae_sub_iv[0].get(f"AAE{i}", [])), 3) for i in range(n_aae)}
         if aae_sub_iv[0]
         else {}
     )
@@ -356,7 +384,7 @@ def main():
             for u in EXPOSED_UNITS
         }
         aae_sub_c = (
-            {f"AAE{i}": round(union_len(aae_sub_iv[c].get(f"AAE{i}", [])), 3) for i in range(6)}
+            {f"AAE{i}": round(union_len(aae_sub_iv[c].get(f"AAE{i}", [])), 3) for i in range(n_aae)}
             if aae_sub_iv[c]
             else {}
         )
@@ -456,7 +484,7 @@ def main():
     lines.append("  exposed (not hidden by TAE): " + ", ".join(f"{u}={exposed_us0[u]:.1f}us" for u in EXPOSED_UNITS))
     if aae_sub_us0:
         sub_s = " ".join(f"{k}={v:.1f}us" for k, v in sorted(aae_sub_us0.items()))
-        lines.append(f"  AAE 6-core skew={aae_skew_ratio0:.2f}x (total={aae_total_us0:.1f}us; {sub_s})")
+        lines.append(f"  AAE {n_aae}-core skew={aae_skew_ratio0:.2f}x (total={aae_total_us0:.1f}us; {sub_s})")
     lines.append(f"  idle   {100.0 * idle_us / span0 if span0 else 0.0:6.1f}%  ({idle_us:.2f} us)")
     lines.append(f"  top    {top}")
     if single_load_lane:

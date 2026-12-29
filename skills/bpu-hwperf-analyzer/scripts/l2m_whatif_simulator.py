@@ -753,6 +753,8 @@ def _default_whatif_quotas(
     compiled_l2m_mb: float,
     explicit_quotas: Optional[Sequence[float]] = None,
 ) -> List[float]:
+    if whole_chip_l2m_mb <= 0.0 and not explicit_quotas:
+        return [0.0]
     if explicit_quotas:
         base = [round(float(q), 2) for q in explicit_quotas if float(q) >= 0.0]
     elif whole_chip_l2m_mb <= 12.5:
@@ -783,6 +785,16 @@ def build_l2m_whatif_suite(
     compiled_l2m_boost: float = COMPILED_L2M_TIEBREAK_BOOST,
 ) -> Dict[str, Any]:
     """Build the full multi-quota L2M occupancy & DDR spill what-if simulation suite."""
+    if whole_chip_l2m_mb <= 0.0 and compiled_l2m_mb <= 0.0 and not quotas_mb:
+        return {
+            "supported": False,
+            "reason": "Chip has no physical L2M",
+            "whole_chip_l2m_mb": 0.0,
+            "compiled_l2m_mb": 0.0,
+            "quotas_mb": [0.0],
+            "sweep_rows": [],
+            "results_by_quota": {},
+        }
     units, unattr_ld = reconstruct_heap_tensor_units(heap_events_by_reg, reg_sizes=reg_sizes)
     total_heap_st = sum(u["st"] for u in units)
     total_heap_ld = sum(u["ld"] for u in units)

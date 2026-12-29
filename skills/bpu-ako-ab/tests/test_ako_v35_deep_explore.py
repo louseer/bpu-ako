@@ -108,10 +108,28 @@ class TestPhase2CheckpointStoreAndBackends(unittest.TestCase):
         ips_strict = [b["ip"] for b in boards_strict]
         self.assertNotIn("10.64.61.25", ips_strict)       # shared board excluded!
         self.assertNotIn("10.103.122.120", ips_strict)    # S6P excluded for j6p target!
-        self.assertEqual(len(ips_strict), 5)
+        self.assertEqual(len(ips_strict), 7)
+        self.assertIn("10.64.32.237", ips_strict)
+        self.assertIn("10.103.122.129", ips_strict)
 
         boards_shared = select_dedicated_boards(chip="j6p", allow_shared_boards=True)
         self.assertIn("10.64.61.25", [b["ip"] for b in boards_shared])
+
+        boards_j6m = select_dedicated_boards(chip="j6m", allow_shared_boards=False)
+        self.assertEqual(
+            [b["ip"] for b in boards_j6m],
+            ["10.64.32.91", "10.64.32.86", "10.64.32.90"],
+        )
+
+        boards_j6h = select_dedicated_boards(chip="j6h", allow_shared_boards=False)
+        self.assertEqual(
+            [b["ip"] for b in boards_j6h],
+            ["10.103.43.130", "10.64.32.133", "10.103.43.129"],
+        )
+        self.assertEqual(
+            [b["ip"] for b in select_dedicated_boards(chip="nash-h", allow_shared_boards=False)],
+            ["10.103.43.130", "10.64.32.133", "10.103.43.129"],
+        )
 
         # Grey-zone paired re-check: noise_us = 10.0 -> grey zone is [-30.0, +15.0] us raw gain
         call_log: List[str] = []

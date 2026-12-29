@@ -389,7 +389,7 @@ class TestPfirIrUtilsAndGuards(unittest.TestCase):
 class TestPostFoldDriverSubprocessAnchor(unittest.TestCase):
     def test_cl_builders_capi_reset_and_elf_identity(self) -> None:
         self.assertEqual(pf_drv.resolve_internal_mbpu("nash-p"), "b30p")
-        self.assertEqual(pf_drv.resolve_internal_mbpu("nash-starry-p"), "b30g")
+        self.assertEqual(pf_drv.resolve_internal_mbpu("nash-starry-p"), "b30gua")
         set_args = pf_drv.build_set_args_str({"march": "nash-p", "balance": 90})
         self.assertIn("mbpu=b30p", set_args)
         self.assertIn("balance=90", set_args)

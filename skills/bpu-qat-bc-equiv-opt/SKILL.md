@@ -1,11 +1,17 @@
 ---
 name: bpu-qat-bc-equiv-opt
-description: 'Export-free Pre-Convert QAT HBIR (.bc) Equivalence Graph Optimizer for Horizon BPU (J6P nash-p & S6P nash-starry-p), cleanly decoupled from HpcContext / L1M / L2M scheduling (`bpu-qat-bc-hpc-opt`). Directly rewrites pre-convert QAT `.bc` (`hbir.*` + `qnt.*`) BEFORE `hbdk4.compiler.convert()` — never touching post-convert `.bc` — with Phase-1 High-Priority E0 (0-byte Bit-Exact) passes (`E-CSE`, `E-REDUND`, `E-FUSE`) by default, plus Phase-2 Post-E0 isolated `ako/e1-opt` branch E1 passes (`E1-COMMUTE` Resize2d <-> 1x1 Conv, `E1-RMSNORM` decomposed RMSNorm -> `hbir.rms_norm`, `E1-MIXED-FUSE` mixed-`out_fq` sibling fusion) and model-specific `bc_patch.py` hooks. Trigger on: "qat bc 等价变换", "bc 等价优化", "跳过 export 做图优化", "QAT bc CSE", "循环不变量提升", "同源 Linear/Conv 合批", "消除冗余 clip/transpose/tile", "E1 数学等价优化", or AKO `BC_EQUIV` iterations.'
+description: 'Export-free Pre-Convert QAT HBIR (.bc) Equivalence Graph Optimizer for Horizon BPU (J6P nash-p, J6H nash-h, J6M nash-m & S6P nash-starry-p), cleanly decoupled from HpcContext / L1M / L2M scheduling (`bpu-qat-bc-hpc-opt`). Directly rewrites pre-convert QAT `.bc` (`hbir.*` + `qnt.*`) BEFORE `hbdk4.compiler.convert()` — never touching post-convert `.bc` — with Phase-1 High-Priority E0 (0-byte Bit-Exact) passes (`E-CSE`, `E-REDUND`, `E-FUSE`) by default, plus Phase-2 Post-E0 isolated `ako/e1-opt` branch E1 passes (`E1-COMMUTE` Resize2d <-> 1x1 Conv, `E1-RMSNORM` decomposed RMSNorm -> `hbir.rms_norm`, `E1-MIXED-FUSE` mixed-`out_fq` sibling fusion) and model-specific `bc_patch.py` hooks. Trigger on: "qat bc 等价变换", "bc 等价优化", "跳过 export 做图优化", "QAT bc CSE", "循环不变量提升", "同源 Linear/Conv 合批", "消除冗余 clip/transpose/tile", "E1 数学等价优化", or AKO `BC_EQUIV` iterations.'
 ---
 
 # bpu-qat-bc-equiv-opt：免 Export Pre-Convert QAT `.bc` 等价图变换引擎
 
 本 Skill 专职处理 **`convert()` 之前的 pre-convert QAT HBIR（`hbir.*` + `qnt.*`）代数等价图变换**，与负责片上存储布局和块级融合调度的 `bpu-qat-bc-hpc-opt`（`HpcContext` / `Layout` / `MemorySpace` / `.hbo link`）完全正交解耦，既可独立使用，也可作为 `bpu-ako-ab --backend qat_bc` 的 **Level A（`BC_EQUIV`）** 首选引擎被调度。
+
+> **多芯片架构说明（J6P / J6H / J6M / S6P）**：
+> - **J6H（`nash-h` / `b30h` / `B30PA` 3 核）**：单核微架构与 J6P 100% 同源（`4 TAE/core`、`2 VPU × 2 EE/core`、完整 `FP24/FP16-VAE` 路径、`8 MiB` L1M、`24 MiB` L2M、B30 `4H×16W×8C×32K` MAC tile），仅核数为 3（`num_cores=3`）。`resolve_b30_mac_topology("nash-h")` 返回 `chip_key="j6h", num_cores=3, has_fp24_vae=True`，E0/E1 全部 pass 无额外硬件限制。
+> - **J6M（`nash-m` / `b30g2` / `B30GA` 1 核）**：与 J6P/J6H/S6P 共享 B30 `4H×16W×8C×32K` MAC tile 几何，因此默认 E0 等价改写（`E-CSE` / `E-REDUND` / `E-FUSE` / MAC 塑形）完全兼容。
+> - J6M 硬件差异：`3 TAE/core`、`2 VPU × 1 EE/core`、`6 MiB` L1M、无物理 L2M，且缺乏 `FP24/FP16-VAE` 硬件路径。
+> - 使用 `equiv_passes_mac_shaping.resolve_b30_mac_topology("nash-m")` 获取芯片拓扑；在 J6M 上开启 opt-in E1 分支 `E1-RMSNORM` / `E1-MIXED-FUSE` 时，`get_march_fusion_warnings()` 会提示务必完成 3-Seed `min_cos >= 0.999` 与同板实测验收。
 
 ## 硬性架构边界（必须遵守）
 

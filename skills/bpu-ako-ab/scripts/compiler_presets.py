@@ -110,6 +110,32 @@ B2_MULTICORE_SYNC_FA: Dict[str, str] = {
     "MAX_SYNC_LAYERS": "120",
 }
 
+# J6M (B30GA, 1 core, 6 MiB L1M, no L2M) guardrails & compact preset overrides
+_J6M_CHIP_ALIASES = frozenset({"j6m", "nash-m", "nash_m", "b30g2", "b30ga", "bpu_march_bpu30g2"})
+B30GA_FORBIDDEN_ENVS: frozenset[str] = frozenset({
+    "DEV_B30_ATTN_OPROJ_SPLIT",
+    "HBDK_L2M_SMART_BUDGET",
+    *B2_MULTICORE_SYNC_FA.keys(),
+})
+B1_J6M_COMPACT_OVERRIDES: Dict[str, str] = {
+    "HBDK_POST_DP_LG_COALESCE_MAX_OPS": "480",
+    "HBDK_POST_DP_LG_COALESCE_MAX_TILES": "12",
+}
+J6M_LG_MICROGRID: Tuple[int, ...] = (24, 36, 48, 60)
+
+
+def _is_j6m_chip(chip_or_march: Optional[str]) -> bool:
+    return bool(chip_or_march) and str(chip_or_march).strip().lower() in _J6M_CHIP_ALIASES
+
+
+def filter_env_for_chip(env: Mapping[str, str], chip_or_march: Optional[str]) -> Dict[str, str]:
+    """Strip chip-incompatible env knobs (B30GA removes B30PA-only, multicore, and L2M knobs)."""
+    if not _is_j6m_chip(chip_or_march):
+        return dict(env)
+    out = {k: v for k, v in env.items() if k not in B30GA_FORBIDDEN_ENVS}
+    out["DEV_ENABLE_L2M_WEIGHT"] = "0"
+    return out
+
 # Stage-2 Micro-architectural search space for `deep-explore` (strictly E0 bit-exact)
 # Note: `HBDK_DEV_B30_LOAD_BURST_LEN` and `HBDK_DEV_B30_STORE_BURST_LEN` non-default overrides (`8`, `15`)
 # are excluded because they trigger J6P BPU exception 557 + `arm-smmu-v3 CMD_SYNC timeout` hardware hangs!
@@ -285,10 +311,18 @@ def resolve_pairwise_env_mutexes(
     env_map: Mapping[str, str],
     *,
     core_num: int = 1,
-) -> Tuple[Dict[str, str], List[Dict[str, str]]]:
-    """Enforce R-02 pairwise exclusion rules so conflicting compiler flags never fire in one arm."""
+    enforce_soft_mutexes: bool = False,
+) -> Tuple[Dict[str, str], List[Dict[str, Any]]]:
+    """Enforce R-02 pairwise exclusion rules so conflicting compiler flags never fire in one arm.
+
+    Hard mutexes (hardware deadlocks, multi-core probe explosions, proven structural clashes) are
+    always enforced. Soft model-dependent heuristics (such as `mutex_i16f_weight_reuse_vs_ffn_split_k`,
+    which regressed on 1204T1 but improved PV DT step-3099 by ~230-245 us) are only dropped when
+    `enforce_soft_mutexes=True` (cold-start preset synthesis) and otherwise preserved with a warning
+    so inherited champion env stacks are never silently corrupted.
+    """
     out = dict(env_map)
-    notes: List[Dict[str, str]] = []
+    notes: List[Dict[str, Any]] = []
 
     if out.get("HBDK_NATIVE_LOAD_TO_VIEW_DDR") == "1" and out.get("HBDK_RESHAPE_PRESERVE_USER_LAYOUT") == "1":
         out.pop("HBDK_RESHAPE_PRESERVE_USER_LAYOUT", None)
@@ -336,12 +370,21 @@ def resolve_pairwise_env_mutexes(
         })
 
     if out.get("HBDK_I16F_CONV_WEIGHT_REUSE") == "1" and str(out.get("HBDK_I16F_FFN_SPLIT_K_SIZE") or "").strip() not in ("", "0"):
-        out.pop("HBDK_I16F_FFN_SPLIT_K_SIZE", None)
-        notes.append({
-            "rule": "mutex_i16f_weight_reuse_vs_ffn_split_k",
-            "dropped": "HBDK_I16F_FFN_SPLIT_K_SIZE",
-            "reason": "neg-dt3in1-i16f-splitk-vs-reuse: HBDK_I16F_FFN_SPLIT_K_SIZE splits K-axis and defeats HBDK_I16F_CONV_WEIGHT_REUSE=1 (+2.48ms, +257MB DDR)",
-        })
+        if enforce_soft_mutexes:
+            out.pop("HBDK_I16F_FFN_SPLIT_K_SIZE", None)
+            notes.append({
+                "rule": "mutex_i16f_weight_reuse_vs_ffn_split_k",
+                "severity": "soft_dropped",
+                "dropped": "HBDK_I16F_FFN_SPLIT_K_SIZE",
+                "reason": "neg-dt3in1-i16f-splitk-vs-reuse: cold-start preset drops HBDK_I16F_FFN_SPLIT_K_SIZE under HBDK_I16F_CONV_WEIGHT_REUSE=1 (model-dependent; may help large-FFN models like PV DT)",
+            })
+        else:
+            notes.append({
+                "rule": "mutex_i16f_weight_reuse_vs_ffn_split_k",
+                "severity": "soft_warning",
+                "dropped": None,
+                "reason": "model-dependent interaction between HBDK_I16F_CONV_WEIGHT_REUSE=1 and HBDK_I16F_FFN_SPLIT_K_SIZE; preserved explicit/champion stack (A/B via LOO)",
+            })
 
     return out, notes
 
@@ -393,7 +436,7 @@ def probe_supported_compiler_envs(
     cache_json: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Scan loaded/target `hbdk4` `.so` libraries to discover supported compiler env var names."""
-    root = hbdk4_pkg_dir
+    root = hbdk4_pkg_dir or os.environ.get("HBDK4_COMPILER_PKG_DIR") or None
     version = None
     if not root:
         try:
@@ -404,11 +447,16 @@ def probe_supported_compiler_envs(
             version = getattr(_hc, "__version__", None)
         except Exception:
             root = None
+    else:
+        root = os.path.abspath(os.path.expanduser(root))
 
     if cache_json and os.path.isfile(cache_json):
         with open(cache_json, encoding="utf-8") as fh:
             cached = json.load(fh)
-        if isinstance(cached, dict) and (version is None or cached.get("hbdk4_version") == version):
+        cached_dir = str(cached.get("pkg_dir") or "") if isinstance(cached, dict) else ""
+        same_ver = version is None or cached.get("hbdk4_version") == version
+        same_dir = (not root) or (bool(cached_dir) and os.path.abspath(cached_dir) == os.path.abspath(root))
+        if isinstance(cached, dict) and same_ver and same_dir:
             return cached
 
     found: Set[str] = set()
@@ -631,24 +679,30 @@ def build_compiler_preset_envs(
     tier: str = "E0",
     *,
     probe_result: Optional[Mapping[str, Any]] = None,
+    chip: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build validated B1 / B1+B2 / B1+B2+B3 / Large-LG / MultiCore / E1 preset bundles."""
     sig = dict(signals or {})
-    core_num = max(1, int(sig.get("core_num") or 1))
+    is_j6m = _is_j6m_chip(chip or sig.get("chip"))
+    if is_j6m:
+        sig["core_num"] = 1
+        sig["baseline_l2m_mb"] = 0.0
+    core_num = 1 if is_j6m else max(1, int(sig.get("core_num") or 1))
     mode = str(preset_mode or "auto").strip().lower()
     if mode not in PRESET_ALIASES:
         raise ValueError(f"Unsupported compiler preset mode '{preset_mode}'; choose from {PRESET_ALIASES}")
 
+    b1_base = {**B1_SAFE_CORE, **B1_J6M_COMPACT_OVERRIDES} if is_j6m else dict(B1_SAFE_CORE)
     b3_env, b3_decisions = evaluate_b3_conditional_envs(sig)
     large_lg_raw = build_large_lg_fusion_envs(sig)
-    mc_raw = dict(B2_MULTICORE_SYNC_FA) if core_num > 1 else {}
+    mc_raw = {} if is_j6m else (dict(B2_MULTICORE_SYNC_FA) if core_num > 1 else {})
 
-    _, b1_raw = validate_explicit_env(B1_SAFE_CORE, tier=tier)
-    b1_b2_raw, mutex_b2 = resolve_pairwise_env_mutexes({**B1_SAFE_CORE, **B2_GRAPH_CLEANUP}, core_num=core_num)
+    _, b1_raw = validate_explicit_env(b1_base, tier=tier)
+    b1_b2_raw, mutex_b2 = resolve_pairwise_env_mutexes({**b1_base, **B2_GRAPH_CLEANUP}, core_num=core_num)
     _, b1_b2_val = validate_explicit_env(b1_b2_raw, tier=tier)
 
     full_raw, mutex_b3 = resolve_pairwise_env_mutexes(
-        {**B1_SAFE_CORE, **B2_GRAPH_CLEANUP, **b3_env, **mc_raw},
+        {**b1_base, **B2_GRAPH_CLEANUP, **b3_env, **mc_raw},
         core_num=core_num,
     )
     _, b1_b2_b3_val = validate_explicit_env(full_raw, tier=tier)
@@ -656,10 +710,26 @@ def build_compiler_preset_envs(
     lg_merged, _ = resolve_pairwise_env_mutexes({**b1_b2_b3_val, **large_lg_raw}, core_num=core_num)
     _, large_lg_val = validate_explicit_env(lg_merged, tier=tier)
 
-    e1_safe_merged, _ = resolve_pairwise_env_mutexes({**b1_b2_b3_val, **B_E1_SAFE_SDPA}, core_num=core_num)
+    e1_safe_merged, _ = resolve_pairwise_env_mutexes(
+        {**b1_b2_b3_val, **B_E1_SAFE_SDPA},
+        core_num=core_num,
+        enforce_soft_mutexes=True,
+    )
     _, e1_safe_val = validate_explicit_env(e1_safe_merged, tier=tier)
-    e1_max_merged, _ = resolve_pairwise_env_mutexes({**b1_b2_b3_val, **B_E1_MIX_SOFTMAX_SDPA}, core_num=core_num)
+    e1_max_merged, _ = resolve_pairwise_env_mutexes(
+        {**b1_b2_b3_val, **B_E1_MIX_SOFTMAX_SDPA},
+        core_num=core_num,
+        enforce_soft_mutexes=True,
+    )
     _, e1_max_val = validate_explicit_env(e1_max_merged, tier=tier)
+
+    if is_j6m:
+        b1_raw = filter_env_for_chip(b1_raw, chip or "j6m")
+        b1_b2_val = filter_env_for_chip(b1_b2_val, chip or "j6m")
+        b1_b2_b3_val = filter_env_for_chip(b1_b2_b3_val, chip or "j6m")
+        large_lg_val = filter_env_for_chip(large_lg_val, chip or "j6m")
+        e1_safe_val = filter_env_for_chip(e1_safe_val, chip or "j6m")
+        e1_max_val = filter_env_for_chip(e1_max_val, chip or "j6m")
 
     b1, _ = filter_env_for_toolchain(b1_raw, probe_result)
     b1_b2, _ = filter_env_for_toolchain(b1_b2_val, probe_result)

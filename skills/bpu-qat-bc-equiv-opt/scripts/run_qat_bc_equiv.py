@@ -438,7 +438,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_app.add_argument("--max-linear-out-channels", type=int, default=18432)
     sp_app.add_argument("--verify-convert-preflight", action="store_true", default=False)
     sp_app.add_argument("--expected-max-hbtl", type=int, default=0, help="Maximum allowed hbtl CPU ops in convert() preflight")
-    sp_app.add_argument("--march", default="nash-p")
+    sp_app.add_argument("--march", default="nash-p", help="Target BPU march (nash-p / nash-h / nash-m / nash-starry-p; default: nash-p)")
     sp_app.add_argument("--out-report", default=None)
     sp_app.set_defaults(func=cmd_apply)
     return ap

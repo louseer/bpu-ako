@@ -113,16 +113,35 @@ def build_aidi_worker_script(
     return "\n".join(lines) + "\n"
 
 
+_CHIP_KEY_ALIASES = {
+    "j6p": "j6p", "nash-p": "j6p", "nash_p": "j6p", "b30p": "j6p", "b30pa": "j6p", "bpu_march_bpu30p": "j6p",
+    "j6h": "j6h", "nash-h": "j6h", "nash_h": "j6h", "b30h": "j6h", "bpu_march_bpu30h": "j6h",
+    "j6m": "j6m", "nash-m": "j6m", "nash_m": "j6m", "b30g2": "j6m", "b30ga": "j6m", "bpu_march_bpu30g2": "j6m",
+    "s6p": "s6p", "starry-p": "s6p", "nash-starry-p": "s6p", "nash_starry_p": "s6p", "b30gua": "s6p", "bpu_march_bpu30gua": "s6p",
+    "j6e": "j6e", "nash-e": "j6e", "nash_e": "j6e", "b30g": "j6e", "bpu_march_bpu30g": "j6e",
+}
+
+
+def _normalize_chip_key_safe(chip: str) -> str:
+    raw = str(chip or "j6p").strip().lower()
+    if raw in _CHIP_KEY_ALIASES:
+        return _CHIP_KEY_ALIASES[raw]
+    try:
+        return str(chip_specs.normalize_chip_key(raw)).strip().lower()
+    except Exception:
+        return raw
+
+
 def select_dedicated_boards(
     *,
     chip: str = "j6p",
     allow_shared_boards: bool = False,
 ) -> List[Dict[str, Any]]:
     """Return eligible physical BPU boards for `deep-explore` (`--no-shared-boards` by default)."""
-    target_chip = str(chip or "j6p").strip().lower()
+    target_chip = _normalize_chip_key_safe(chip)
     out: List[Dict[str, Any]] = []
     for ip, info in chip_specs.DEFAULT_BOARDS.items():
-        if str(info.get("chip_key") or "").lower() != target_chip:
+        if _normalize_chip_key_safe(str(info.get("chip_key") or "")) != target_chip:
             continue
         is_shared = bool(info.get("is_shared")) or ("shared" in str(info.get("role") or "").lower())
         if is_shared and not allow_shared_boards:

@@ -477,13 +477,14 @@ def _total_launched_threads(cfg_map: Mapping[int, int], cb_map: Mapping[int, int
 def _estimate_builtin_kernel(
     ktype: str,
     high_args: Sequence[int],
+    l1m_max_bytes: int = L1M_MAX_BYTES_PER_CORE,
 ) -> Optional[Dict[str, Any]]:
     """Decode exact tensor shapes, algorithmic OPs, and L1M pointers for HBDK built-in VPU ops."""
     low = ktype.lower()
     if (low.startswith("layernormhead") or low.startswith("rmsnormhead")) and len(high_args) >= 12:
         is_rms = low.startswith("rmsnormhead")
         ptr_cnt = len(high_args) - 10
-        ptrs = [a for a in high_args[:ptr_cnt] if 0 <= a < L1M_MAX_BYTES_PER_CORE]
+        ptrs = [a for a in high_args[:ptr_cnt] if 0 <= a < l1m_max_bytes]
         scalars = high_args[ptr_cnt:]
         batch = max(1, scalars[0])
         aligned_r = max(1, scalars[1])
@@ -504,7 +505,7 @@ def _estimate_builtin_kernel(
 
     if low.startswith("softmaxhead") and len(high_args) >= 11:
         ptr_cnt = len(high_args) - 8
-        ptrs = [a for a in high_args[:ptr_cnt] if 0 <= a < L1M_MAX_BYTES_PER_CORE]
+        ptrs = [a for a in high_args[:ptr_cnt] if 0 <= a < l1m_max_bytes]
         scalars = high_args[ptr_cnt:]
         batch, aligned_r, actual_r = max(1, scalars[0]), max(1, scalars[1]), max(1, scalars[2])
         elems = batch * actual_r
@@ -525,7 +526,7 @@ def _estimate_builtin_kernel(
         # `split` variants have 3 L1M tensor pointers (`out_hi`, `out_lo`, `in`) instead of 2 (`out`, `in`).
         scalar_cnt = 26 if (is_int_q and len(high_args) >= 28) else 25
         ptr_cnt = len(high_args) - scalar_cnt
-        ptrs = [a for a in high_args[:ptr_cnt] if 0 <= a < L1M_MAX_BYTES_PER_CORE]
+        ptrs = [a for a in high_args[:ptr_cnt] if 0 <= a < l1m_max_bytes]
         scalars = high_args[ptr_cnt:]
         # scalars[0..5] = sizes on 4 outside-layout axes + (sizeOnB, sizeOnR)
         sz_out = [max(1, x) for x in scalars[0:4]]
@@ -557,7 +558,7 @@ def _estimate_builtin_kernel(
 
     if low.startswith("warp2d") and len(high_args) >= 17:
         ptr_cnt = len(high_args) - 14
-        ptrs = [a for a in high_args[:ptr_cnt] if 0 <= a < L1M_MAX_BYTES_PER_CORE]
+        ptrs = [a for a in high_args[:ptr_cnt] if 0 <= a < l1m_max_bytes]
         sc = high_args[ptr_cnt:]
         in_bw, out_bw, blk_c, batch = max(1, sc[0]), max(1, sc[1]), max(1, sc[2]), max(1, sc[3])
         in_h, out_h, out_w = max(1, sc[4] + 1), max(1, sc[6]), max(1, sc[7])
@@ -578,7 +579,7 @@ def _estimate_builtin_kernel(
 
     if low.startswith("resize2d") and len(high_args) >= 12:
         ptr_cnt = len(high_args) - 10
-        ptrs = [a for a in high_args[:ptr_cnt] if 0 <= a < L1M_MAX_BYTES_PER_CORE]
+        ptrs = [a for a in high_args[:ptr_cnt] if 0 <= a < l1m_max_bytes]
         sc = high_args[ptr_cnt:]
         blk_c, in_h, in_bw = max(1, sc[0]), max(1, sc[1]), max(1, sc[2])
         out_h, out_bw = max(1, sc[4]), max(1, sc[5])
@@ -605,13 +606,14 @@ def estimate_vpu_kernel_profile(
     inst_bytes: bytes,
     cb_map: Mapping[int, int],
     cfg_map: Mapping[int, int],
+    l1m_max_bytes: int = L1M_MAX_BYTES_PER_CORE,
 ) -> Dict[str, Any]:
     """Decode one VPU kernel launch into exact/estimated OPs, L1M R/W bytes, and L1M pointer spans."""
     ktype = _classify_kernel_symbol(kernel_sym)
     high_args = _extract_high_cb_args(cb_map)
     threads = _total_launched_threads(cfg_map, cb_map)
 
-    builtin = _estimate_builtin_kernel(ktype, high_args)
+    builtin = _estimate_builtin_kernel(ktype, high_args, l1m_max_bytes=l1m_max_bytes)
     if builtin is not None:
         return {
             "kernel_sym": kernel_sym,
@@ -635,7 +637,7 @@ def estimate_vpu_kernel_profile(
     l1m_rd = rd_per_thread * threads
     l1m_wr = wr_per_thread * threads
     est_span = max(DEFAULT_VPU_PTR_SPAN_BYTES, l1m_rd, l1m_wr)
-    ptrs = sorted({a for a in high_args if 0 <= a < L1M_MAX_BYTES_PER_CORE and (a % 32 == 0)})
+    ptrs = sorted({a for a in high_args if 0 <= a < l1m_max_bytes and (a % 32 == 0)})
     elems = max(threads, (l1m_wr or l1m_rd) // 2)
 
     return {
@@ -649,7 +651,7 @@ def estimate_vpu_kernel_profile(
         "l1m_read_bytes": l1m_rd,
         "l1m_write_bytes": l1m_wr,
         "pointer_addrs": ptrs,
-        "pointer_spans": [min(est_span, L1M_MAX_BYTES_PER_CORE - p) for p in ptrs],
+        "pointer_spans": [min(est_span, l1m_max_bytes - p) for p in ptrs],
     }
 
 
@@ -660,6 +662,7 @@ def extract_acu_vpu_launches(
     acu_bytes: bytes,
     acu_secs: Mapping[str, Tuple[int, int, int]],
     funccalls: Sequence[Tuple[str, bytes]],
+    l1m_max_bytes: int = L1M_MAX_BYTES_PER_CORE,
 ) -> Dict[str, List[Dict[str, Any]]]:
     """Align ACU `Ipb32Vpu` / `Apb32Iaid` triggers 1:1 with `Vpu0` and `Vpu1` kernel profiles."""
     empty: Dict[str, List[Dict[str, Any]]] = {"Vpu0": [], "Vpu1": []}
@@ -723,6 +726,7 @@ def extract_acu_vpu_launches(
             inst_bytes=inst_buf,
             cb_map=cb_map,
             cfg_map=cfg_map,
+            l1m_max_bytes=l1m_max_bytes,
         )
         profile_cache[cmd_name] = prof
         return prof
@@ -812,9 +816,12 @@ def _vae_ops_per_elem(cfg_word: int) -> int:
     return 1
 
 
-def decode_acu_vae_triggers_words(words: Sequence[int]) -> List[Dict[str, Any]]:
-    """Decode ACU 64-bit word stream for `Vae0..4` and `VaeAll (29)` triggers and OP counts."""
-    tracked_engs = set(VAE_ENG_MAP.keys()) | {BROADCAST_VAE_ENG}
+def decode_acu_vae_triggers_words(words: Sequence[int], n_vae: int = 5) -> List[Dict[str, Any]]:
+    """Decode ACU 64-bit word stream for `Vae0..{n_vae-1}` and `VaeAll (29)` triggers and OP counts."""
+    eff_n_vae = max(1, int(n_vae))
+    valid_names = {f"Vae{k}" for k in range(eff_n_vae)}
+    active_vae_map = {e: name for e, name in VAE_ENG_MAP.items() if name in valid_names}
+    tracked_engs = set(active_vae_map.keys()) | {BROADCAST_VAE_ENG}
     regs: Dict[int, Dict[int, int]] = {e: {} for e in tracked_engs}
     triggers: List[Dict[str, Any]] = []
 
@@ -826,10 +833,10 @@ def decode_acu_vae_triggers_words(words: Sequence[int]) -> List[Dict[str, Any]]:
         sub = b7 & 0x7
         b6_hi = (w >> 52) & 0xF
         val52 = w & ((1 << 52) - 1)
-        is_go = (sub == 5)
+        is_go = (sub & 4) != 0
         reg_idx = ((sub & 0x3) << 4) | b6_hi
         if eng == BROADCAST_VAE_ENG and not is_go:
-            for ve in VAE_ENG_MAP:
+            for ve in active_vae_map:
                 regs[ve][reg_idx] = val52
             regs[eng][reg_idx] = val52
             continue
@@ -837,7 +844,7 @@ def decode_acu_vae_triggers_words(words: Sequence[int]) -> List[Dict[str, Any]]:
         if not is_go:
             continue
         if eng == BROADCAST_VAE_ENG:
-            for ve in VAE_ENG_MAP:
+            for ve in active_vae_map:
                 regs[ve][reg_idx] = val52
 
         r = regs[eng]
@@ -848,10 +855,10 @@ def decode_acu_vae_triggers_words(words: Sequence[int]) -> List[Dict[str, Any]]:
         rep = max(1, rep_raw)
         elems = _vae_tensor_elements(tsz) * rep
         ops_mul = _vae_ops_per_elem(cfg)
-        bcast_scale = 5 if eng == BROADCAST_VAE_ENG else 1
+        bcast_scale = eff_n_vae if eng == BROADCAST_VAE_ENG else 1
         triggers.append({
             "word_idx": wi,
-            "engine": "VaeAll" if eng == BROADCAST_VAE_ENG else VAE_ENG_MAP[eng],
+            "engine": "VaeAll" if eng == BROADCAST_VAE_ENG else active_vae_map[eng],
             "func": func,
             "op": (cfg >> 32) & 0xF,
             "elements": elems * bcast_scale,

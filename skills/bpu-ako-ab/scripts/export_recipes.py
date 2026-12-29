@@ -1857,8 +1857,17 @@ def register_recipe_from_manifest(
                 "champion_label": acc.get("champion_label"),
             },
             "contract": {
-                "chip": contract_in.get("chip") or m.get("chip") or "J6P",
-                "march": contract_in.get("march") or m.get("march") or "nash-p",
+                "chip": (eff_chip := str(contract_in.get("chip") or m.get("chip") or "J6P")),
+                "march": (
+                    contract_in.get("march")
+                    or m.get("march")
+                    or {
+                        "j6h": "nash-h", "nash-h": "nash-h", "nash_h": "nash-h", "b30h": "nash-h",
+                        "j6m": "nash-m", "nash-m": "nash-m", "nash_m": "nash-m", "b30g2": "nash-m",
+                        "s6p": "nash-starry-p", "nash-starry-p": "nash-starry-p", "b30gua": "nash-starry-p",
+                        "j6e": "nash-e", "nash-e": "nash-e", "b30g": "nash-e",
+                    }.get(eff_chip.strip().lower(), "nash-p")
+                ),
                 "cores": list(contract_in.get("cores") or m.get("cores") or [0]),
                 "input_bc_default": os.path.abspath(src_bc) if src_bc_exists and src_bc else src_bc,
                 "input_bc_bundled": bundled_bc_rel,

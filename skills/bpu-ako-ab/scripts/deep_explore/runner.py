@@ -298,13 +298,21 @@ class DeepExploreRunner:
         prof_doc = _read_json_if_exists(prof_cands[-1]) if prof_cands else {}
 
         l2m_mb: Optional[float] = None
-        for src in (sol_opts, scan_doc, plan_doc):
-            for k in ("max_l2m_mb", "baseline_l2m_mb", "l2m_mb"):
-                if src.get(k) is not None:
-                    l2m_mb = float(src[k])
+        chip_lo = str(plan_doc.get("chip") or self.cfg.chip or "j6p").strip().lower()
+        is_no_l2m_chip = (
+            chip_lo in ("j6m", "nash-m", "nash_m", "b30g2", "b30ga", "bpu_march_bpu30g2")
+            or (plan_doc.get("whole_chip_l2m_mb") is not None and float(plan_doc["whole_chip_l2m_mb"]) <= 0.0)
+        )
+        if is_no_l2m_chip:
+            l2m_mb = 0.0
+        else:
+            for src in (sol_opts, scan_doc, plan_doc):
+                for k in ("max_l2m_mb", "baseline_l2m_mb", "l2m_mb"):
+                    if src.get(k) is not None:
+                        l2m_mb = float(src[k])
+                        break
+                if l2m_mb is not None:
                     break
-            if l2m_mb is not None:
-                break
 
         sigs = cp.extract_model_signals(
             scan_doc=scan_doc,
@@ -602,10 +610,16 @@ class DeepExploreRunner:
             )
             violations, clean_env = cp.validate_explicit_env(merged_env, tier="E0")
             for mn in mutex_notes:
-                print(
-                    f"[AKO-POISON-SHIELD] trial={tid} dropped={mn['dropped']} reason={mn['reason']}",
-                    flush=True,
-                )
+                if mn.get("dropped"):
+                    print(
+                        f"[AKO-POISON-SHIELD] trial={tid} dropped={mn['dropped']} reason={mn['reason']}",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"[AKO-SOFT-MUTEX-WARN] trial={tid} rule={mn.get('rule')} reason={mn.get('reason')}",
+                        flush=True,
+                    )
             for vio in violations:
                 print(
                     f"[AKO-POISON-SHIELD] trial={tid} blocked {vio['env']}={vio['value']} "
@@ -716,7 +730,15 @@ class DeepExploreRunner:
             return False, None, "missing_champion_convert_bc_or_hbm"
 
         plan_doc = _read_json_if_exists(os.path.join(self.ws, "plan.json"))
-        march = str(plan_doc.get("march_perf") or "nash-p")
+        march = str(plan_doc.get("march_perf") or "").strip()
+        if not march:
+            chip_norm = str(plan_doc.get("chip") or self.cfg.chip or "j6p").strip().lower()
+            march = {
+                "j6h": "nash-h", "nash-h": "nash-h", "nash_h": "nash-h", "b30h": "nash-h",
+                "j6m": "nash-m", "nash-m": "nash-m", "nash_m": "nash-m", "b30g2": "nash-m",
+                "s6p": "nash-starry-p", "nash-starry-p": "nash-starry-p", "b30gua": "nash-starry-p",
+                "j6e": "nash-e", "nash-e": "nash-e", "b30g": "nash-e",
+            }.get(chip_norm, "nash-p")
         proc_sc = pf_drv.run_isolated_subcommand(["self-check", "--march", march])
         if proc_sc.returncode != 0:
             return False, None, f"anchor_self_check_failed(rc={proc_sc.returncode})"

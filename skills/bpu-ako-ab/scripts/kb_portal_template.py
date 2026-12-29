@@ -1056,6 +1056,8 @@ PORTAL_BODY = r"""
               <label>目标平台 / March</label>
               <select id="simPlatform">
                 <option value="J6P|nash-p">J6P (nash-p)</option>
+                <option value="J6H|nash-h">J6H (nash-h)</option>
+                <option value="J6M|nash-m">J6M (nash-m)</option>
                 <option value="S6P|nash-starry-p">S6P (nash-starry-p)</option>
               </select>
             </div>

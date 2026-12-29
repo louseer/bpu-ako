@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-l1m_occupancy_analyzer.py — v3.2 Tri-Source 8 MiB/Core L1M Occupancy Closed-Loop
-Analyzer & Prescription Generator for Horizon BPU (J6P / nash-p).
+l1m_occupancy_analyzer.py — v3.2 Tri-Source Chip-Aware L1M Occupancy Closed-Loop
+Analyzer & Prescription Generator for Horizon BPU (J6P nash-p, J6H nash-h, J6M nash-m & S6P nash-starry-p).
 
 Joins three authoritative sources:
   1. `occ.json` from `bpu-onchip-mem-occupancy` (`l1m_max`, `ddr_st_act`, `l2m_max`,
@@ -79,6 +79,7 @@ __all__ = [
     "print_analysis_report",
     "print_l2m_reuse_report",
     "reconstruct_l2m_buffer_lifetimes",
+    "resolve_l1m_l2m_thresholds",
     "run_l2m_reuse_analysis",
     "run_tri_source_l1m_analysis",
     "simulate_l2m_quota_knapsack",
@@ -96,6 +97,97 @@ FEISHU_MARGINAL_YIELD_REDLINE_GBPS_PER_MB = 1.0
 DEFAULT_LOW_WATERMARK_MB = 5.5
 DEFAULT_TARGET_L1M_MB = 6.8
 DEFAULT_LONG_SKIP_TOPO_DIST = 60
+
+_J6M_CHIP_TOKENS = frozenset({"j6m", "nash-m", "nash_m", "b30g2", "b30ga", "bpu_march_bpu30g2"})
+_J6H_CHIP_TOKENS = frozenset({"j6h", "nash-h", "nash_h", "b30h", "bpu_march_bpu30h"})
+_S6P_CHIP_TOKENS = frozenset({"s6p", "nash-starry-p", "nash_starry_p", "starry-p", "b30gua", "bpu_march_bpu30gua"})
+DEFAULT_J6H_UCP_BOOT_L2M_LAYOUT_MB = (12.0, 0.0, 12.0)
+
+
+def resolve_l1m_l2m_thresholds(
+    occ_summary: Optional[Dict[str, Any]] = None,
+    chip: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Resolve chip-specific L1M/L2M occupancy thresholds and capacities.
+
+    Preserves J6P defaults (8 MiB L1M, 24 MiB L2M, 4 cores) when neither `chip` nor
+    `occ_summary` identifies J6H (3 cores, 8 MiB L1M, 24 MiB L2M), J6M, or S6P.
+    """
+    summary = occ_summary if isinstance(occ_summary, dict) else {}
+    raw_chip = chip
+    if raw_chip is None:
+        raw_chip = summary.get("chip") or summary.get("chip_key") or summary.get("march")
+    norm = str(raw_chip or "").strip().lower()
+
+    is_j6m = (
+        norm in _J6M_CHIP_TOKENS
+        or norm.startswith(("nash-m", "nash_m", "b30g2", "b30ga"))
+    )
+    is_j6h = (
+        norm in _J6H_CHIP_TOKENS
+        or norm.startswith(("nash-h", "nash_h", "b30h"))
+    )
+    is_s6p = (
+        norm in _S6P_CHIP_TOKENS
+        or norm.startswith(("nash-starry-p", "nash_starry_p", "b30gua"))
+    )
+
+    if not is_j6m and not is_j6h and not is_s6p:
+        raw_l1m_cap = summary.get("l1m_cap_mb")
+        if raw_l1m_cap is not None:
+            try:
+                if abs(float(raw_l1m_cap) - 6.0) <= 0.05:
+                    is_j6m = True
+            except (TypeError, ValueError):
+                pass
+
+    if is_j6m:
+        return {
+            "chip_key": "j6m",
+            "num_cores": 1,
+            "l1m_cap_mb": 6.0,
+            "compiler_limit_mb": 5.40,
+            "low_watermark_mb": 4.1,
+            "target_l1m_mb": 5.1,
+            "whole_chip_l2m_mb": 0.0,
+            "default_deploy_l2m_mb": 0.0,
+            "ucp_boot_layout_mb": (0.0,),
+        }
+    if is_j6h:
+        return {
+            "chip_key": "j6h",
+            "num_cores": 3,
+            "l1m_cap_mb": SINGLE_CORE_L1M_CAP_MB,
+            "compiler_limit_mb": 7.2,
+            "low_watermark_mb": DEFAULT_LOW_WATERMARK_MB,
+            "target_l1m_mb": DEFAULT_TARGET_L1M_MB,
+            "whole_chip_l2m_mb": CHIP_TOTAL_L2M_MB,
+            "default_deploy_l2m_mb": DEFAULT_DEPLOY_L2M_MB,
+            "ucp_boot_layout_mb": DEFAULT_J6H_UCP_BOOT_L2M_LAYOUT_MB,
+        }
+    if is_s6p:
+        return {
+            "chip_key": "s6p",
+            "num_cores": 4,
+            "l1m_cap_mb": 8.0,
+            "compiler_limit_mb": 7.2,
+            "low_watermark_mb": 5.5,
+            "target_l1m_mb": 6.8,
+            "whole_chip_l2m_mb": 12.0,
+            "default_deploy_l2m_mb": 12.0,
+            "ucp_boot_layout_mb": (12.0, 0.0, 0.0, 0.0),
+        }
+    return {
+        "chip_key": "j6p",
+        "num_cores": 4,
+        "l1m_cap_mb": SINGLE_CORE_L1M_CAP_MB,
+        "compiler_limit_mb": 7.2,
+        "low_watermark_mb": DEFAULT_LOW_WATERMARK_MB,
+        "target_l1m_mb": DEFAULT_TARGET_L1M_MB,
+        "whole_chip_l2m_mb": CHIP_TOTAL_L2M_MB,
+        "default_deploy_l2m_mb": DEFAULT_DEPLOY_L2M_MB,
+        "ucp_boot_layout_mb": DEFAULT_UCP_BOOT_L2M_LAYOUT_MB,
+    }
 
 HARD_ZONE_NAME_TOKENS = (
     "softmax",
@@ -125,7 +217,8 @@ def compute_no_halo_closed_loop_tiling(
     n_cur: int,
     l1m_max_mb: float,
     has_halo_conv: bool,
-    target_l1m_mb: float = DEFAULT_TARGET_L1M_MB,
+    target_l1m_mb: Optional[float] = None,
+    chip: Optional[str] = None,
 ) -> Tuple[Optional[int], str]:
     """Compute closed-loop tile count `N_new = max(1, ceil(N_cur * l1m_max / target_l1m))`
     strictly gated on `has_halo_conv == False`.
@@ -134,8 +227,13 @@ def compute_no_halo_closed_loop_tiling(
         return None, "BLOCKED_SPATIAL_HALO_CONV"
     if n_cur <= 1:
         return 1, "ALREADY_SINGLE_TILE"
-    eff_l1m = max(0.25, min(float(l1m_max_mb), target_l1m_mb))
-    n_new = max(1, int(math.ceil(float(n_cur) * eff_l1m / float(target_l1m_mb))))
+    eff_target = (
+        float(target_l1m_mb)
+        if target_l1m_mb is not None
+        else float(resolve_l1m_l2m_thresholds(chip=chip)["target_l1m_mb"])
+    )
+    eff_l1m = max(0.25, min(float(l1m_max_mb), eff_target))
+    n_new = max(1, int(math.ceil(float(n_cur) * eff_l1m / eff_target)))
     if n_new >= n_cur:
         return n_cur, "NO_REDUCTION_NEEDED"
     return n_new, "OK_NO_HALO_SCALED"
@@ -147,18 +245,49 @@ def audit_deployment_l2m_quota(
     observed_l2m_peak_mb: Optional[float] = None,
     l2m_traffic_mib: Optional[float] = None,
     latency_us: Optional[float] = None,
-    ucp_boot_layout_mb: Sequence[float] = DEFAULT_UCP_BOOT_L2M_LAYOUT_MB,
+    ucp_boot_layout_mb: Optional[Sequence[float]] = None,
+    chip: Optional[str] = None,
+    whole_chip_l2m_mb: Optional[float] = None,
+    l1m_cap_mb: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Audit compiled L2M size against the model's locked UCP deployment quota (e.g. `12 MiB`
-    on `core 0/3`, `0 MiB` on `core 1/2` under `[12, 0, 0, 12] MiB` boot config), while keeping
-    8 MiB L1M as Tier-1 primary SRAM and L2M strictly as Tier-2 spill fallback.
+    on `core 0/3`, `0 MiB` on `core 1/2` under `[12, 0, 0, 12] MiB` boot config on J6P, or
+    strictly `0 MiB` on J6M which has no physical L2M), while keeping L1M as Tier-1 primary SRAM.
     """
+    th = resolve_l1m_l2m_thresholds(chip=chip)
+    eff_chip_l2m = float(whole_chip_l2m_mb) if whole_chip_l2m_mb is not None else float(th["whole_chip_l2m_mb"])
+    eff_l1m_cap = float(l1m_cap_mb) if l1m_cap_mb is not None else float(th["l1m_cap_mb"])
+    eff_boot_layout = tuple(ucp_boot_layout_mb) if ucp_boot_layout_mb is not None else tuple(th["ucp_boot_layout_mb"])
+    no_l2m = eff_chip_l2m <= 0.0
+    if no_l2m:
+        target_deploy_l2m_mb = 0.0
     target_bytes = int(round(target_deploy_l2m_mb * MIB))
-    if configured_l2m_mb is None:
+    if no_l2m:
+        if configured_l2m_mb is None:
+            status = "MISMATCH_NO_L2M_HARDWARE"
+            compliant = False
+            reason = (
+                f"J6M has no physical L2M (0 MiB); max_l2m_size=None is invalid and must be locked to 0."
+            )
+        elif configured_l2m_mb > 0.05:
+            status = "OVER_DEPLOY_QUOTA"
+            compliant = False
+            reason = (
+                f"Compiled L2M ({configured_l2m_mb:.2f} MiB) exceeds hardware capacity: "
+                f"J6M has no physical L2M (must be 0 MiB / 0 B)."
+            )
+        else:
+            status = "MATCHED_DEPLOY_QUOTA"
+            compliant = True
+            reason = (
+                f"Compiled L2M (0.00 MiB / 0 B) matches J6M hardware "
+                f"(Tier-1={eff_l1m_cap:g} MiB L1M, no physical L2M, Tier-2=DDR)."
+            )
+    elif configured_l2m_mb is None:
         status = "MISMATCH_UNBOUNDED_NONE"
         compliant = False
         reason = (
-            f"max_l2m_size=None lets compiler search up to {CHIP_TOTAL_L2M_MB:.0f} MiB, "
+            f"max_l2m_size=None lets compiler search up to {eff_chip_l2m:.0f} MiB, "
             f"violating locked UCP deployment quota ({target_deploy_l2m_mb:.2f} MiB / {target_bytes} B)."
         )
     elif abs(configured_l2m_mb - target_deploy_l2m_mb) > 0.05:
@@ -166,14 +295,14 @@ def audit_deployment_l2m_quota(
         compliant = False
         reason = (
             f"Compiled L2M ({configured_l2m_mb:.2f} MiB) does not match locked deployment quota "
-            f"({target_deploy_l2m_mb:.2f} MiB / {target_bytes} B under UCP {list(ucp_boot_layout_mb)} MiB)."
+            f"({target_deploy_l2m_mb:.2f} MiB / {target_bytes} B under UCP {list(eff_boot_layout)} MiB)."
         )
     else:
         status = "MATCHED_DEPLOY_QUOTA"
         compliant = True
         reason = (
             f"Compiled L2M ({configured_l2m_mb:.2f} MiB / {target_bytes} B) strictly matches "
-            f"deployment quota (Tier-1=8 MiB L1M, Tier-2={target_deploy_l2m_mb:g} MiB L2M fallback, Tier-3=DDR)."
+            f"deployment quota (Tier-1={eff_l1m_cap:g} MiB L1M, Tier-2={target_deploy_l2m_mb:g} MiB L2M fallback, Tier-3=DDR)."
         )
 
     if observed_l2m_peak_mb is not None and observed_l2m_peak_mb > target_deploy_l2m_mb + 0.05:
@@ -188,7 +317,8 @@ def audit_deployment_l2m_quota(
         "feishu_redline_gbps_per_mb": FEISHU_MARGINAL_YIELD_REDLINE_GBPS_PER_MB,
     }
     if (
-        l2m_traffic_mib is not None
+        not no_l2m
+        and l2m_traffic_mib is not None
         and latency_us is not None
         and latency_us > 0
         and target_deploy_l2m_mb > 0
@@ -215,11 +345,16 @@ def audit_deployment_l2m_quota(
                 f"(avg yield {avg_yield:.2f} GB/s/MiB)."
             )
 
+    mem_hierarchy = (
+        f"L1M({eff_l1m_cap:g}MiB/core) -> DDR (no L2M)"
+        if no_l2m
+        else f"L1M({eff_l1m_cap:g}MiB/core) -> L2M(locked_deploy_quota) -> DDR"
+    )
     return {
         "execution_mode": "single_core_serial",
-        "memory_hierarchy": "L1M(8MiB/core) -> L2M(locked_deploy_quota) -> DDR",
-        "chip_total_l2m_mb": CHIP_TOTAL_L2M_MB,
-        "ucp_boot_layout_mb": list(ucp_boot_layout_mb),
+        "memory_hierarchy": mem_hierarchy,
+        "chip_total_l2m_mb": eff_chip_l2m,
+        "ucp_boot_layout_mb": list(eff_boot_layout),
         "target_deploy_l2m_mb": round(target_deploy_l2m_mb, 3),
         "target_deploy_l2m_bytes": target_bytes,
         "configured_l2m_mb": configured_l2m_mb,
@@ -235,14 +370,17 @@ def audit_deployment_l2m_quota(
 
 def parse_occupancy_payload(
     occ_path: str,
-    low_watermark_mb: float = DEFAULT_LOW_WATERMARK_MB,
+    low_watermark_mb: Optional[float] = None,
     target_deploy_l2m_mb: Optional[float] = None,
+    chip: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Parse `bpu-onchip-mem-occupancy` JSON (`occ.json`) and quantify low-watermark DDR spills."""
     with open(occ_path, "r", encoding="utf-8") as f:
         data = json.load(f)
 
     summary = data.get("summary", {})
+    th = resolve_l1m_l2m_thresholds(occ_summary=summary, chip=chip)
+    eff_low_watermark_mb = float(low_watermark_mb) if low_watermark_mb is not None else float(th["low_watermark_mb"])
     curves = data.get("curves", {})
     bin_us = float(data.get("bin_us", 50.0))
     l1m_max = [float(x) for x in curves.get("l1m_max", [])]
@@ -272,7 +410,7 @@ def parse_occupancy_payload(
         spill_bins += 1
         if lm < 4.5:
             low_45_mib += mib
-        if lm < low_watermark_mb:
+        if lm < eff_low_watermark_mb:
             low_water_mib += mib
             low_water_bins += 1
         elif lm < 6.5:
@@ -312,25 +450,29 @@ def parse_occupancy_payload(
     eff_target_l2m = (
         target_deploy_l2m_mb
         if target_deploy_l2m_mb is not None
-        else (float(cfg_l2m) if cfg_l2m is not None else DEFAULT_DEPLOY_L2M_MB)
+        else (float(cfg_l2m) if cfg_l2m is not None else float(th["default_deploy_l2m_mb"]))
     )
     obs_l2m_peak = max(l2m_max) if l2m_max else summary.get("l2m_peak_mb")
     lat_us = float(summary.get("latency_us") or 0.0)
     l2m_audit = audit_deployment_l2m_quota(
-        configured_l2m_mb=float(cfg_l2m) if cfg_l2m is not None else None,
+        configured_l2m_mb=float(cfg_l2m) if cfg_l2m is not None else (0.0 if th["whole_chip_l2m_mb"] <= 0.0 else None),
         target_deploy_l2m_mb=eff_target_l2m,
         observed_l2m_peak_mb=float(obs_l2m_peak) if obs_l2m_peak is not None else None,
         l2m_traffic_mib=l2m_traffic_mib,
         latency_us=lat_us,
+        chip=th["chip_key"],
+        whole_chip_l2m_mb=th["whole_chip_l2m_mb"],
+        l1m_cap_mb=th["l1m_cap_mb"],
     )
 
     low_pct = (100.0 * low_water_mib / total_spill_mib) if total_spill_mib > 1e-9 else 0.0
     return {
         "label": summary.get("label", os.path.basename(occ_path)),
+        "chip_key": th["chip_key"],
         "latency_us": lat_us,
         "bin_us": bin_us,
         "n_bins": n_bins,
-        "l1m_cap_mb": float(summary.get("l1m_cap_mb") or SINGLE_CORE_L1M_CAP_MB),
+        "l1m_cap_mb": float(summary.get("l1m_cap_mb") or th["l1m_cap_mb"]),
         "l1m_avg_mb": float(summary.get("l1m_avg_mb") or 0.0),
         "l1m_p95_mb": float(summary.get("l1m_p95_mb") or 0.0),
         "l1m_peak_mb": float(summary.get("l1m_peak_mb") or 0.0),
@@ -343,7 +485,7 @@ def parse_occupancy_payload(
         "spill_low_watermark_pct": round(low_pct, 2),
         "spill_5_5_to_6_5_mib": round(mid_65_mib, 3),
         "spill_ge_6_5_mib": round(high_65_mib, 3),
-        "low_watermark_threshold_mb": low_watermark_mb,
+        "low_watermark_threshold_mb": eff_low_watermark_mb,
         "low_watermark_bins": low_water_bins,
         "active_spill_bins": spill_bins,
         "segments": segments_out,
@@ -552,13 +694,21 @@ def classify_spill_and_prescribe(
     n_cur_tiles: int = 1,
     valid_doing_ops: int = 0,
     lg_cap: Optional[int] = None,
-    deploy_l2m_mb: float = DEFAULT_DEPLOY_L2M_MB,
-    low_watermark_mb: float = DEFAULT_LOW_WATERMARK_MB,
+    deploy_l2m_mb: Optional[float] = None,
+    low_watermark_mb: Optional[float] = None,
     long_skip_topo_dist: int = DEFAULT_LONG_SKIP_TOPO_DIST,
-    target_l1m_mb: float = DEFAULT_TARGET_L1M_MB,
+    target_l1m_mb: Optional[float] = None,
+    chip: Optional[str] = None,
+    whole_chip_l2m_mb: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Classify a spilling module/LG into one of the 4 v3.2 categories and emit an L1M-first prescription."""
-    is_low_water = l1m_max_mb < low_watermark_mb
+    th = resolve_l1m_l2m_thresholds(chip=chip)
+    eff_l1m_cap = float(th["l1m_cap_mb"])
+    eff_whole_l2m = float(whole_chip_l2m_mb) if whole_chip_l2m_mb is not None else float(th["whole_chip_l2m_mb"])
+    eff_deploy_l2m = float(deploy_l2m_mb) if deploy_l2m_mb is not None else float(th["default_deploy_l2m_mb"])
+    eff_low_wm = float(low_watermark_mb) if low_watermark_mb is not None else float(th["low_watermark_mb"])
+    eff_target_l1m = float(target_l1m_mb) if target_l1m_mb is not None else float(th["target_l1m_mb"])
+    is_low_water = l1m_max_mb < eff_low_wm
 
     if has_hard_op:
         category = "HARD_ZONE_OPERATOR_FUSION"
@@ -569,29 +719,44 @@ def classify_spill_and_prescribe(
         )
         recipe_hint = {"lever": "level_a_or_backend_fusion", "allow_manual_hpc": False}
     elif max_consumer_topo_distance > long_skip_topo_dist:
-        category = "LONG_SKIP_TO_L2M"
-        action = (
-            f"Long-range skip tensor (topo_distance={max_consumer_topo_distance} > {long_skip_topo_dist}): "
-            f"forbid L1M Mega-HPC wrapping (prevents evicting active tiles from 8 MiB L1M); "
-            f"let compiler spill-fallback into locked deployment L2M (`--max-l2m-mb {deploy_l2m_mb:g}`) before DDR."
-        )
-        recipe_hint = {
-            "lever": "l2m_spill_fallback_only",
-            "allow_l1m_hpc": False,
-            "locked_deploy_l2m_mb": deploy_l2m_mb,
-        }
+        if eff_whole_l2m <= 0.0:
+            category = "LONG_SKIP_DDR_NO_L2M"
+            action = (
+                f"Long-range skip tensor (topo_distance={max_consumer_topo_distance} > {long_skip_topo_dist}): "
+                f"J6M has no physical L2M (0 MiB). Forbid L1M Mega-HPC wrapping (prevents evicting active tiles "
+                f"from {eff_l1m_cap:g} MiB L1M); keep skip tensor in DDR or compress channel/precision "
+                f"(never suggest L2M fallback)."
+            )
+            recipe_hint = {
+                "lever": "ddr_skip_keep_or_compress",
+                "allow_l1m_hpc": False,
+                "has_l2m": False,
+                "locked_deploy_l2m_mb": 0.0,
+            }
+        else:
+            category = "LONG_SKIP_TO_L2M"
+            action = (
+                f"Long-range skip tensor (topo_distance={max_consumer_topo_distance} > {long_skip_topo_dist}): "
+                f"forbid L1M Mega-HPC wrapping (prevents evicting active tiles from {eff_l1m_cap:g} MiB L1M); "
+                f"let compiler spill-fallback into locked deployment L2M (`--max-l2m-mb {eff_deploy_l2m:g}`) before DDR."
+            )
+            recipe_hint = {
+                "lever": "l2m_spill_fallback_only",
+                "allow_l1m_hpc": False,
+                "locked_deploy_l2m_mb": eff_deploy_l2m,
+            }
     elif not has_halo_conv and n_cur_tiles > 1 and is_low_water:
         n_new, tile_status = compute_no_halo_closed_loop_tiling(
             n_cur=n_cur_tiles,
             l1m_max_mb=l1m_max_mb,
             has_halo_conv=False,
-            target_l1m_mb=target_l1m_mb,
+            target_l1m_mb=eff_target_l1m,
         )
         category = "BYPASS_OR_NO_HALO_TILING"
         action = (
-            f"Halo-free low-watermark tiling spill (`L1M_max={l1m_max_mb:.2f} MiB < {low_watermark_mb:.1f} MiB`): "
+            f"Halo-free low-watermark tiling spill (`L1M_max={l1m_max_mb:.2f} MiB < {eff_low_wm:.1f} MiB`): "
             f"force `MemorySpace.L1M` micro-block `HpcContext` or closed-loop tile scaling "
-            f"`N_cur={n_cur_tiles} -> N_new={n_new}` ({tile_status}) to fill 8 MiB L1M."
+            f"`N_cur={n_cur_tiles} -> N_new={n_new}` ({tile_status}) to fill {eff_l1m_cap:g} MiB L1M."
         )
         recipe_hint = {
             "lever": "l1m_micro_block_or_no_halo_tiling",
@@ -654,22 +819,40 @@ def run_tri_source_l1m_analysis(
     configured_l2m_mb: Optional[float] = None,
     target_deploy_l2m_mb: Optional[float] = None,
     max_lg_param: Optional[int] = None,
-    low_watermark_mb: float = DEFAULT_LOW_WATERMARK_MB,
-    target_l1m_mb: float = DEFAULT_TARGET_L1M_MB,
+    low_watermark_mb: Optional[float] = None,
+    target_l1m_mb: Optional[float] = None,
     long_skip_topo_dist: int = DEFAULT_LONG_SKIP_TOPO_DIST,
     hbm_path: Optional[str] = None,
     hwperf_log_path: Optional[str] = None,
     perf_json_path: Optional[str] = None,
     sim_l2m_quotas_mb: Sequence[float] = DEFAULT_QUOTAS_MB,
+    chip: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Run end-to-end tri-source 8 MiB/core L1M Occupancy + locked deployment L2M fallback analysis."""
+    """Run end-to-end tri-source chip-aware L1M Occupancy + locked deployment L2M fallback analysis."""
+    occ_raw_summary: Dict[str, Any] = {}
+    if occ_path and os.path.isfile(occ_path):
+        try:
+            with open(occ_path, "r", encoding="utf-8") as f:
+                occ_raw_summary = (json.load(f) or {}).get("summary", {}) or {}
+        except (OSError, ValueError):
+            occ_raw_summary = {}
+
+    th = resolve_l1m_l2m_thresholds(occ_summary=occ_raw_summary, chip=chip)
+    eff_low_wm = float(low_watermark_mb) if low_watermark_mb is not None else float(th["low_watermark_mb"])
+    eff_target_l1m = float(target_l1m_mb) if target_l1m_mb is not None else float(th["target_l1m_mb"])
+    eff_whole_l2m = float(th["whole_chip_l2m_mb"])
+
     if ref_hbm_path and os.path.isfile(ref_hbm_path) and target_deploy_l2m_mb is None:
         from qat_bc_graph_passes import inspect_reference_hbm
 
         ref_info = inspect_reference_hbm(ref_hbm_path)
-        target_deploy_l2m_mb = float(ref_info.get("l2m_mib", DEFAULT_DEPLOY_L2M_MB))
+        target_deploy_l2m_mb = float(ref_info.get("l2m_mib", th["default_deploy_l2m_mb"]))
 
-    eff_deploy_l2m_mb = target_deploy_l2m_mb if target_deploy_l2m_mb is not None else DEFAULT_DEPLOY_L2M_MB
+    eff_deploy_l2m_mb = (
+        0.0
+        if eff_whole_l2m <= 0.0
+        else (float(target_deploy_l2m_mb) if target_deploy_l2m_mb is not None else float(th["default_deploy_l2m_mb"]))
+    )
     eff_configured_l2m_mb = configured_l2m_mb if configured_l2m_mb is not None else eff_deploy_l2m_mb
 
     bc_prof = extract_bc_topology_profile(
@@ -684,14 +867,18 @@ def run_tri_source_l1m_analysis(
     if occ_path and os.path.isfile(occ_path):
         occ_summary = parse_occupancy_payload(
             occ_path=occ_path,
-            low_watermark_mb=low_watermark_mb,
+            low_watermark_mb=eff_low_wm,
             target_deploy_l2m_mb=eff_deploy_l2m_mb,
+            chip=th["chip_key"],
         )
         l2m_audit = occ_summary["l2m_quota_audit"]
     else:
         l2m_audit = audit_deployment_l2m_quota(
             configured_l2m_mb=eff_configured_l2m_mb,
             target_deploy_l2m_mb=eff_deploy_l2m_mb,
+            chip=th["chip_key"],
+            whole_chip_l2m_mb=eff_whole_l2m,
+            l1m_cap_mb=th["l1m_cap_mb"],
         )
 
     cg_summary: Optional[Dict[str, Any]] = None
@@ -729,7 +916,7 @@ def run_tri_source_l1m_analysis(
         if prefix == "<no_mod>" or mp["op_count"] < 4:
             continue
         tokens = [t for t in prefix.split(".") if t]
-        l1m_est = 4.5
+        l1m_est = 4.5 if eff_l1m_cap_gt_6(th["l1m_cap_mb"]) else 3.4
         spill_est = 0.0
         if occ_summary is not None:
             matched_l1m = [occ_summary["seg_l1m_by_token"][t] for t in tokens if t in occ_summary["seg_l1m_by_token"]]
@@ -753,9 +940,11 @@ def run_tri_source_l1m_analysis(
             valid_doing_ops=int(lg_agg.get("max_valid_doing", 0)),
             lg_cap=cg_summary["inferred_lg_cap"] if cg_summary else max_lg_param,
             deploy_l2m_mb=eff_deploy_l2m_mb,
-            low_watermark_mb=low_watermark_mb,
+            low_watermark_mb=eff_low_wm,
             long_skip_topo_dist=long_skip_topo_dist,
-            target_l1m_mb=target_l1m_mb,
+            target_l1m_mb=eff_target_l1m,
+            chip=th["chip_key"],
+            whole_chip_l2m_mb=eff_whole_l2m,
         )
         presc["qat_op_range"] = [mp["qat_op_begin"], mp["qat_op_end"]]
         presc["conv_count"] = mp["conv_count"]
@@ -772,21 +961,30 @@ def run_tri_source_l1m_analysis(
 
     l2m_reuse_audit: Optional[Dict[str, Any]] = None
     eff_eval_hbm = hbm_path or ref_hbm_path
-    if eff_eval_hbm and hwperf_log_path and perf_json_path:
-        l2m_reuse_audit = run_l2m_reuse_analysis(
-            hbm_path=eff_eval_hbm,
-            hwperf_log_path=hwperf_log_path,
-            perf_json_path=perf_json_path,
-            quotas_mb=sim_l2m_quotas_mb,
-        )
-    elif occ_path and os.path.isfile(occ_path):
-        l2m_reuse_audit = run_l2m_reuse_analysis(
-            occ_json_path=occ_path,
-            quotas_mb=sim_l2m_quotas_mb,
-        )
+    if eff_whole_l2m > 0.0:
+        if eff_eval_hbm and hwperf_log_path and perf_json_path:
+            l2m_reuse_audit = run_l2m_reuse_analysis(
+                hbm_path=eff_eval_hbm,
+                hwperf_log_path=hwperf_log_path,
+                perf_json_path=perf_json_path,
+                quotas_mb=sim_l2m_quotas_mb,
+            )
+        elif occ_path and os.path.isfile(occ_path):
+            l2m_reuse_audit = run_l2m_reuse_analysis(
+                occ_json_path=occ_path,
+                quotas_mb=sim_l2m_quotas_mb,
+            )
 
     return {
         "schema_version": "3.2",
+        "chip_key": th["chip_key"],
+        "thresholds": {
+            "l1m_cap_mb": th["l1m_cap_mb"],
+            "compiler_limit_mb": th["compiler_limit_mb"],
+            "low_watermark_mb": eff_low_wm,
+            "target_l1m_mb": eff_target_l1m,
+            "whole_chip_l2m_mb": eff_whole_l2m,
+        },
         "qat_bc": qat_bc_path,
         "conv_bc": conv_bc_path,
         "ref_hbm": ref_hbm_path,
@@ -805,9 +1003,15 @@ def run_tri_source_l1m_analysis(
     }
 
 
+def eff_l1m_cap_gt_6(cap_mb: float) -> bool:
+    return float(cap_mb) > 6.5
+
+
 def print_analysis_report(rep: Dict[str, Any], top_n: int = 15) -> None:
     l2m = rep["l2m_quota_audit"]
-    print("=== v3.2 Tri-Source 8 MiB/Core L1M Occupancy & L2M Spill-Fallback Audit ===")
+    th = rep.get("thresholds") or {}
+    l1m_cap_label = f"{th.get('l1m_cap_mb', SINGLE_CORE_L1M_CAP_MB):g} MiB/Core"
+    print(f"=== v3.2 Tri-Source {l1m_cap_label} L1M Occupancy & L2M Spill-Fallback Audit ===")
     print(f"Memory Hierarchy : {l2m['memory_hierarchy']}")
     print(f"L2M Deploy Quota : [{l2m['status']}] {l2m['message']}")
     sw = l2m.get("system_sweet_spot", {})
@@ -864,18 +1068,19 @@ def print_analysis_report(rep: Dict[str, Any], top_n: int = 15) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        description="v3.2 Tri-source 8 MiB/core L1M Occupancy & locked deployment L2M fallback analyzer."
+        description="v3.2 Tri-source chip-aware L1M Occupancy & locked deployment L2M fallback analyzer."
     )
     ap.add_argument("--bc", required=True, help="Input pre-convert QAT HBIR .bc")
     ap.add_argument("--conv-bc", default=None, help="Optional converted backend .bc for exact LG opId -> Mod mapping")
     ap.add_argument("--ref-hbm", default=None, help="Optional deployment reference .hbm to auto-lock L2M quota")
     ap.add_argument("--occ-json", default=None, help="Optional bpu-onchip-mem-occupancy occ.json")
     ap.add_argument("--codegen-json", default=None, help="Optional model-codegen-info.json (enable_opt_info_dump=True)")
+    ap.add_argument("--chip", default=None, help="Target chip/march override (j6p, j6h/nash-h/b30h, j6m/nash-m/b30g2, s6p)")
     ap.add_argument("--target-deploy-l2m-mb", type=float, default=None, help="Locked deployment L2M quota in MiB (auto-detected from --ref-hbm when omitted)")
     ap.add_argument("--configured-l2m-mb", type=float, default=None, help="Configured max_l2m_size in MiB to audit")
     ap.add_argument("--max-lg", type=int, default=None, help="Known max_layer_group_size used during compile")
-    ap.add_argument("--low-watermark-mb", type=float, default=DEFAULT_LOW_WATERMARK_MB)
-    ap.add_argument("--target-l1m-mb", type=float, default=DEFAULT_TARGET_L1M_MB)
+    ap.add_argument("--low-watermark-mb", type=float, default=None, help="Override L1M low-watermark threshold (auto: 4.1 J6M, 5.5 J6P/J6H/S6P)")
+    ap.add_argument("--target-l1m-mb", type=float, default=None, help="Override target L1M fill MiB (auto: 5.1 J6M, 6.8 J6P/J6H/S6P)")
     ap.add_argument("--long-skip-topo-dist", type=int, default=DEFAULT_LONG_SKIP_TOPO_DIST)
     ap.add_argument("--top", type=int, default=15)
     ap.add_argument("--out-json", default=None, help="Output JSON report path")
@@ -896,6 +1101,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         low_watermark_mb=args.low_watermark_mb,
         target_l1m_mb=args.target_l1m_mb,
         long_skip_topo_dist=args.long_skip_topo_dist,
+        chip=args.chip,
     )
     print_analysis_report(rep, top_n=args.top)
     if args.out_json:

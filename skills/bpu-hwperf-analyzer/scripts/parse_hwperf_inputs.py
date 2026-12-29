@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Layer-1 whole-chip & multi-core HWPERF analyzer (J6P + S6P + MoE compatible).
+"""Layer-1 whole-chip & multi-core HWPERF analyzer (J6P + J6H + J6M + S6P + MoE compatible).
 
 Supports two usage modes:
   1. Unified API `build_l1_payload(...)`: produces whole-chip & per-core segments,

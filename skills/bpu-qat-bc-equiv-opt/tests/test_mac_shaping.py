@@ -262,6 +262,34 @@ class TestPhase3AMacShaping(unittest.TestCase):
         self.assertEqual(p_w16["w2d"] % ms.B30_W_TILE, 0)
         self.assertGreaterEqual(p_w16["geom_eff_after"], 0.99)
 
+    def test_resolve_b30_mac_topology_j6h_and_fusion_warnings(self) -> None:
+        import equiv_passes_fusion as epf  # noqa: E402
+
+        for alias in ("j6h", "J6H", "nash-h", "nash_h", "b30h", "BPU_MARCH_BPU30H"):
+            topo = ms.resolve_b30_mac_topology(alias)
+            self.assertEqual(topo["chip_key"], "j6h", f"alias={alias}")
+            self.assertEqual(topo["num_cores"], 3)
+            self.assertEqual(topo["tae_engines_per_core"], 4)
+            self.assertEqual(topo["vpu_ees_per_instance"], 2)
+            self.assertTrue(topo["has_fp24_vae"])
+            self.assertEqual(topo["l1m_per_core_mb"], 8.0)
+            self.assertEqual(topo["whole_chip_l2m_mb"], 24.0)
+
+        # J6P/J6M/S6P num_cores preserved
+        self.assertEqual(ms.resolve_b30_mac_topology("nash-p")["num_cores"], 4)
+        self.assertEqual(ms.resolve_b30_mac_topology("nash-m")["num_cores"], 1)
+        self.assertEqual(ms.resolve_b30_mac_topology("nash-starry-p")["num_cores"], 4)
+
+        # J6H shares B30PA FP24/FP16-VAE so emits no J6M-only fusion warnings
+        self.assertEqual(
+            epf.get_march_fusion_warnings("nash-h", enable_rmsnorm=True, enable_mixed_out_fq=True),
+            [],
+        )
+        self.assertEqual(
+            len(epf.get_march_fusion_warnings("nash-m", enable_rmsnorm=True, enable_mixed_out_fq=True)),
+            2,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

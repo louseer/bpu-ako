@@ -464,13 +464,30 @@ def align_io_to_reference_hbm(
 # ---------------------------------------------------------------------------
 # 2. Adaptive MemorySpace & Fine-Grained L1M Block Partitioning
 # ---------------------------------------------------------------------------
-def choose_adaptive_hpc_memory(max_l2m_bytes: Optional[int]) -> str:
-    """Select effective HpcInfo MemorySpace string given `max_l2m_size` constraint.
+_J6M_MARCH_TOKENS = frozenset({"j6m", "nash-m", "nash_m", "b30g2", "b30ga"})
 
-    Under `max_l2m_size == 0` (standard OTA2.2 multi-model deployment), binding
-    `MemorySpace.L2M` is ignored by `b30-opt`; `MemorySpace.L1M` keeps intermediate
-    tiles resident in 8 MiB L1M SRAM (`god-lidar` `lidar_neck.blocks`: `-22.9 us`).
+
+def _is_j6m_march(march: Optional[str]) -> bool:
+    norm = (march or "").strip().lower()
+    return norm in _J6M_MARCH_TOKENS or norm.startswith(("nash-m", "nash_m", "b30g2", "b30ga"))
+
+
+def choose_adaptive_hpc_memory(
+    max_l2m_bytes: Optional[int],
+    march: Optional[str] = None,
+    whole_chip_l2m_mb: Optional[float] = None,
+) -> str:
+    """Select effective HpcInfo MemorySpace string given `max_l2m_size` / chip constraint.
+
+    Under `max_l2m_size == 0` (standard OTA2.2 multi-model deployment) or on J6M
+    (`nash-m` / `b30g2`, which has no physical L2M), binding `MemorySpace.L2M` is
+    invalid/ignored by `b30-opt`; `MemorySpace.L1M` keeps intermediate tiles resident
+    in on-chip L1M SRAM (`god-lidar` `lidar_neck.blocks`: `-22.9 us`).
     """
+    if whole_chip_l2m_mb is not None and float(whole_chip_l2m_mb) <= 0.0:
+        return "L1M"
+    if march is not None and _is_j6m_march(march):
+        return "L1M"
     if max_l2m_bytes is not None and max_l2m_bytes <= 0:
         return "L1M"
     return "L2M"

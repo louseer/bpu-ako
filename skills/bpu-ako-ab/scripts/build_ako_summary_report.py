@@ -349,6 +349,21 @@ def build_summary_html(
     title_override: str = "",
 ) -> str:
     plan = _read_json(os.path.join(e0_ws, "plan.json"))
+    iface_spec = _read_json(os.path.join(e0_ws, "shared", "workloads", "iface_spec.json"))
+    in_cnt = plan.get("input_count")
+    out_cnt = plan.get("output_count")
+    if in_cnt is None or out_cnt is None:
+        if isinstance(iface_spec.get("inputs"), list) and in_cnt is None:
+            in_cnt = len(iface_spec["inputs"])
+        if isinstance(iface_spec.get("outputs"), list) and out_cnt is None:
+            out_cnt = len(iface_spec["outputs"])
+        wls = iface_spec.get("workloads") or []
+        if wls and isinstance(wls[0], dict):
+            if in_cnt is None and isinstance(wls[0].get("inputs"), list):
+                in_cnt = len(wls[0]["inputs"])
+            if out_cnt is None and isinstance(wls[0].get("outputs"), list):
+                out_cnt = len(wls[0]["outputs"])
+    port_sig_label = f"同 {in_cnt} 入 / {out_cnt} 出端口签名" if (in_cnt is not None and out_cnt is not None) else "同输入/输出端口签名"
     exp_name = plan.get("exp") or os.path.basename(os.path.abspath(e0_ws))
     model_name = plan.get("model_name") or exp_name
     chip = plan.get("chip") or "J6P"
@@ -740,7 +755,7 @@ pre {{ overflow-x: auto; font-size: 12px; background: var(--surface-0); padding:
     <h2>2. 部署契约、测试环境与公平对比口径</h2>
     <ul>
       <li><b>实测硬件基准</b>：芯片 <code>{_esc(chip)}</code>（<code>{_esc(plan.get('march_perf', 'nash-p'))}</code>），开发板 <code>{_esc(board)}</code>（Core <code>{_esc(cores)}</code>，板端实测主频 <code>{clock_ghz} GHz</code>），严禁使用 <code>RemoteBPU</code>。</li>
-      <li><b>同版本同契约拆账</b>：所有收益均以同编译器版本、同 29 入 / 8 出端口签名、同 L2M 配额的 <code>baseline</code>（<code>{base_us:,.1f} µs</code>）为基准核算，杜绝跨工具链版本漂移混入优化收益。</li>
+      <li><b>同版本同契约拆账</b>：所有收益均以同编译器版本、{port_sig_label}、同 L2M 配额的 <code>baseline</code>（<code>{base_us:,.1f} µs</code>）为基准核算，杜绝跨工具链版本漂移混入优化收益。</li>
       <li><b>安全红线勾选</b>：① <code>shared/MANIFEST.sha256</code> 只读校验 PASS；② <code>forbid_post_convert_bc_edit = True</code>（0 触碰 convert 后 <code>.bc</code>）；③ <code>0 CPU hbtl</code>；④ 主干纯 E0 与后置 <code>ako/e1-opt</code> 分支严格隔离。</li>
     </ul>
   </section>

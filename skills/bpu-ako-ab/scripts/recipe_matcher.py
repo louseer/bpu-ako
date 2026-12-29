@@ -373,6 +373,56 @@ def score_kb_entry(
     }
 
 
+_MARCH_ALIASES: Dict[str, str] = {
+    "j6p": "nash-p",
+    "nash-p": "nash-p",
+    "nash_p": "nash-p",
+    "b30p": "nash-p",
+    "b30pa": "nash-p",
+    "bpu_march_bpu30p": "nash-p",
+    "j6h": "nash-h",
+    "nash-h": "nash-h",
+    "nash_h": "nash-h",
+    "b30h": "nash-h",
+    "bpu_march_bpu30h": "nash-h",
+    "j6m": "nash-m",
+    "nash-m": "nash-m",
+    "nash_m": "nash-m",
+    "b30g2": "nash-m",
+    "b30ga": "nash-m",
+    "bpu_march_bpu30g2": "nash-m",
+    "j6e": "nash-e",
+    "nash-e": "nash-e",
+    "nash_e": "nash-e",
+    "b30g": "nash-e",
+    "bpu_march_bpu30g": "nash-e",
+    "s6p": "nash-starry-p",
+    "starry-p": "nash-starry-p",
+    "nash-starry-p": "nash-starry-p",
+    "nash_starry_p": "nash-starry-p",
+    "b30gua": "nash-starry-p",
+    "bpu_march_bpu30gua": "nash-starry-p",
+}
+
+# B30PA sibling bins (`nash-p` 4-core <-> `nash-h` 3-core) share identical per-core
+# micro-architecture, L1M (8 MiB), L2M (24 MiB) & DDR (204 GB/s) and may cross-seed
+# as WARM_START_AKO (never STRICT_REPRO / RETRAIN_REPLAY).
+_B30PA_SIBLING_MARCHES = frozenset({"nash-p", "nash-h"})
+
+
+def _canon_march(raw: Optional[str]) -> str:
+    s = str(raw or "").strip().lower()
+    if not s:
+        return ""
+    return _MARCH_ALIASES.get(s, s)
+
+
+def _is_cross_bin_b30pa_transfer(entry_march: str, target_march: str) -> bool:
+    em = _canon_march(entry_march)
+    tm = _canon_march(target_march)
+    return bool(em and tm and em != tm and em in _B30PA_SIBLING_MARCHES and tm in _B30PA_SIBLING_MARCHES)
+
+
 def _passes_hard_filters(
     entry: Dict[str, Any],
     march: str,
@@ -383,9 +433,11 @@ def _passes_hard_filters(
 ) -> Tuple[bool, str]:
     if str(entry.get("backend") or "qat_bc") != "qat_bc":
         return False, f"backend={entry.get('backend')}!=qat_bc"
-    entry_march = str(entry.get("march") or "").strip()
-    if march and entry_march and entry_march != march:
-        return False, f"march={entry_march}!={march}"
+    entry_march = _canon_march(entry.get("march"))
+    target_march = _canon_march(march)
+    if target_march and entry_march and entry_march != target_march:
+        if not (entry_march in _B30PA_SIBLING_MARCHES and target_march in _B30PA_SIBLING_MARCHES):
+            return False, f"march={entry_march}!={target_march}"
     entry_tier = str(entry.get("tier") or "e0").lower()
     if entry_tier == "e1" and not allow_e1:
         return False, "tier=e1 excluded (pass --allow-e1 to enable)"
@@ -407,21 +459,23 @@ def _passes_hard_filters(
 def _rank_candidates(scored: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Apply deterministic tie-breaking:
       1. Tier rank (STRICT_REPRO < RETRAIN_REPLAY < WARM_START_AKO < COLD_START_AKO)
-      2. Toolchain digest match (True > False)
-      3. Composite score (buckets of `SCORE_TIE_MARGIN` so close scores within 0.03
+      2. Exact march match before cross-bin B30PA sibling transfer (`nash-p` <-> `nash-h`)
+      3. Toolchain digest match (True > False)
+      4. Composite score (buckets of `SCORE_TIE_MARGIN` so close scores within 0.03
          defer to higher real-board `gain_pct`!)
-      4. `gain_pct` descending
-      5. `score` descending (exact tiebreaker inside same gain)
-      6. `exported_at_utc` descending
-      7. `(model_id, tier)` ascending
+      5. `gain_pct` descending
+      6. `score` descending (exact tiebreaker inside same gain)
+      7. `exported_at_utc` descending
+      8. `(model_id, tier)` ascending
     """
     if not scored:
         return []
 
-    # First sort by primary keys to form score-margin clusters within same (tier_rank, toolchain_match)
+    # First sort by primary keys to form score-margin clusters within same (tier_rank, cross_bin, toolchain_match)
     def base_key(c: Dict[str, Any]) -> Tuple[Any, ...]:
         return (
             c["tier_rank"],
+            1 if c.get("cross_bin_march_transfer") else 0,
             0 if c["toolchain_match"] else 1,
             -c["score"],
             -c.get("speedup_pct", -c["gain_pct"]),
@@ -431,16 +485,24 @@ def _rank_candidates(scored: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
     ordered = sorted(scored, key=base_key)
 
-    # Apply the 0.03 score tie-margin rule inside each (tier_rank, toolchain_match) group:
+    # Apply the 0.03 score tie-margin rule inside each (tier_rank, cross_bin, toolchain_match) group:
     # any candidate within `SCORE_TIE_MARGIN` of the remaining top score competes on
     # (speedup_pct desc, score desc, exported_at_utc desc, model_id asc).
     result: List[Dict[str, Any]] = []
     idx = 0
     n = len(ordered)
     while idx < n:
-        grp_key = (ordered[idx]["tier_rank"], ordered[idx]["toolchain_match"])
+        grp_key = (
+            ordered[idx]["tier_rank"],
+            bool(ordered[idx].get("cross_bin_march_transfer")),
+            ordered[idx]["toolchain_match"],
+        )
         j = idx + 1
-        while j < n and (ordered[j]["tier_rank"], ordered[j]["toolchain_match"]) == grp_key:
+        while j < n and (
+            ordered[j]["tier_rank"],
+            bool(ordered[j].get("cross_bin_march_transfer")),
+            ordered[j]["toolchain_match"],
+        ) == grp_key:
             j += 1
         pool = list(ordered[idx:j])
         while pool:
@@ -533,6 +595,11 @@ def match_bc_against_kb(
             target_norm_mods=target_norm_mods,
             current_toolchain_digest=eff_tc_digest,
         )
+        cross_bin = _is_cross_bin_b30pa_transfer(str(entry.get("march") or ""), march)
+        item["cross_bin_march_transfer"] = cross_bin
+        if cross_bin and item["route"] in ("STRICT_REPRO", "RETRAIN_REPLAY"):
+            item["route"] = "WARM_START_AKO"
+            item["tier_rank"] = TIER_RANK_ORDER["WARM_START_AKO"]
         # Attach resolved absolute paths for direct execution / warm-start seeding
         if item.get("script_path"):
             item["script_abs_path"] = os.path.join(kb_dir, str(item["script_path"]))
@@ -551,7 +618,7 @@ def match_bc_against_kb(
         "kb_index_path": index_path,
         "kb_dir": kb_dir,
         "kb_source": kb_source,
-        "march": march,
+        "march": _canon_march(march) or march,
         "allow_e1": allow_e1,
         "warm_start_threshold": WARM_START_THRESHOLD,
         "decision": decision,

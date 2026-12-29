@@ -44,23 +44,31 @@ B30_DWS_CONV_MODES: Tuple[Tuple[str, int, int, int, int], ...] = (
 )
 
 
-def compute_three_tier_tops(freq_ghz: float, n_cores: int = 1) -> Dict[str, float]:
+def compute_three_tier_tops(
+    freq_ghz: float,
+    n_cores: int = 1,
+    *,
+    int8_tops_per_ghz: float = INT8_TOPS_PER_GHZ,
+) -> Dict[str, float]:
     """Return physical TAE peak TOPS across `n_cores` for INT8, I16F, and I16FW."""
     cores = max(1, int(n_cores))
     f_ghz = max(0.1, float(freq_ghz))
+    int8_per_ghz = float(int8_tops_per_ghz or INT8_TOPS_PER_GHZ)
+    i16f_per_ghz = int8_per_ghz / 2.0
+    i16fw_per_ghz = int8_per_ghz / 4.0
     return {
-        "int8": round(INT8_TOPS_PER_GHZ * f_ghz * cores, 6),
-        "int16": round(I16F_TOPS_PER_GHZ * f_ghz * cores, 6),
-        "i16f": round(I16F_TOPS_PER_GHZ * f_ghz * cores, 6),
-        "i16fw": round(I16FW_TOPS_PER_GHZ * f_ghz * cores, 6),
+        "int8": round(int8_per_ghz * f_ghz * cores, 6),
+        "int16": round(i16f_per_ghz * f_ghz * cores, 6),
+        "i16f": round(i16f_per_ghz * f_ghz * cores, 6),
+        "i16fw": round(i16fw_per_ghz * f_ghz * cores, 6),
     }
 
 
 def _normalize_dtype_tier(raw_dtype: Optional[str]) -> str:
     dt = str(raw_dtype or "int8").strip().lower()
-    if dt in ("i16fw", "int16xint16", "si16xsi16", "double_int16"):
+    if dt in ("i16fw", "int16xint16", "int16x16", "si16xsi16", "si16x16", "i16x16", "double_int16"):
         return "i16fw"
-    if dt in ("int16", "i16f", "si16", "int16xint8", "si16xsi8", "fp16", "f16"):
+    if dt in ("int16", "i16f", "si16", "int16xint8", "int16x8", "si16xsi8", "si16x8", "i16x8", "fp16", "f16"):
         return "i16f"
     return "int8"
 
@@ -224,11 +232,23 @@ def compute_b30_conv_geom_efficiency(
 def _extract_core_unit_intervals(
     l1_payload: Mapping[str, Any],
     l2_payload: Optional[Mapping[str, Any]] = None,
-) -> Tuple[int, List[float], Dict[int, Dict[str, List[Tuple[float, float]]]]]:
+) -> Tuple[int, List[float], Dict[int, Dict[str, List[Tuple[float, float]]]], str]:
     n_cores = max(1, int(l1_payload.get("n_cores") or 1))
     l1_events = list(l1_payload.get("events") or [])
-    l2_events = list((l2_payload or {}).get("events") or []) if not l1_events else []
-    units = list(l1_payload.get("units") or ((l2_payload or {}).get("units") if l2_events else []) or [])
+    raw_l2_events = list((l2_payload or {}).get("events") or [])
+    l1_is_coarsened = any(int(ev.get("n") or 1) > 1 for ev in l1_events if isinstance(ev, Mapping))
+    # Prefer high-resolution 1:1 ACU L2 events over coarsened L1 HTML visualization bars on 1-core
+    # runs (and always fall back to L2 on stripped `debug=False` HBMs where L1 `events` is empty).
+    use_l2 = bool(raw_l2_events) and (
+        not l1_events or (n_cores == 1 and (l1_is_coarsened or len(raw_l2_events) > len(l1_events)))
+    )
+    l2_events = raw_l2_events if use_l2 else []
+    units = list(
+        ((l2_payload or {}).get("units") if use_l2 else None)
+        or l1_payload.get("units")
+        or ((l2_payload or {}).get("units") if raw_l2_events else None)
+        or []
+    )
     node_start = float(l1_payload.get("node_start") or 0.0)
     lat_us = float(
         l1_payload.get("latency_us")
@@ -240,19 +260,19 @@ def _extract_core_unit_intervals(
     }
     core_max_end = [0.0] * n_cores
 
-    for ev in l1_events:
-        c = int(ev.get("core") or 0)
-        u_idx = int(ev.get("unit") or 0)
-        if c < 0 or c >= n_cores or u_idx < 0 or u_idx >= len(units):
-            continue
-        s = max(0.0, float(ev.get("start") or 0.0) - node_start)
-        e = max(s, float(ev.get("end") or 0.0) - node_start)
-        if e - s > EPS_US:
-            by_core[c][units[u_idx]].append((s, e))
-            core_max_end[c] = max(core_max_end[c], e)
+    if not use_l2:
+        for ev in l1_events:
+            c = int(ev.get("core") or 0)
+            u_idx = int(ev.get("unit") or 0)
+            if c < 0 or c >= n_cores or u_idx < 0 or u_idx >= len(units):
+                continue
+            s = max(0.0, float(ev.get("start") or 0.0) - node_start)
+            e = max(s, float(ev.get("end") or 0.0) - node_start)
+            if e - s > EPS_US:
+                by_core[c][units[u_idx]].append((s, e))
+                core_max_end[c] = max(core_max_end[c], e)
 
-    # Seamless fallback to L2 1:1 ACU disassembly events (`[unit_idx, seg_idx, start_us, end_us, ...]`)
-    # on `debug=False` production stripped HBMs where L1 `details` is empty!
+    # High-resolution L2 1:1 ACU disassembly events (`[unit_idx, seg_idx, start_us, end_us, ...]`).
     # Since L2 disassembly captures representative core 0 only, analyze timeline over eff_cores = 1
     # so unlogged cores 1..N-1 are never miscounted as 100% idle pure bubble!
     if l2_events:
@@ -277,7 +297,7 @@ def _extract_core_unit_intervals(
     if lat_us > max(core_max_end, default=0.0):
         idx_max = core_max_end.index(max(core_max_end))
         core_max_end[idx_max] = lat_us
-    return n_cores, core_max_end, by_core
+    return n_cores, core_max_end, by_core, ("l2_acu" if use_l2 else "l1_events")
 
 
 def _compute_ideal_mac_us(
@@ -449,13 +469,18 @@ def analyze_mac_waterfall(
     freq_ghz = float(freq_hz) / 1e9
 
     reported_n_cores = max(1, int(l1_payload.get("n_cores") or 1))
-    n_cores, core_spans, by_core = _extract_core_unit_intervals(l1_payload, l2_payload)
+    n_cores, core_spans, by_core, timeline_source = _extract_core_unit_intervals(l1_payload, l2_payload)
     span_us = max(float(l1_payload.get("latency_us") or 0.0), max(core_spans, default=0.0))
     mean_core_span = sum(core_spans) / float(n_cores) if core_spans else span_us
     tail_skew_us = max(0.0, span_us - mean_core_span)
 
-    per_core_peaks = compute_three_tier_tops(freq_ghz=freq_ghz, n_cores=1)
-    whole_peaks = compute_three_tier_tops(freq_ghz=freq_ghz, n_cores=reported_n_cores)
+    int8_tops_per_ghz = float(spec.get("int8_tops_per_ghz") or INT8_TOPS_PER_GHZ)
+    per_core_peaks = compute_three_tier_tops(
+        freq_ghz=freq_ghz, n_cores=1, int8_tops_per_ghz=int8_tops_per_ghz
+    )
+    whole_peaks = compute_three_tier_tops(
+        freq_ghz=freq_ghz, n_cores=reported_n_cores, int8_tops_per_ghz=int8_tops_per_ghz
+    )
     segments = [dict(s) for s in (l1_payload.get("segments") or [])]
     l2_segs_by_name = (
         {str(s2.get("seg")): s2 for s2 in (l2_payload.get("segments") or [])}
@@ -547,6 +572,7 @@ def analyze_mac_waterfall(
     equiv_tops = round(equiv_int8_ops / (span_us * 1e6), 3) if (equiv_int8_ops > 0 and span_us > EPS_US) else None
 
     whole_chip_obj: Dict[str, Any] = {
+        "timeline_source": timeline_source,
         "span_us": round(span_us, 6),
         "tae_busy_us": round(tae_busy_mean, 6),
         "ideal_mac_us": round(raw_ideal_us, 6),

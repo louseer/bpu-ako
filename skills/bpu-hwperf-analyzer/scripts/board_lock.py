@@ -56,9 +56,16 @@ BOARD_SAFE_REMOTE_ROOT = {
     "10.64.61.25": "/tmp",
     "10.103.122.120": "/tmp",
     "10.64.32.229": "/map/oe-skill-test",
+    "10.103.122.129": "/map/oe-skill-test",
     "10.64.32.115": "/map/oe-skill-test",
     "10.64.32.232": "/map/oe-skill-test",
     "10.64.61.147": "/map/oe-skill-test",
+    "10.64.32.91": "/map/oe-skill-test",
+    "10.64.32.86": "/map/oe-skill-test",
+    "10.64.32.90": "/map/oe-skill-test",
+    "10.103.43.129": "/map/oe-skill-test",
+    "10.103.43.130": "/map/oe-skill-test",
+    "10.64.32.133": "/map/oe-skill-test",
 }
 
 # Default campaign priorities (lower number = higher priority)

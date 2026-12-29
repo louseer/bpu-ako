@@ -522,11 +522,44 @@ def _mod_allowed(
     return True
 
 
+_J6M_MARCH_TOKENS = frozenset({"j6m", "nash-m", "nash_m", "b30g2", "b30ga"})
+
+
+def get_march_fusion_warnings(
+    march: Optional[str],
+    *,
+    enable_rmsnorm: bool = False,
+    enable_mixed_out_fq: bool = False,
+) -> List[str]:
+    """Emit architecture-specific cautions for opt-in E1 fusions on J6M/B30GA.
+
+    J6H (nash-h / b30h) shares the B30PA FP24/FP16-VAE + 2x(2EE) VPU pipeline with J6P
+    and therefore emits no J6M-only hardware warnings.
+    """
+    norm = str(march or "").strip().lower()
+    is_j6m = norm in _J6M_MARCH_TOKENS or norm.startswith(("nash-m", "nash_m", "b30g2", "b30ga"))
+    if not is_j6m:
+        return []
+    warnings: List[str] = []
+    if enable_rmsnorm:
+        warnings.append(
+            "J6M (B30GA) lacks FP24/FP16-VAE hardware path and has 2 VPU x 1 EE/core: "
+            "verify E1-RMSNORM cosine and on-board latency on J6M before accepting."
+        )
+    if enable_mixed_out_fq:
+        warnings.append(
+            "J6M (B30GA) lacks FP24/FP16-VAE hardware path: verify E1-MIXED-FUSE requantization "
+            "accuracy (3-Seed min_cos >= 0.999) and on-board latency on J6M before accepting."
+        )
+    return warnings
+
+
 def apply_decomposed_rmsnorm_fusion(
     module,
     max_sites: Optional[int] = None,
     allow_mod_prefixes: Sequence[str] = (),
     deny_mod_prefixes: Sequence[str] = (),
+    march: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Pass `E1-RMSNORM` (E1 Opt-In): Fold `x * rsqrt(mean(x^2) + eps)` into native `hbir.rms_norm`."""
     assert_pre_convert_qat_bc(module)
@@ -570,7 +603,11 @@ def apply_decomposed_rmsnorm_fusion(
             })
 
     module.module.operation.verify()
-    return {"fused_rmsnorm_count": len(rewritten), "sites": rewritten}
+    res: Dict[str, Any] = {"fused_rmsnorm_count": len(rewritten), "sites": rewritten}
+    m_warns = get_march_fusion_warnings(march, enable_rmsnorm=True)
+    if m_warns:
+        res["march_warnings"] = m_warns
+    return res
 
 
 def _match_resize2d_to_conv1x1(conv_op: Operation, pos_of: Dict[Operation, int]) -> Optional[Dict[str, Any]]:
@@ -753,6 +790,7 @@ def apply_sibling_fusion(
     protect_attention_qkv: bool = True,
     allow_mod_prefixes: Sequence[str] = (),
     deny_mod_prefixes: Sequence[str] = (),
+    march: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Pass `E-FUSE` (E0 Bit-Exact by default): Horizontally fuse sibling `1x1 hbir.conv`
     and `hbir.linear` branches sharing an input activation & input FakeQuant.
@@ -929,12 +967,17 @@ def apply_sibling_fusion(
                 fused_linear_branches += len(items)
 
     module.module.operation.verify()
-    return {
+    res: Dict[str, Any] = {
         "fused_conv1x1_groups": fused_conv_groups,
         "fused_conv1x1_branches": fused_conv_branches,
         "fused_linear_groups": fused_linear_groups,
         "fused_linear_branches": fused_linear_branches,
     }
+    if allow_e1_mixed_out_fq:
+        m_warns = get_march_fusion_warnings(march, enable_mixed_out_fq=True)
+        if m_warns:
+            res["march_warnings"] = m_warns
+    return res
 
 
 def apply_resize_conv_commutation(

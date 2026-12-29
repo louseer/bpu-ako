@@ -31,8 +31,14 @@ _BAD_LAYOUT_RE = re.compile(r"\b(BadLayout|BadSramLocation|SIGILL|SIGSEGV|ExitCo
 
 def _canon_platform_list(chip: str) -> List[str]:
     c = (chip or "j6p").strip().lower()
-    if c in ("s6p", "nash-starry-p", "b30g", "b30gua"):
+    if c in ("j6h", "nash-h", "nash_h", "b30h", "bpu_march_bpu30h"):
+        return ["j6h"]
+    if c in ("j6m", "nash-m", "nash_m", "b30g2", "b30ga", "bpu_march_bpu30g2"):
+        return ["j6m"]
+    if c in ("s6p", "starry-p", "nash-starry-p", "nash_starry_p", "b30gua", "bpu_march_bpu30gua"):
         return ["s6p"]
+    if c in ("j6e", "nash-e", "nash_e", "b30g", "bpu_march_bpu30g"):
+        return ["j6e"]
     return ["j6p"]
 
 

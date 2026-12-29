@@ -28,6 +28,28 @@ L1M_TOTAL_BLOCKS = 65536
 L1M_TOTAL_BYTES = L1M_BLOCK_BYTES * L1M_TOTAL_BLOCKS
 DEFAULT_MAX_LG_L1M_BYTES = int(6.5 * 1024 * 1024)  # 6,815,744 B
 
+_J6M_MARCH_KEYS = frozenset({"j6m", "nash-m", "nash_m", "b30g2", "b30ga", "bpu_march_bpu30g2"})
+
+
+def get_l1m_geometry(chip_or_march: str = "j6p") -> Dict[str, int]:
+    """Return physical L1M bank/block geometry for J6M (6 MiB / 12 banks) vs J6P/J6H/S6P (8 MiB / 32 banks)."""
+    key = str(chip_or_march or "j6p").strip().lower()
+    if key in _J6M_MARCH_KEYS:
+        return {
+            "l1m_bytes": 6 * 1024 * 1024,
+            "banks": 12,
+            "slice_height": 4096,
+            "total_blocks": 49152,
+            "max_lg_l1m_bytes": int(4.8 * 1024 * 1024),
+        }
+    return {
+        "l1m_bytes": 8 * 1024 * 1024,
+        "banks": 32,
+        "slice_height": 2048,
+        "total_blocks": 65536,
+        "max_lg_l1m_bytes": int(6.5 * 1024 * 1024),
+    }
+
 GUARD_NO_GLOBAL_LGE_ERASE = "GUARD-NO-GLOBAL-LGE-ERASE"
 GUARD_NO_BLIND_L1M_RELOC = "GUARD-NO-BLIND-L1M-RELOC"
 GUARD_NO_SPEC_ONLY_L2M = "GUARD-NO-SPEC-ONLY-L2M"
@@ -61,7 +83,8 @@ class PfirGuardError(ValueError):
         self.guard_id = guard_id
 
 
-def default_pfir_spec() -> Dict[str, Any]:
+def default_pfir_spec(chip_or_march: str = "j6p") -> Dict[str, Any]:
+    geom = get_l1m_geometry(chip_or_march)
     return {
         "schema_version": PFIR_SPEC_SCHEMA,
         "anchor_pass": DEFAULT_ANCHOR_PASS,
@@ -69,7 +92,7 @@ def default_pfir_spec() -> Dict[str, Any]:
         "enable_intra_lg_safe_cse_bypass": False,
         "enable_l1m_disjoint_cluster_interleave": False,
         "allow_mod_prefixes": [],
-        "max_lg_l1m_bytes": DEFAULT_MAX_LG_L1M_BYTES,
+        "max_lg_l1m_bytes": geom["max_lg_l1m_bytes"],
         "verify_local_post_sched": True,
         "forbid_global_lge_erase": True,
         "forbid_l1m_offset_reloc": True,
@@ -90,7 +113,7 @@ def has_active_pfir_pass(spec: Optional[Mapping[str, Any]]) -> bool:
     )
 
 
-def validate_pfir_spec(raw_spec: Any) -> Dict[str, Any]:
+def validate_pfir_spec(raw_spec: Any, *, chip_or_march: str = "j6p") -> Dict[str, Any]:
     """Validate and normalize `pfir_spec.json` (immutable return; Fail-Closed on guards)."""
     if not isinstance(raw_spec, Mapping):
         raise PfirGuardError("pfir_spec must be a JSON object")
@@ -129,10 +152,11 @@ def validate_pfir_spec(raw_spec: Any) -> Dict[str, Any]:
             guard_id=GUARD_NO_SPEC_ONLY_L2M,
         )
 
-    max_l1m = int(raw_spec.get("max_lg_l1m_bytes", DEFAULT_MAX_LG_L1M_BYTES))
-    if max_l1m <= 0 or max_l1m > L1M_TOTAL_BYTES:
+    geom = get_l1m_geometry(chip_or_march)
+    max_l1m = int(raw_spec.get("max_lg_l1m_bytes", geom["max_lg_l1m_bytes"]))
+    if max_l1m <= 0 or max_l1m > geom["l1m_bytes"]:
         raise PfirGuardError(
-            f"max_lg_l1m_bytes={max_l1m} out of physical B30 L1M bounds (0, {L1M_TOTAL_BYTES}]"
+            f"max_lg_l1m_bytes={max_l1m} out of physical B30 L1M bounds (0, {geom['l1m_bytes']}] for {chip_or_march}"
         )
 
     prefixes_raw = raw_spec.get("allow_mod_prefixes") or []
@@ -143,7 +167,7 @@ def validate_pfir_spec(raw_spec: Any) -> Dict[str, Any]:
         if p.isdigit() or p.startswith("op="):
             raise PfirGuardError(f"Hardcoded op_idx selector '{p}' is forbidden in allow_mod_prefixes")
 
-    base = default_pfir_spec()
+    base = default_pfir_spec(chip_or_march)
     return {
         **base,
         "schema_version": str(raw_spec.get("schema_version") or PFIR_SPEC_SCHEMA),
@@ -159,7 +183,7 @@ def validate_pfir_spec(raw_spec: Any) -> Dict[str, Any]:
     }
 
 
-def allocated_info_block_ranges(ai: Sequence[int]) -> List[Tuple[int, int]]:
+def allocated_info_block_ranges(ai: Sequence[int], *, chip_or_march: str = "j6p") -> List[Tuple[int, int]]:
     """Convert 7-tuple B30 `allocated_info` into physical 128B block intervals `[start, end)`."""
     if len(ai) != 7:
         return []
@@ -170,17 +194,20 @@ def allocated_info_block_ranges(ai: Sequence[int]) -> List[Tuple[int, int]]:
     block_per_bank = L1M_SLICE_PER_BANK // s
     if block_per_bank <= 0:
         return []
+    geom = get_l1m_geometry(chip_or_march)
+    slice_height = geom["slice_height"]
+    total_blocks = geom["total_blocks"]
     start = (
-        (us // L1M_SLICE_PER_BANK) * block_per_bank * L1M_SLICE_HEIGHT
+        (us // L1M_SLICE_PER_BANK) * block_per_bank * slice_height
         + uo * block_per_bank
         + (us % L1M_SLICE_PER_BANK) // s
     )
     end = start + ubs
-    if end <= L1M_TOTAL_BLOCKS:
+    if end <= total_blocks:
         return [(start, end)]
-    if ubs >= L1M_TOTAL_BLOCKS:
-        return [(0, L1M_TOTAL_BLOCKS)]
-    return [(start, L1M_TOTAL_BLOCKS), (0, end - L1M_TOTAL_BLOCKS)]
+    if ubs >= total_blocks:
+        return [(0, total_blocks)]
+    return [(start, total_blocks), (0, end - total_blocks)]
 
 
 def merge_block_ranges(ranges: Iterable[Tuple[int, int]]) -> List[Tuple[int, int]]:

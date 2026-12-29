@@ -52,6 +52,34 @@ def _merge_intervals(ivs: List[Tuple[float, float]]) -> float:
     return total + (ce - cs)
 
 
+_J6M_MARCH_TOKENS = frozenset({"j6m", "nash-m", "nash_m", "b30g2", "b30ga"})
+
+
+def _is_j6m_march(march: Optional[str]) -> bool:
+    norm = (march or "").strip().lower()
+    return norm in _J6M_MARCH_TOKENS or norm.startswith(("nash-m", "nash_m", "b30g2", "b30ga"))
+
+
+def _resolve_j6m_l2m_guard(
+    march: Optional[str],
+    max_l2m_mb: Optional[float],
+    ref_hbm: Optional[str],
+    max_l2m_size_none: bool = False,
+) -> Tuple[Optional[float], bool]:
+    """Enforce `max_l2m_mb = 0.0` on J6M (no physical L2M); leave J6P/J6H/S6P unchanged."""
+    if not _is_j6m_march(march):
+        return max_l2m_mb, max_l2m_size_none
+    if max_l2m_mb is not None and float(max_l2m_mb) > 0.0:
+        raise ValueError(
+            f"J6M ({march}) has no physical L2M; --max-l2m-mb={max_l2m_mb} (> 0) is invalid. Use 0."
+        )
+    if max_l2m_size_none:
+        print(f"[j6m-guard] J6M ({march}) has no physical L2M; overriding --max-l2m-size-none -> max_l2m_size=0")
+    if max_l2m_mb is None and not (ref_hbm and os.path.isfile(ref_hbm)):
+        return 0.0, False
+    return max_l2m_mb, False
+
+
 def _adaptive_compile_jobs(requested_jobs: int) -> int:
     """Throttle compile threads automatically when shared dev host CPU load is high."""
     try:
@@ -146,8 +174,13 @@ def cmd_apply(args: argparse.Namespace) -> None:
     lay_map = build_layout_map()
     mem_map = build_memory_space_map()
 
+    eff_max_l2m_mb, eff_max_l2m_size_none = _resolve_j6m_l2m_guard(
+        args.march, args.max_l2m_mb, args.ref_hbm, getattr(args, "max_l2m_size_none", False)
+    )
+    args.max_l2m_mb = eff_max_l2m_mb
+    args.max_l2m_size_none = eff_max_l2m_size_none
     max_l2m_bytes = int(args.max_l2m_mb * 1024 * 1024) if args.max_l2m_mb is not None else None
-    adaptive_mem_str = choose_adaptive_hpc_memory(max_l2m_bytes)
+    adaptive_mem_str = choose_adaptive_hpc_memory(max_l2m_bytes, march=args.march)
     skip_region_names = {s.strip() for s in (args.skip_regions or "").split(",") if s.strip()}
 
     # R-06: Auto-exempt regions overlapping `mac_shaped_prefixes.json` (reshaped non-spatial token prefixes)
@@ -438,6 +471,11 @@ def cmd_apply(args: argparse.Namespace) -> None:
             ref_info = inspect_reference_hbm(args.ref_hbm)
             args.max_l2m_mb = float(ref_info.get("l2m_mib", 0.0))
             print(f"[l2m-lock] Auto-locked --max-l2m-mb={args.max_l2m_mb:g} MiB from --ref-hbm ({args.ref_hbm})")
+        args.max_l2m_mb, args.max_l2m_size_none = _resolve_j6m_l2m_guard(
+            args.march, args.max_l2m_mb, args.ref_hbm, getattr(args, "max_l2m_size_none", False)
+        )
+        if _is_j6m_march(args.march):
+            os.environ["DEV_ENABLE_L2M_WEIGHT"] = "0"
         if args.max_l2m_mb is not None:
             ckw["max_l2m_size"] = int(args.max_l2m_mb * 1024 * 1024)
         if args.max_layer_group_size is not None:
@@ -519,9 +557,10 @@ def cmd_apply(args: argparse.Namespace) -> None:
                 eff_cache_dir, f"ehpc_{int(bool(args.enable_hpc))}_b{args.balance}_{lg_tag}_{l2m_tag}{ml_tag}{bcf_tag}{env_tag}"
             )
             # Backward-compatible warm-cache reuse: if caller passed a pre-populated flat hbdk cache
-            # directory (containing `b30p/` or `b25*/` directly and no bucket dirs yet), seed/use it directly.
+            # directory (containing `b30p/` / `b30h/` / `b30g2/` / `b30gua/` or `b25*/` directly and no bucket dirs yet), seed/use it directly.
             has_flat_arch_cache = any(
-                os.path.isdir(os.path.join(eff_cache_dir, sub)) for sub in ("b30p", "b30g", "b25", "b25e")
+                os.path.isdir(os.path.join(eff_cache_dir, sub))
+                for sub in ("b30p", "b30h", "b30g2", "b30gua", "b30g", "b25", "b25e")
             )
             if has_flat_arch_cache and not os.path.isdir(bucket_dir):
                 os.makedirs(eff_cache_dir, exist_ok=True)
@@ -942,7 +981,7 @@ def _add_common_compile_args(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--replace-index-type", action="store_true", default=False, help="Run module.replace_index_tensor_type() before convert() to eliminate si64 CPU fallback")
     sp.add_argument("--forbid-post-convert-edit", dest="forbid_post_convert_edit", action="store_true", default=True, help="Strictly forbid editing converted backend .bc after convert() (default: True)")
     sp.add_argument("--allow-post-convert-edit", dest="forbid_post_convert_edit", action="store_false", help="Explicitly opt into post-convert hbtl cast repair")
-    sp.add_argument("--march", default="nash-p")
+    sp.add_argument("--march", default="nash-p", help="Target BPU march (nash-p / nash-h / nash-m / nash-starry-p; default: nash-p)")
     sp.add_argument("--opt", type=int, default=2)
     sp.add_argument("--balance", type=int, default=100)
     sp.add_argument("--jobs", type=int, default=16)

@@ -665,7 +665,7 @@ def apply_post_fold_passes(
     raw_spec: Mapping[str, Any],
     march: str = "nash-p",
 ) -> Dict[str, Any]:
-    spec = u.validate_pfir_spec(raw_spec)
+    spec = u.validate_pfir_spec(raw_spec, chip_or_march=march)
     os.makedirs(os.path.dirname(os.path.abspath(out_bc)), exist_ok=True)
     if not u.has_active_pfir_pass(spec):
         shutil.copyfile(in_bc, out_bc)

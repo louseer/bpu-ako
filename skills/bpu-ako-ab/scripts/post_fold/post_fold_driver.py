@@ -33,13 +33,37 @@ EXIT_GUARD_VIOLATION = 2
 EXIT_ANCHOR_UNSUPPORTED = 8
 
 INTERNAL_MARCH_MAP: Dict[str, str] = {
+    "j6p": "b30p",
+    "b30p": "b30p",
+    "b30pa": "b30p",
+    "bpu_march_bpu30p": "b30p",
     "nash-p": "b30p",
     "nash_p": "b30p",
-    "nash-m": "b30p",
-    "nash_m": "b30p",
-    "nash-starry-p": "b30g",
-    "nash_starry_p": "b30g",
+    "j6h": "b30h",
+    "b30h": "b30h",
+    "bpu_march_bpu30h": "b30h",
+    "nash-h": "b30h",
+    "nash_h": "b30h",
+    "j6m": "b30g2",
+    "b30g2": "b30g2",
+    "b30ga": "b30g2",
+    "bpu_march_bpu30g2": "b30g2",
+    "nash-m": "b30g2",
+    "nash_m": "b30g2",
+    "j6e": "b30g",
+    "b30g": "b30g",
+    "bpu_march_bpu30g": "b30g",
+    "nash-e": "b30g",
+    "nash_e": "b30g",
+    "s6p": "b30gua",
+    "starry-p": "b30gua",
+    "b30gua": "b30gua",
+    "bpu_march_bpu30gua": "b30gua",
+    "nash-starry-p": "b30gua",
+    "nash_starry_p": "b30gua",
 }
+
+_NO_L2M_MARCH_KEYS = frozenset({"nash-m", "nash_m", "j6m", "b30g2", "b30ga", "bpu_march_bpu30g2", "nash-e", "nash_e", "j6e", "b30g", "bpu_march_bpu30g"})
 
 DEFAULT_COMPILE_KW: Dict[str, Any] = {
     "march": "nash-p",
@@ -76,6 +100,11 @@ def sha256_file(path: str) -> str:
 def resolve_internal_mbpu(march: str) -> str:
     key = str(march or "nash-p").strip().lower()
     return INTERNAL_MARCH_MAP.get(key, key)
+
+
+def _is_no_l2m_march(march: str) -> bool:
+    key = str(march or "").strip().lower()
+    return key in _NO_L2M_MARCH_KEYS or resolve_internal_mbpu(key) in ("b30g2", "b30g")
 
 
 def enforce_l2m_spec_only_guard(allow_spec_only: bool, unsafe_override: bool = False) -> None:
@@ -141,7 +170,9 @@ def build_b30_opt_args_str(kw: Mapping[str, Any]) -> str:
         f"core-num={int(kw.get('core_num', 1))}",
         f"max-time-per-fc={float(kw.get('max_time_per_fc', 0.0)):.6f}",
     ]
-    if kw.get("max_l2m_size") is not None:
+    if _is_no_l2m_march(str(kw.get("march", "nash-p"))):
+        parts.extend(["max-l2m-size=0", "search-l2m-size=false"])
+    elif kw.get("max_l2m_size") is not None:
         parts.extend([f"max-l2m-size={int(kw['max_l2m_size'])}", "search-l2m-size=false"])
     else:
         parts.extend(["max-l2m-size=max", "search-l2m-size=true"])
@@ -170,7 +201,9 @@ def _build_hbm_gen_obj_str(kw: Mapping[str, Any], hbo_path: str) -> str:
         "balance": int(kw["balance"]),
         "input_no_padding": bool(kw["input_no_padding"]),
         "output_no_padding": bool(kw["output_no_padding"]),
-        "max_l2m_size": int(kw["max_l2m_size"]) if kw.get("max_l2m_size") is not None else None,
+        "max_l2m_size": 0 if _is_no_l2m_march(str(kw.get("march", "nash-p"))) else (
+            int(kw["max_l2m_size"]) if kw.get("max_l2m_size") is not None else None
+        ),
         "enable_hpc": bool(kw["enable_hpc"]),
     }
     if kw.get("max_layer_group_size") is not None:
@@ -191,7 +224,9 @@ def _build_kw_from_args(args: argparse.Namespace) -> Dict[str, Any]:
     kw["balance"] = int(args.balance)
     kw["jobs"] = int(args.jobs)
     kw["core_num"] = int(args.core_num)
-    kw["max_l2m_size"] = int(args.max_l2m_size) if args.max_l2m_size is not None else None
+    kw["max_l2m_size"] = 0 if _is_no_l2m_march(kw["march"]) else (
+        int(args.max_l2m_size) if args.max_l2m_size is not None else None
+    )
     kw["enable_hpc"] = not bool(args.disable_hpc)
     kw["debug"] = bool(getattr(args, "debug", False))
     kw["input_no_padding"] = not bool(args.allow_input_padding)

@@ -47,6 +47,9 @@ class BoardProfile:
     remote_workdir: str
     shared: bool = False
     priority_tier: int = 1
+    name: str = ""
+    ion_gb: float = 0.0
+    priority: int = 100
 
 
 DEFAULT_BOARD_PROFILES: List[BoardProfile] = [
@@ -58,6 +61,12 @@ DEFAULT_BOARD_PROFILES: List[BoardProfile] = [
     BoardProfile("10.64.32.237", "J6P", 1000, "/tmp/ako_bench", shared=False, priority_tier=2),
     BoardProfile("10.64.32.115", "J6P", 100, "/map/ako_bench", shared=False, priority_tier=2),
     BoardProfile("10.64.61.25", "J6P", 1000, "/map/ako_bench", shared=True, priority_tier=3),
+    BoardProfile("10.103.43.130", "J6H", 1000, "/map/oe-skill-test", shared=False, priority_tier=1, name="j6h-43-130", ion_gb=2.0, priority=52),
+    BoardProfile("10.64.32.133", "J6H", 1000, "/map/oe-skill-test", shared=False, priority_tier=1, name="j6h-32-133", ion_gb=2.0, priority=54),
+    BoardProfile("10.103.43.129", "J6H", 1000, "/map/oe-skill-test", shared=False, priority_tier=1, name="j6h-43-129", ion_gb=2.0, priority=56),
+    BoardProfile("10.64.32.91", "J6M", 1000, "/map/oe-skill-test", shared=False, priority_tier=1, name="j6m-32-91", ion_gb=1.62, priority=60),
+    BoardProfile("10.64.32.86", "J6M", 1000, "/map/oe-skill-test", shared=False, priority_tier=1, name="j6m-32-86", ion_gb=1.62, priority=65),
+    BoardProfile("10.64.32.90", "J6M", 1000, "/map/oe-skill-test", shared=False, priority_tier=1, name="j6m-32-90", ion_gb=1.62, priority=70),
     BoardProfile("10.103.122.120", "S6P", 1000, "/map/ako_bench", shared=True, priority_tier=1),
 ]
 
@@ -73,8 +82,16 @@ FATAL_HARDWARE_HANG_SIGNATURES = (
 
 def _norm_chip(chip: str) -> str:
     c = (chip or "J6P").strip().upper()
-    if c in ("S6P", "NASH-STARRY-P", "B30G", "B30GUA"):
+    if c in ("J6M", "NASH-M", "NASH_M", "B30G2", "B30GA", "BPU_MARCH_BPU30G2"):
+        return "J6M"
+    if c in ("S6P", "STARRY-P", "NASH-STARRY-P", "NASH_STARRY_P", "B30GUA", "BPU_MARCH_BPU30GUA"):
         return "S6P"
+    if c in ("J6H", "NASH-H", "NASH_H", "B30H", "BPU_MARCH_BPU30H"):
+        return "J6H"
+    if c in ("J6P", "NASH-P", "NASH_P", "B30P", "B30PA", "BPU_MARCH_BPU30P"):
+        return "J6P"
+    if c in ("J6E", "NASH-E", "NASH_E", "B30G", "BPU_MARCH_BPU30G"):
+        return "J6E"
     return "J6P"
 
 
@@ -158,7 +175,7 @@ class BoardFabric:
 
         if not scored:
             raise RuntimeError(f"No healthy {target_chip} board available (excluded={sorted(excluded)})")
-        scored.sort(key=lambda item: (item[0], item[1].ip))
+        scored.sort(key=lambda item: (item[0], item[1].priority, item[1].ip))
         return scored[0][1]
 
     @contextlib.contextmanager

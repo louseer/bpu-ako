@@ -8,10 +8,10 @@ description: 'BPU 性能分析与优化总入口（AKO，v3.5r2 正交 MAC 瀑�
 > **AKO v4.0 架构与搜索空间硬约束**：
 > - **统一顶层 CLI（`scripts/ako`）**：提供 `onboard | diagnose | explore | replay | consolidate | kb | gap-trackb` 七大内聚动作，100% 向后兼容原有 `ako_unified_driver.py` 全部子命令；
 > - **底层桥接（`scripts/substrate/`）**：对接 `hbdk_agent_optimizer >= 0.3.1`（IO/NV12 `image_preprocess` / 输出 FQ 静态审计、CAPI `_get_env_var_list` + 293 项可见性自省、三账本 `DDR/L2M/Off-L1` 与 HPM `>1μs` 转移空泡、5 类负向/故障自动蒸馏、Track-B 最小 `lit` 提取）；
-> - **资源调度层（`scripts/fabric/`）**：统一 `CompileFabric`（`aidi` 双队列 `36C/55C` 打包 + VictoriaMetrics 零误报防僵尸 / `lsf` / `local`）、`BoardFabric`（单一 `/tmp/.bpu_board_unified.lease` 租约 + `BoardLease` 桥接、7 板画像选板、BPU 557 熔断与掉板自动切板重测 `baseline/champion` 重定标）与 `DualModeStateStore`（SQLite WAL + `fcntl.flock`/`ledger.ndjson`）；
+> - **资源调度层（`scripts/fabric/`）**：统一 `CompileFabric`（`aidi` 双队列 `36C/55C` 打包 + VictoriaMetrics 零误报防僵尸 / `lsf` / `local`）、`BoardFabric`（单一 `/tmp/.bpu_board_unified.lease` 租约 + `BoardLease` 桥接、15 板画像选板（8×J6P + 3×J6H + 3×J6M + 1×S6P）、BPU 557 熔断与掉板自动切板重测 `baseline/champion` 重定标）与 `DualModeStateStore`（SQLite WAL + `fcntl.flock`/`ledger.ndjson`）；
 > - **搜索空间硬边界**：**不考虑多核拆分/多模型多核排布方案；L2M 编译参数（`max_l2m_size`）严格锁死为基线契约，绝不作为搜索空间变量**。
 
-本 Skill 是地平线 BPU（J6P `nash-p` / S6P `nash-starry-p`）模型**性能分析与迭代优化的总入口**：融合 AKO4ALL 门禁纪律、**三档量化精确守恒 MAC 损耗瀑布（`mac_efficiency_waterfall.py`）**、**`deep-explore` 长时自主多阶段寻优引擎（SQLite WAL 断点续跑 + 4D 帕累托过滤 + 同板 `C-X-C` 配对复测 + 瀑布加权 UCB1 + 正交 Crossover + 并行 LOO 消融）**、**编译器 `explicit_env` 六套 Preset（含 `PAIRWISE_MUTEX_RULES` 互斥锁、`KNOWN_BARE_COMPILER_ENVS` 裸变量清洗/缓存分桶与 `.so` 二进制探测）**、**安全 MAC 算术塑形（`E-TOKEN-2D-BALANCE` / `E-CHANNEL-PAD-ALIGN`）+ 单区增量热缓存切片验证（`hotspot-slice-loop`）+ 编译器 Gap 自动打包（`package-compiler-gaps`）**，以及 **Gate G3.5 6 层 MLIR 拓扑防呆 × 全局共享多模型配方知识库（`export-recipes` / `match-recipe` / `sync-kb` / `kb-portal`）**。
+本 Skill 是地平线 BPU（J6P `nash-p` / J6H `nash-h`（`b30h` / B30PA 3 核） / J6M `nash-m` / `b30g2` / `B30GA` / S6P `nash-starry-p`）模型**性能分析与迭代优化的总入口**：融合 AKO4ALL 门禁纪律、**三档量化精确守恒 MAC 损耗瀑布（`mac_efficiency_waterfall.py`）**、**`deep-explore` 长时自主多阶段寻优引擎（SQLite WAL 断点续跑 + 4D 帕累托过滤 + 同板 `C-X-C` 配对复测 + 瀑布加权 UCB1 + 正交 Crossover + 并行 LOO 消融）**、**编译器 `explicit_env` 六套 Preset（含 `PAIRWISE_MUTEX_RULES` 互斥锁、`KNOWN_BARE_COMPILER_ENVS` 裸变量清洗/缓存分桶与 `.so` 二进制探测）**、**安全 MAC 算术塑形（`E-TOKEN-2D-BALANCE` / `E-CHANNEL-PAD-ALIGN`）+ 单区增量热缓存切片验证（`hotspot-slice-loop`）+ 编译器 Gap 自动打包（`package-compiler-gaps`）**，以及 **Gate G3.5 6 层 MLIR 拓扑防呆 × 全局共享多模型配方知识库（`export-recipes` / `match-recipe` / `sync-kb` / `kb-portal`）**。
 
 > - **只做快速初筛**（不进优化循环）→ 直接走 `hb-analyzer-performance`；
 > - **只做上板测速、hwperf 解码、1μs L1M/L2M 活区与四账合一报告** → 直接走 `bpu-hwperf-analyzer`；
@@ -54,7 +54,7 @@ description: 'BPU 性能分析与优化总入口（AKO，v3.5r2 正交 MAC 瀑�
 | **`bpu-ako-ab`**（入口 / `a, b, e`） | 两层循环总控、外层四类机会识别（`triage`）、Opportunity/Candidate/Negative 台账、工作区只读锁（`MANIFEST.sha256`）、三道门禁（`CORR/NOISE/HACK`）、双轨 E0→E1 分支编排与双 HTML 终验报告 | `solution/{model_patch.py, compile_opts.json}` 与全流程门禁；不重复实现 `.bc` 编辑器 |
 | **`bpu-qat-bc-equiv-opt`**（`d` 层 `BC_EQUIV`） | **免 Export Pre-Convert QAT `.bc` 代数等价图变换**：Phase-1 E0（`E-REDUND`/`E-CSE`/`E-FUSE`/`bc_patch.py`）+ Phase-2 `ako/e1-opt` E1（`E1-COMMUTE`/`E1-RMSNORM`/`E1-MIXED-FUSE`） | 仅改 `convert()` 之前的 `hbir.*` + `qnt.*`，零 `HpcContext`，严禁碰 post-convert `.bc` |
 | **`bpu-qat-bc-hpc-opt` v3.6**（`c, b` 层 `BC_HPC`） | **片上存储驻留 `HpcContext` 与单图调度**：8 MiB L1M-First、`in_layout=LsAny` + `tiling=[[1,1]]`、`--ref-hbm` IO/Debug/Baseline-L2M 锁定、Warm-Cache-First 单点 `lg=60`、OS-fd Compiler Remarks、Law 7 `BARRIER_RISK_OVERLAP` 与 `loo-ablate` | 仅改 pre-convert QAT `.bc` → 单入口 `.hbm`（已移除 `.hbo` 分段；默认不搜 L2M；严禁碰 post-convert `.bc`） |
-| **`bpu-hwperf-analyzer`**（分析与实测底座） | 4 板安全上板（含共享板 120s 空闲守卫）、动态主频采集、有效带宽/双分母 TOPS、1:1 ACU 1μs L1M/L2M 活区水位 + DDR 5 分类 Spill、单文件 All-in-One 交互 HTML | `HBM -> hwperf + occ.json + 四账合一 HTML`（只做初筛时可前置调用 `hb-analyzer-performance`） |
+| **`bpu-hwperf-analyzer`**（分析与实测底座） | 15 板安全上板（8×J6P + 3×J6H + 3×J6M + 1×S6P，含共享板 120s 空闲守卫）、动态主频采集、有效带宽/双分母 TOPS、1:1 ACU 1μs L1M/L2M 活区水位 + DDR 5 分类 Spill、单文件 All-in-One 交互 HTML | `HBM -> hwperf + occ.json + 四账合一 HTML`（只做初筛时可前置调用 `hb-analyzer-performance`） |
 
 ## 进度汇报纪律（飞书增量追加）
 

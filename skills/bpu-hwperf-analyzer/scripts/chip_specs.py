@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
-"""Chip specifications, multi-board inventory (J6P x6 + S6P x1), and dynamic BPU frequency scaling.
+"""Chip specifications, multi-board inventory (J6P x8 + J6H x3 + J6M x3 + S6P x1), and dynamic BPU frequency scaling.
 
-J6P (nash-p) and S6P (nash-starry-p) share the homogeneous B30 64-bit ACU ISA.
+J6P (nash-p, 4 cores, B30PA), J6H (nash-h, 3 cores, B30PA), J6M (nash-m, 1 core, B30GA) and
+S6P (nash-starry-p, 4 cores) share the homogeneous B30 64-bit ACU ISA. J6H is the 3-core bin
+of the J6P B30PA/nash-p chip configuration (hbdk `nash-h.jsonc` differs from `nash-p.jsonc`
+only in identifier/alias and `num_cores: 4 -> 3`; random core masking, J6P bottom software).
 Their hardware differences are parameterized here:
-  - Whole-chip L2M capacity: J6P = 24.0 MiB, S6P = 12.0 MiB
-  - Per-core L1M capacity:   8.0 MiB on both
-  - Whole-chip DDR peak:     J6P = 204.0 GB/s (LLM allocation), S6P = 273.0 GB/s (DRAM spec)
+  - BPU cores:               J6P = 4, J6H = 3, S6P = 4, J6M = 1
+  - Whole-chip L2M capacity: J6P = 24.0 MiB, J6H = 24.0 MiB, S6P = 12.0 MiB, J6M = none (0.0)
+  - Per-core L1M capacity:   J6P = 8.0 MiB, J6H = 8.0 MiB, S6P = 8.0 MiB, J6M = 6.0 MiB (@ 1.125 GHz)
+  - Whole-chip DDR peak:     J6P = 204.0 GB/s, J6H = 204.0 GB/s (J6P B30PA DDR subsystem), S6P = 273.0 GB/s, J6M = 76.8 GB/s
+  - TAE:                     J6P/J6H/S6P = 4 engines/core, J6M = 3 engines/core (4096 INT8 MAC each)
+  - VPU:                     J6P/J6H/S6P = 2 VPU x 2 EE/core, J6M = 2 VPU x 1 EE/core
   - BPU clock frequency:     queried dynamically from board `/sys/devices/system/bpu/bpu*/devfreq/*/cur_freq`
-                             (supports higher-clock J6P variants; baseline defaults: J6P 1.5 GHz, S6P 1.8 GHz)
+                             (baseline defaults: J6P 1.5 GHz, J6H 1.5 GHz, S6P 1.8 GHz, J6M 1.5 GHz)
 """
 from __future__ import annotations
 
@@ -22,14 +28,16 @@ from typing import Any, Dict, Optional, Tuple
 INT8_TOPS_PER_GHZ = 32.768
 INT16_TOPS_PER_GHZ = 16.384
 
-# B30 VPU hardware geometry per BPU core (`nash-p.jsonc` / `nash-starry-p.jsonc` + `B30VpuConfig.cpp`):
-#   2 VPU instances/core (`Vpu0`, `Vpu1`) * 2 Execution Engines (EE)/VPU * 64 32-bit SIMD lanes/EE = 256 lanes/core
-#   - FP16x2 FMA (`fma.rn.fp16x2`, 4 FLOPs/lane/cycle): 1024.0 GFLOPS per VPU GHz
-#   - FP16x2 / INT16x2 ALU (`add/mul/sub.fp16x2`, 2 ops/lane/cycle): 512.0 GOPS per VPU GHz
-#   - FP32 / INT32 Scalar ALU (1 op/lane/cycle): 256.0 GOPS per VPU GHz
+# B30 VPU hardware geometry per BPU core (verified from Feishu spec & `B30VpuConfig.cpp`):
+#   - J6P/S6P: 2 VPU instances/core * 2 Execution Engines (EE)/VPU * 32 fp32 SIMD lanes/EE = 128 fp32 lanes/core
+#   - J6M:     2 VPU instances/core * 1 Execution Engine  (EE)/VPU * 32 fp32 SIMD lanes/EE =  64 fp32 lanes/core
+#   (32 fp32 SIMD lanes/EE == 64 fp16 lanes/EE)
+#   - FP16x2 FMA (`fma.rn.fp16x2`, 4 FLOPs/fp32-lane/cycle): 512.0 GFLOPS/GHz (J6P/S6P), 256.0 GFLOPS/GHz (J6M)
+#   - FP16x2 / INT16x2 ALU (`add/mul/sub.fp16x2`, 2 ops/fp32-lane/cycle): 256.0 GOPS/GHz (J6P/S6P), 128.0 GOPS/GHz (J6M)
+#   - FP32 / INT32 Scalar ALU (1 op/fp32-lane/cycle): 128.0 GOPS/GHz (J6P/S6P), 64.0 GOPS/GHz (J6M)
 VPU_INSTANCES_PER_CORE = 2
 VPU_EES_PER_INSTANCE = 2
-VPU_LANES_PER_EE = 64
+VPU_LANES_PER_EE = 32
 VPU_FP16_FMA_GOPS_PER_GHZ = float(VPU_INSTANCES_PER_CORE * VPU_EES_PER_INSTANCE * VPU_LANES_PER_EE * 4)
 VPU_FP16_ALU_GOPS_PER_GHZ = float(VPU_INSTANCES_PER_CORE * VPU_EES_PER_INSTANCE * VPU_LANES_PER_EE * 2)
 VPU_FP32_ALU_GOPS_PER_GHZ = float(VPU_INSTANCES_PER_CORE * VPU_EES_PER_INSTANCE * VPU_LANES_PER_EE * 1)
@@ -40,13 +48,31 @@ BASE_CHIP_SPECS: Dict[str, Dict[str, Any]] = {
         "name": "J6P (nash-p)",
         "march_perf": "nash-p",
         "march_compile": "nash_p",
+        "bpu_arch": "B30PA",
+        "internal_march": "b30p",
+        "num_cores": 4,
         "homogeneous_b30_acu": True,
         "l1m_per_core_mb": 8.0,
+        "l1m_banks": 32,
+        "l1m_bank_depth": 2048,
         "whole_chip_l2m_mb": 24.0,
         "default_core_l2m_mb": 12.0,
         "default_l2m_quotas_mb": [4.0, 6.0, 8.0, 12.0],
         "ddr_peak_gbps": 204.0,
+        "ddr_qos_per_core_gbps": 51.2,
+        "cmn_bus_peak_gbps": 204.0,
         "ddr_may_exceed": False,
+        "tae_engines_per_core": 4,
+        "vae_engines_per_core": 5,
+        "aae_engines_per_core": 6,
+        "trans_engines_per_core": 4,
+        "load_engines_per_core": 4,
+        "store_engines_per_core": 4,
+        "vpu_sfu_per_vpu": 16,
+        "tae_postprocess_mode": "fp24",
+        "vae_supports_fp16": True,
+        "vpu_supports_bf16": True,
+        "aae_has_scatter": True,
         "ref_freq_hz": 1_500_000_000,
         "ref_vpu_freq_hz": 1_333_000_000,
         "ref_measured_limits_tops": {
@@ -55,18 +81,126 @@ BASE_CHIP_SPECS: Dict[str, Dict[str, Any]] = {
             "int16x16": 7.5,
         },
     },
+    "j6h": {
+        "chip_key": "j6h",
+        "name": "J6H (nash-h)",
+        "march_perf": "nash-h",
+        "march_compile": "nash_h",
+        "bpu_arch": "B30PA",
+        "internal_march": "b30h",
+        "num_cores": 3,
+        "homogeneous_b30_acu": True,
+        "l1m_per_core_mb": 8.0,
+        "l1m_banks": 32,
+        "l1m_bank_depth": 2048,
+        "whole_chip_l2m_mb": 24.0,
+        "default_core_l2m_mb": 12.0,
+        "default_l2m_quotas_mb": [4.0, 6.0, 8.0, 12.0],
+        # J6H shares the J6P B30PA/nash-p DDR/L2M subsystem (hbdk nash-h.jsonc only reduces
+        # num_cores to 3; L2M 24 MiB @ 110 GB/s); DDR figures remain J6P-derived and were not
+        # re-measured by the 2026-12-29 TAE microbenchmark.
+        "ddr_peak_gbps": 204.0,
+        "ddr_qos_per_core_gbps": 51.2,
+        "cmn_bus_peak_gbps": 204.0,
+        "ddr_may_exceed": False,
+        "tae_engines_per_core": 4,
+        "vae_engines_per_core": 5,
+        "aae_engines_per_core": 6,
+        "trans_engines_per_core": 4,
+        "load_engines_per_core": 4,
+        "store_engines_per_core": 4,
+        "vpu_sfu_per_vpu": 16,
+        "tae_postprocess_mode": "fp24",
+        "vae_supports_fp16": True,
+        "vpu_supports_bf16": True,
+        "aae_has_scatter": True,
+        "ref_freq_hz": 1_500_000_000,
+        "ref_vpu_freq_hz": 1_333_000_000,
+        # Single-core TAE ceilings calibrated on J6H boards (10.103.43.130 / 10.64.32.133,
+        # 1.5 GHz, HBDK4 4.14.4, K=2048 linear microbench, hwperf): int8 46.94 TOPS
+        # (M=1024, N=65536, int8 out), int16x8 23.01 (M=1024, N=32768, int8 out),
+        # int16x16 7.40 (M=1024, N=16384, int8 out). J6P same-shape control matches
+        # (46.51 vs 46.49 at N=32768); wiki J6P ceilings are 47.4 / 23.0 / 7.5.
+        "ref_measured_limits_tops": {
+            "int8": 46.9,
+            "int16x8": 23.0,
+            "int16x16": 7.4,
+        },
+    },
+    "j6m": {
+        "chip_key": "j6m",
+        "name": "J6M (nash-m)",
+        "march_perf": "nash-m",
+        "march_compile": "nash_m",
+        "bpu_arch": "B30GA",
+        "internal_march": "b30g2",
+        "num_cores": 1,
+        "homogeneous_b30_acu": True,
+        "l1m_per_core_mb": 6.0,
+        "l1m_banks": 12,
+        "l1m_bank_depth": 4096,
+        "whole_chip_l2m_mb": 0.0,
+        "default_core_l2m_mb": 0.0,
+        "default_l2m_quotas_mb": [0.0],
+        "ddr_peak_gbps": 76.8,
+        "ddr_qos_per_core_gbps": 40.0,
+        "cmn_bus_peak_gbps": 52.8,
+        "ddr_may_exceed": False,
+        "tae_engines_per_core": 3,
+        "vae_engines_per_core": 3,
+        "aae_engines_per_core": 3,
+        "trans_engines_per_core": 3,
+        "load_engines_per_core": 2,
+        "store_engines_per_core": 2,
+        "vpu_sfu_per_vpu": 4,
+        "tae_postprocess_mode": "int32",
+        "vae_supports_fp16": False,
+        "vpu_supports_bf16": False,
+        "aae_has_scatter": False,
+        "int8_tops_per_ghz": 24.576,
+        "int16_tops_per_ghz": 12.288,
+        "vpu_instances_per_core": 2,
+        "vpu_ees_per_instance": 1,
+        "vpu_lanes_per_ee": 32,
+        "ref_freq_hz": 1_500_000_000,
+        "ref_vpu_freq_hz": 1_500_000_000,
+        # Nominal ceilings until J6M on-board microbench calibration (3 TAE @ 1.5 GHz: int8=36.9, int16x8=18.4, int16x16=5.6)
+        "ref_measured_limits_tops": {
+            "int8": 36.9,
+            "int16x8": 18.4,
+            "int16x16": 5.6,
+        },
+    },
     "s6p": {
         "chip_key": "s6p",
         "name": "S6P (nash-starry-p)",
         "march_perf": "nash-starry-p",
         "march_compile": "nash_starry_p",
+        "bpu_arch": "B30PA",
+        "internal_march": "b30gua",
+        "num_cores": 4,
         "homogeneous_b30_acu": True,
         "l1m_per_core_mb": 8.0,
+        "l1m_banks": 32,
+        "l1m_bank_depth": 2048,
         "whole_chip_l2m_mb": 12.0,
         "default_core_l2m_mb": 12.0,
         "default_l2m_quotas_mb": [2.0, 4.0, 6.0, 8.0, 12.0],
         "ddr_peak_gbps": 273.0,
+        "ddr_qos_per_core_gbps": 68.25,
+        "cmn_bus_peak_gbps": 273.0,
         "ddr_may_exceed": True,
+        "tae_engines_per_core": 4,
+        "vae_engines_per_core": 5,
+        "aae_engines_per_core": 6,
+        "trans_engines_per_core": 4,
+        "load_engines_per_core": 4,
+        "store_engines_per_core": 4,
+        "vpu_sfu_per_vpu": 16,
+        "tae_postprocess_mode": "fp24",
+        "vae_supports_fp16": True,
+        "vpu_supports_bf16": True,
+        "aae_has_scatter": True,
         "ref_freq_hz": 1_800_000_000,
         "ref_vpu_freq_hz": 1_600_000_000,
         "ref_measured_limits_tops": {
@@ -92,6 +226,36 @@ DEFAULT_BOARDS: Dict[str, Dict[str, Any]] = {
         "bpulib_version": "2.2.20",
         "bpu_fw_version": "1.1.35",
         "role": "Dedicated J6P Matrix B (1G NIC, <2 GiB models, 25G /map)",
+    },
+    "10.64.32.237": {
+        "name": "j6p-32-237",
+        "board_ip": "10.64.32.237",
+        "ssh_user": "root",
+        "chip_key": "j6p",
+        "is_shared": False,
+        "idle_span_s": 10,
+        "workdir": "/tmp",
+        "ion_carveout_gb": 10.0,
+        "nic_speed_mbps": 1000,
+        "priority": 15,
+        "bpulib_version": "2.2.20",
+        "bpu_fw_version": "1.1.30",
+        "role": "Dedicated Large-ION J6P Matrix B (10 GiB ION, 1G NIC, /tmp 7.9G; /map only ~2.6G free - do not write /map)",
+    },
+    "10.103.122.129": {
+        "name": "j6p-122-129",
+        "board_ip": "10.103.122.129",
+        "ssh_user": "root",
+        "chip_key": "j6p",
+        "is_shared": False,
+        "idle_span_s": 10,
+        "workdir": "/map/oe-skill-test",
+        "ion_carveout_gb": 2.0,
+        "nic_speed_mbps": 1000,
+        "priority": 25,
+        "bpulib_version": "2.2.20",
+        "bpu_fw_version": "1.1.17",
+        "role": "Dedicated J6P Matrix B (2 GiB ION, 1G NIC, 19G /map/oe-skill-test)",
     },
     "10.64.32.115": {
         "name": "j6p-32-115",
@@ -183,6 +347,96 @@ DEFAULT_BOARDS: Dict[str, Dict[str, Any]] = {
         "bpu_fw_version": "",
         "role": "Shared Office S6P (120s idle guard)",
     },
+    "10.64.32.91": {
+        "name": "j6m-32-91",
+        "board_ip": "10.64.32.91",
+        "ssh_user": "root",
+        "chip_key": "j6m",
+        "is_shared": False,
+        "idle_span_s": 10,
+        "workdir": "/map/oe-skill-test",
+        "ion_carveout_gb": 1.62,
+        "nic_speed_mbps": 1000,
+        "priority": 60,
+        "bpulib_version": "2.2.19",
+        "bpu_fw_version": "1.1.35",
+        "role": "Dedicated J6M Matrix V1.1 (B30GA, 1 core, 6 MiB L1M, no L2M, 1.62 GiB ION, 24G /map)",
+    },
+    "10.64.32.86": {
+        "name": "j6m-32-86",
+        "board_ip": "10.64.32.86",
+        "ssh_user": "root",
+        "chip_key": "j6m",
+        "is_shared": False,
+        "idle_span_s": 10,
+        "workdir": "/map/oe-skill-test",
+        "ion_carveout_gb": 1.62,
+        "nic_speed_mbps": 1000,
+        "priority": 65,
+        "bpulib_version": "2.2.19",
+        "bpu_fw_version": "1.1.35",
+        "role": "Dedicated J6M Matrix V1.1 (1 core, 1.62 GiB ION, 11G /map)",
+    },
+    "10.64.32.90": {
+        "name": "j6m-32-90",
+        "board_ip": "10.64.32.90",
+        "ssh_user": "root",
+        "chip_key": "j6m",
+        "is_shared": False,
+        "idle_span_s": 10,
+        "workdir": "/map/oe-skill-test",
+        "ion_carveout_gb": 1.62,
+        "nic_speed_mbps": 1000,
+        "priority": 70,
+        "bpulib_version": "2.2.19",
+        "bpu_fw_version": "1.1.35",
+        "role": "Dedicated J6M Matrix V1.1 (1 core, 1.62 GiB ION, 7.4G /map)",
+    },
+    "10.103.43.130": {
+        "name": "j6h-43-130",
+        "board_ip": "10.103.43.130",
+        "ssh_user": "root",
+        "chip_key": "j6h",
+        "is_shared": False,
+        "idle_span_s": 10,
+        "workdir": "/map/oe-skill-test",
+        "ion_carveout_gb": 2.0,
+        "nic_speed_mbps": 1000,
+        "priority": 52,
+        "bpulib_version": "2.2.20",
+        "bpu_fw_version": "1.1.35",
+        "role": "Dedicated J6H Matrix B (B30PA/nash-h, 3 cores, 24 MiB L2M, 2 GiB ION, 25G /map, J6P bottom software)",
+    },
+    "10.64.32.133": {
+        "name": "j6h-32-133",
+        "board_ip": "10.64.32.133",
+        "ssh_user": "root",
+        "chip_key": "j6h",
+        "is_shared": False,
+        "idle_span_s": 10,
+        "workdir": "/map/oe-skill-test",
+        "ion_carveout_gb": 2.0,
+        "nic_speed_mbps": 1000,
+        "priority": 54,
+        "bpulib_version": "2.2.20",
+        "bpu_fw_version": "1.1.35",
+        "role": "Dedicated J6H Matrix B (B30PA/nash-h, 3 cores, 24 MiB L2M, 2 GiB ION, 24G /map, J6P bottom software)",
+    },
+    "10.103.43.129": {
+        "name": "j6h-43-129",
+        "board_ip": "10.103.43.129",
+        "ssh_user": "root",
+        "chip_key": "j6h",
+        "is_shared": False,
+        "idle_span_s": 10,
+        "workdir": "/map/oe-skill-test",
+        "ion_carveout_gb": 2.0,
+        "nic_speed_mbps": 1000,
+        "priority": 56,
+        "bpulib_version": "2.2.20",
+        "bpu_fw_version": "1.1.35",
+        "role": "Dedicated J6H Matrix B (B30PA/nash-h, 3 cores, 24 MiB L2M, 2 GiB ION, /map 5.9G free - watch space, J6P bottom software)",
+    },
 }
 
 # Backward-compatible alias used by older callers (e.g. init_workspace.py fallback)
@@ -193,10 +447,25 @@ MARCH_TO_CHIP = {
     "nash-p": "j6p",
     "nash_p": "j6p",
     "b30p": "j6p",
+    "b30pa": "j6p",
+    "bpu_march_bpu30p": "j6p",
+    "j6m": "j6m",
+    "nash-m": "j6m",
+    "nash_m": "j6m",
+    "b30g2": "j6m",
+    "b30ga": "j6m",
+    "bpu_march_bpu30g2": "j6m",
+    "j6h": "j6h",
+    "nash-h": "j6h",
+    "nash_h": "j6h",
+    "b30h": "j6h",
+    "bpu_march_bpu30h": "j6h",
     "s6p": "s6p",
     "starry-p": "s6p",
     "nash-starry-p": "s6p",
     "nash_starry_p": "s6p",
+    "b30gua": "s6p",
+    "bpu_march_bpu30gua": "s6p",
 }
 
 DEVFREQ_LINE_RE = re.compile(r"devfreq=(\d{6,12})")
@@ -204,10 +473,14 @@ DEVFREQ_LINE_RE = re.compile(r"devfreq=(\d{6,12})")
 
 def normalize_chip_key(chip_or_march: str) -> str:
     cleaned = (chip_or_march or "").strip().lower()
-    for prefix, mapped in MARCH_TO_CHIP.items():
-        if cleaned == prefix or cleaned.startswith(prefix):
-            return mapped
-    raise ValueError(f"Unsupported chip/march {chip_or_march!r}; expected J6P (nash-p) or S6P (nash-starry-p)")
+    if cleaned in MARCH_TO_CHIP:
+        return MARCH_TO_CHIP[cleaned]
+    for prefix in sorted(MARCH_TO_CHIP, key=len, reverse=True):
+        if cleaned.startswith(prefix):
+            return MARCH_TO_CHIP[prefix]
+    raise ValueError(
+        f"Unsupported chip/march {chip_or_march!r}; expected J6P (nash-p), J6H (nash-h), S6P (nash-starry-p), or J6M (nash-m)"
+    )
 
 
 def _merge_boards_json(boards: Dict[str, Dict[str, Any]], json_path: str) -> None:
@@ -334,7 +607,11 @@ def parse_env_board_file(env_path: str = "~/.horizon/.env.board") -> Dict[str, D
         # Layer 2b: Honor explicit BOARD_POOL_<CHIP> ordering if declared in .env.board
         for pool_key, chip_name in (
             ("BOARD_POOL_NASH_P", "j6p"),
+            ("BOARD_POOL_NASH_H", "j6h"),
+            ("BOARD_POOL_J6H", "j6h"),
             ("BOARD_POOL_STARRY_P", "s6p"),
+            ("BOARD_POOL_NASH_M", "j6m"),
+            ("BOARD_POOL_J6M", "j6m"),
         ):
             raw_pool = kv.get(pool_key, "").strip()
             if not raw_pool:
@@ -452,8 +729,11 @@ def compute_tae_denominators(base_spec: Dict[str, Any], actual_freq_hz: int) -> 
     freq_ghz = actual_freq_hz / 1e9
     scale = actual_freq_hz / float(base_spec["ref_freq_hz"])
     ref_lim = base_spec["ref_measured_limits_tops"]
-    int8_cost = round(INT8_TOPS_PER_GHZ * freq_ghz, 1)
-    int16_cost = round(INT16_TOPS_PER_GHZ * freq_ghz, 1)
+    int8_per_ghz = float(base_spec.get("int8_tops_per_ghz", INT8_TOPS_PER_GHZ))
+    int16_per_ghz = float(base_spec.get("int16_tops_per_ghz", INT16_TOPS_PER_GHZ))
+    int8_cost = round(int8_per_ghz * freq_ghz, 1)
+    int16_cost = round(int16_per_ghz * freq_ghz, 1)
+    int16x16_cost = round(int8_per_ghz * freq_ghz / 4.0, 1)
     return {
         "int8": {
             "cost_model_peak": int8_cost,
@@ -464,7 +744,7 @@ def compute_tae_denominators(base_spec: Dict[str, Any], actual_freq_hz: int) -> 
             "measured_limit": round(ref_lim["int16x8"] * scale, 2),
         },
         "int16x16": {
-            "cost_model_peak": int16_cost,
+            "cost_model_peak": int16x16_cost,
             "measured_limit": round(ref_lim["int16x16"] * scale, 2),
         },
     }
@@ -475,13 +755,17 @@ def compute_vpu_denominators(base_spec: Dict[str, Any], actual_freq_hz: int) -> 
     ref_vpu_hz = int(base_spec.get("ref_vpu_freq_hz") or base_spec["ref_freq_hz"])
     vpu_hz = int(round(ref_vpu_hz * scale))
     vpu_ghz = vpu_hz / 1e9
+    vpu_num = int(base_spec.get("vpu_instances_per_core", VPU_INSTANCES_PER_CORE))
+    ees_per_vpu = int(base_spec.get("vpu_ees_per_instance", VPU_EES_PER_INSTANCE))
+    lanes_per_ee = int(base_spec.get("vpu_lanes_per_ee", VPU_LANES_PER_EE))
+    total_lanes = float(vpu_num * ees_per_vpu * lanes_per_ee)
     return vpu_hz, {
-        "vpu_num": VPU_INSTANCES_PER_CORE,
-        "ees_per_vpu": VPU_EES_PER_INSTANCE,
-        "lanes_per_ee": VPU_LANES_PER_EE,
-        "fp16_fma_gops": round(VPU_FP16_FMA_GOPS_PER_GHZ * vpu_ghz, 2),
-        "fp16_alu_gops": round(VPU_FP16_ALU_GOPS_PER_GHZ * vpu_ghz, 2),
-        "fp32_alu_gops": round(VPU_FP32_ALU_GOPS_PER_GHZ * vpu_ghz, 2),
+        "vpu_num": vpu_num,
+        "ees_per_vpu": ees_per_vpu,
+        "lanes_per_ee": lanes_per_ee,
+        "fp16_fma_gops": round(total_lanes * 4.0 * vpu_ghz, 2),
+        "fp16_alu_gops": round(total_lanes * 2.0 * vpu_ghz, 2),
+        "fp32_alu_gops": round(total_lanes * 1.0 * vpu_ghz, 2),
     }
 
 
@@ -528,13 +812,33 @@ def resolve_chip_spec(
         "name": base["name"],
         "march_perf": base["march_perf"],
         "march_compile": base["march_compile"],
+        "bpu_arch": base["bpu_arch"],
+        "internal_march": base["internal_march"],
+        "num_cores": int(base["num_cores"]),
         "homogeneous_b30_acu": bool(base["homogeneous_b30_acu"]),
         "l1m_per_core_mb": float(base["l1m_per_core_mb"]),
+        "l1m_banks": int(base["l1m_banks"]),
+        "l1m_bank_depth": int(base["l1m_bank_depth"]),
         "whole_chip_l2m_mb": float(base["whole_chip_l2m_mb"]),
         "default_core_l2m_mb": float(base["default_core_l2m_mb"]),
         "default_l2m_quotas_mb": list(base["default_l2m_quotas_mb"]),
         "ddr_peak_gbps": ddr_peak,
+        "ddr_qos_per_core_gbps": float(base["ddr_qos_per_core_gbps"]),
+        "cmn_bus_peak_gbps": float(base["cmn_bus_peak_gbps"]),
         "ddr_may_exceed": bool(base["ddr_may_exceed"]),
+        "tae_engines_per_core": int(base.get("tae_engines_per_core", 4)),
+        "vae_engines_per_core": int(base.get("vae_engines_per_core", 5)),
+        "aae_engines_per_core": int(base.get("aae_engines_per_core", 6)),
+        "trans_engines_per_core": int(base.get("trans_engines_per_core", 4)),
+        "load_engines_per_core": int(base.get("load_engines_per_core", 4)),
+        "store_engines_per_core": int(base.get("store_engines_per_core", 4)),
+        "vpu_sfu_per_vpu": int(base.get("vpu_sfu_per_vpu", 16)),
+        "tae_postprocess_mode": str(base["tae_postprocess_mode"]),
+        "vae_supports_fp16": bool(base["vae_supports_fp16"]),
+        "vpu_supports_bf16": bool(base["vpu_supports_bf16"]),
+        "aae_has_scatter": bool(base["aae_has_scatter"]),
+        "int8_tops_per_ghz": float(base.get("int8_tops_per_ghz", INT8_TOPS_PER_GHZ)),
+        "int16_tops_per_ghz": float(base.get("int16_tops_per_ghz", INT16_TOPS_PER_GHZ)),
         "freq_hz": resolved_hz,
         "freq_ghz": round(resolved_hz / 1e9, 4),
         "ref_freq_ghz": round(base["ref_freq_hz"] / 1e9, 4),
@@ -551,7 +855,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Inspect BPU chip specs and board configs")
     ap.add_argument("--board", default=None, help="Resolve a board IP from .env.board / boards.json")
     ap.add_argument("--list-boards", action="store_true", help="List all configured boards (optionally filtered by --chip)")
-    ap.add_argument("--chip", default=None, help="j6p / nash-p / s6p / nash-starry-p")
+    ap.add_argument("--chip", default=None, help="j6p / nash-p / j6h / nash-h / j6m / nash-m / s6p / nash-starry-p")
     ap.add_argument("--freq-hz", type=int, default=None)
     ap.add_argument("--freq-ghz", type=float, default=None)
     ap.add_argument("--search-dir", default=None)
@@ -580,6 +884,7 @@ def main() -> None:
             print(f"BOARD_IDLE_SPAN={bcfg['idle_span_s']}")
             print(f"BOARD_BASE_WORKDIR={bcfg['workdir']}")
             print(f"MARCH_PERF={spec['march_perf']}")
+            print(f"BOARD_NUM_CORES={spec['num_cores']}")
             return
         print(json.dumps({"board": bcfg, "chip_spec": spec}, indent=2, ensure_ascii=False))
         return

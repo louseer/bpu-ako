@@ -272,6 +272,7 @@ def generate_candidates_from_scan(
     force_hpc: bool = False,
     no_hpc: bool = False,
     l2_advice: Optional[Dict[str, Any]] = None,
+    chip: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Translate decoupled `bpu-qat-bc-equiv-opt` + `bpu-qat-bc-hpc-opt` scan reports into
     strict single-variable AKO v3.4 iteration steps:
@@ -295,7 +296,7 @@ def generate_candidates_from_scan(
         or scan_doc.get("top_modules")
         or []
     )
-    baseline_l2m_mb = _infer_baseline_l2m_mb(scan_doc, base_compile_opts)
+    baseline_l2m_mb = 0.0 if float(whole_chip_l2m_mb) <= 0.0 else _infer_baseline_l2m_mb(scan_doc, base_compile_opts)
     signals = _compiler_presets.extract_model_signals(
         scan_doc=scan_doc,
         equiv_scan_doc=equiv_scan_doc,
@@ -306,6 +307,7 @@ def generate_candidates_from_scan(
         signals=signals,
         preset_mode=compiler_presets,
         tier="E0",
+        chip=chip,
     )
 
     steps: List[Dict[str, Any]] = []
@@ -734,8 +736,8 @@ def generate_candidates_from_scan(
                 },
             })
 
-    # Opt-in L2M quota search (DISABLED by default; L2M stays identical to baseline)
-    if allow_l2m_search:
+    # Opt-in L2M quota search (DISABLED by default; permanently disabled on L2M-less chips like J6M)
+    if allow_l2m_search and float(whole_chip_l2m_mb) > 0.0:
         sweet_l2m = 8.0 if whole_chip_l2m_mb <= 12.0 else 12.0
         if baseline_l2m_mb != sweet_l2m:
             steps.append({
@@ -1116,7 +1118,8 @@ def cmd_plan_qat_bc(args: argparse.Namespace) -> None:
         if os.path.isfile(default_seed_json):
             seed_recipe_doc = json.load(open(default_seed_json, encoding="utf-8"))
 
-    baseline_l2m_mb = _infer_baseline_l2m_mb(scan_doc, base_opts)
+    plan_l2m_mb = 24.0 if plan.get("whole_chip_l2m_mb") is None else float(plan["whole_chip_l2m_mb"])
+    baseline_l2m_mb = 0.0 if plan_l2m_mb <= 0.0 else _infer_baseline_l2m_mb(scan_doc, base_opts)
     signals = _compiler_presets.extract_model_signals(
         scan_doc=scan_doc,
         equiv_scan_doc=equiv_scan_doc,
@@ -1145,7 +1148,7 @@ def cmd_plan_qat_bc(args: argparse.Namespace) -> None:
     raw_e0_steps = generate_candidates_from_scan(
         scan_doc=scan_doc,
         base_compile_opts=base_opts,
-        whole_chip_l2m_mb=float(plan.get("whole_chip_l2m_mb") or 24.0),
+        whole_chip_l2m_mb=plan_l2m_mb,
         allow_e1=False,
         equiv_scan_doc=equiv_scan_doc,
         allow_l2m_search=bool(args.allow_l2m_search),
@@ -1159,6 +1162,7 @@ def cmd_plan_qat_bc(args: argparse.Namespace) -> None:
         force_hpc=bool(getattr(args, "force_hpc", False)),
         no_hpc=bool(getattr(args, "no_hpc", False)),
         l2_advice=None,  # filter explicitly below so we capture `blocked_by_guards` in JSON
+        chip=str(plan.get("chip") or "") or None,
     )
     blocked_by_guards: List[Dict[str, Any]] = []
     if l2_advice is not None:
@@ -1206,7 +1210,10 @@ def cmd_plan_qat_bc(args: argparse.Namespace) -> None:
     # AIDI parallel Wave A micro-grid manifest when `--compile-mode aidi`
     if compile_mode == "aidi":
         preset_bundle = _compiler_presets.build_compiler_preset_envs(
-            signals=signals, preset_mode=compiler_presets, tier="E0"
+            signals=signals,
+            preset_mode=compiler_presets,
+            tier="E0",
+            chip=str(plan.get("chip") or "") or None,
         )
         d_steps = [s for s in e0_steps if s.get("layer") == "d"]
         wave_eq = d_steps[-1]["equiv_spec"] if d_steps else (e0_steps[0]["equiv_spec"] if e0_steps else {})
@@ -1666,8 +1673,16 @@ def cmd_plan_balance_refine(args: argparse.Namespace) -> None:
 def cmd_advise_kb(args: argparse.Namespace) -> None:
     """Query Layer-2 knowledge_cards for family/bottleneck advice & executable guard rules."""
     signals: Dict[str, Any] = {}
+    plan_chip: Optional[str] = None
     if args.workspace and os.path.isdir(args.workspace):
         ws = os.path.abspath(args.workspace)
+        plan_p = os.path.join(ws, "plan.json")
+        if os.path.isfile(plan_p):
+            try:
+                plan_doc = json.load(open(plan_p, encoding="utf-8"))
+                plan_chip = str(plan_doc.get("chip") or "").strip() or None
+            except Exception:
+                plan_chip = None
         prof = _load_latest_prof_summary(ws)
         eq_p = os.path.join(ws, "state", "qat_equiv_scan_report.json")
         sc_p = os.path.join(ws, "state", "qat_scan_report.json")
@@ -1685,12 +1700,13 @@ def cmd_advise_kb(args: argparse.Namespace) -> None:
     if args.l2m_mb is not None:
         signals["baseline_l2m_mb"] = float(args.l2m_mb)
 
+    eff_platform = args.platform or plan_chip or "J6P"
     bottlenecks = [x.strip() for x in str(args.bottlenecks or "").split(",") if x.strip()]
     advice = _l2_advisor.advise_from_l2_kb(
         kb_dir=args.kb,
         model_name=args.model,
         family=args.family,
-        platform=args.platform,
+        platform=eff_platform,
         bottlenecks=bottlenecks,
         signals=signals,
         top_k_positive=int(args.top_k),
@@ -2069,7 +2085,7 @@ def main() -> None:
     p_adv.add_argument("--kb", default=None, help="Optional KB path (default: auto-resolved global KB)")
     p_adv.add_argument("--model", default=None, help="Model name or alias (e.g. 1204T1_dt_3in1)")
     p_adv.add_argument("--family", default=None, help="Explicit family (e.g. dt_family, transformer_sdpa, bev_warp)")
-    p_adv.add_argument("--platform", default="J6P", help="Target BPU platform (default: J6P)")
+    p_adv.add_argument("--platform", default=None, help="Target BPU platform (auto-detected from <workspace>/plan.json if omitted, else J6P)")
     p_adv.add_argument("--bottlenecks", default="", help="Comma-separated bottleneck types (e.g. AAE-skew,TAE-idle,memory-occupancy)")
     p_adv.add_argument("--warp-count", type=int, default=None, help="Optional explicit warp/grid_sample op count")
     p_adv.add_argument("--l2m-mb", type=float, default=None, help="Optional explicit baseline L2M quota in MiB")
@@ -2239,14 +2255,28 @@ def main() -> None:
         from deep_explore.runner import DeepExploreConfig, DeepExploreRunner
         import build_deep_explore_report as _bder
 
+        plan_doc: Dict[str, Any] = {}
+        plan_p = os.path.join(os.path.abspath(a.workspace), "plan.json")
+        if os.path.isfile(plan_p):
+            try:
+                plan_doc = json.load(open(plan_p, encoding="utf-8"))
+            except Exception:
+                plan_doc = {}
+        eff_chip = str(a.chip or plan_doc.get("chip") or "j6p").strip()
+        if a.core_num is not None:
+            eff_core_num = int(a.core_num)
+        else:
+            locked_cores = plan_doc.get("cores")
+            eff_core_num = max(1, len(locked_cores)) if isinstance(locked_cores, list) and locked_cores else 1
+
         cfg = DeepExploreConfig(
             workspace=a.workspace,
             budget_hours=float(a.budget_hours),
             max_trials=int(a.max_trials),
             target_mac_pct=float(a.target_mac_pct),
             plateau_waves=int(a.plateau_waves),
-            chip=str(a.chip),
-            core_num=int(a.core_num),
+            chip=eff_chip,
+            core_num=eff_core_num,
             allow_shared_boards=bool(a.allow_shared_boards),
             enable_e1_stage=bool(a.enable_e1_stage),
             enable_post_fold=bool(a.enable_post_fold),
@@ -2270,8 +2300,8 @@ def main() -> None:
     p_deep.add_argument("--max-trials", type=int, default=40)
     p_deep.add_argument("--target-mac-pct", type=float, default=55.0)
     p_deep.add_argument("--plateau-waves", type=int, default=3)
-    p_deep.add_argument("--chip", default="j6p")
-    p_deep.add_argument("--core-num", type=int, default=1)
+    p_deep.add_argument("--chip", default=None, help="Target chip override (default: inherit from <workspace>/plan.json, else j6p)")
+    p_deep.add_argument("--core-num", type=int, default=None, help="Active core count override (default: inherit len(plan.json['cores']), else 1)")
     p_deep.add_argument("--allow-shared-boards", action="store_true", default=False)
     p_deep.add_argument("--enable-e1-stage", action="store_true", default=False)
     p_deep.add_argument("--enable-post-fold", action="store_true", default=False, help="Opt-in Stage 3.5 Post-Fold IR tail exploration (isolated e0_pfir track)")

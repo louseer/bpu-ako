@@ -1055,6 +1055,7 @@ def cmd_analyze_l1m(args: argparse.Namespace) -> None:
         hwperf_log_path=args.hwperf_log,
         perf_json_path=args.perf_json,
         sim_l2m_quotas_mb=quotas,
+        chip=args.chip,
     )
     print_analysis_report(rep, top_n=args.top)
     if args.out_json:
@@ -1118,7 +1119,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_slice.add_argument("--forbid-post-convert-edit", dest="forbid_post_convert_edit", action="store_true", default=True, help="Strictly forbid post-convert hbtl cast repair during --verify-convert (default: True)")
     sp_slice.add_argument("--allow-post-convert-edit", dest="forbid_post_convert_edit", action="store_false", help="Explicit opt-in only: repair post-convert hbtl casts during --verify-convert")
     sp_slice.add_argument("--out-converted", default=None, help="Optional path to save converted slice .bc")
-    sp_slice.add_argument("--march", default="nash-p", help="Target BPU march (default: nash-p)")
+    sp_slice.add_argument("--march", default="nash-p", help="Target BPU march (nash-p / nash-h / nash-m / nash-starry-p; default: nash-p)")
     sp_slice.set_defaults(func=cmd_slice)
 
     sp_san = sub.add_parser("sanitize-bc", help="Migrate BC across HBDK versions while preserving #hbdk.track layer names.")
@@ -1128,12 +1129,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp_san.add_argument("--target-python", default=None, help="Python binary with target HBDK (e.g. 4.14+) to save --out")
     sp_san.set_defaults(func=cmd_sanitize_bc)
 
-    sp_l1m = sub.add_parser("analyze-l1m", help="v3.2 Tri-source 8 MiB/core L1M Occupancy & L2M fallback closed-loop spill analyzer.")
+    sp_l1m = sub.add_parser("analyze-l1m", help="v3.2 Tri-source chip-aware L1M Occupancy & L2M fallback closed-loop spill analyzer (J6P/J6H/J6M/S6P).")
     sp_l1m.add_argument("--bc", required=True, help="Input pre-convert QAT HBIR .bc")
     sp_l1m.add_argument("--conv-bc", default=None, help="Optional converted backend .bc for LG opId -> Mod mapping")
     sp_l1m.add_argument("--ref-hbm", default=None, help="Optional deployment reference .hbm to auto-lock L2M quota")
     sp_l1m.add_argument("--occ-json", default=None, help="Optional bpu-onchip-mem-occupancy occ.json")
     sp_l1m.add_argument("--codegen-json", default=None, help="Optional model-codegen-info.json (enable_opt_info_dump=True)")
+    sp_l1m.add_argument("--chip", default=None, help="Target chip/march override (j6p, j6h/nash-h/b30h, j6m/nash-m/b30g2, s6p)")
     sp_l1m.add_argument("--hbm", default=None, help="Optional compiled .hbm for direct L2M buffer reuse simulation")
     sp_l1m.add_argument("--hwperf-log", default=None, help="Optional hbdk4-perf .core_0.log for direct L2M buffer reuse simulation")
     sp_l1m.add_argument("--perf-json", default=None, help="Optional hbdk4-perf <graph>.json for direct L2M buffer reuse simulation")
@@ -1141,8 +1143,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_l1m.add_argument("--target-deploy-l2m-mb", type=float, default=None)
     sp_l1m.add_argument("--configured-l2m-mb", type=float, default=None)
     sp_l1m.add_argument("--max-lg", type=int, default=None)
-    sp_l1m.add_argument("--low-watermark-mb", type=float, default=5.5)
-    sp_l1m.add_argument("--target-l1m-mb", type=float, default=6.8)
+    sp_l1m.add_argument("--low-watermark-mb", type=float, default=None, help="Override L1M low-watermark threshold (auto: 4.1 J6M, 5.5 J6P/J6H/S6P)")
+    sp_l1m.add_argument("--target-l1m-mb", type=float, default=None, help="Override target L1M fill MiB (auto: 5.1 J6M, 6.8 J6P/J6H/S6P)")
     sp_l1m.add_argument("--long-skip-topo-dist", type=int, default=60)
     sp_l1m.add_argument("--top", type=int, default=15)
     sp_l1m.add_argument("--out-json", default=None)
