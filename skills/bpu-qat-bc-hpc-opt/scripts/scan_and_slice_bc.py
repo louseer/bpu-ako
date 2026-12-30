@@ -799,9 +799,12 @@ def method_clone(
             selected.update(chain)
 
         # 3. Pull immediate downstream boundary fake-quant ops (including 2-hop conv -> transpose -> fq)
+        # F-08: Skip pure constant trees (matching Step 2) so shared constants never pull sibling layers' weight FQs.
         for _ in range(8):
             added_out = False
             for op in list(selected):
+                if len(op.results) == 1 and is_pure_const_tree(op.results[0], const_memo):
+                    continue
                 for r in op.results:
                     ext_users = [u.owner for u in r.uses if u.owner not in selected]
                     if not ext_users:
@@ -881,6 +884,21 @@ def method_clone(
             )
             entry = ir.Block.create_at_start(new_fn_op.regions[0], in_types)
             vmap: Dict[Value, Value] = {orig: arg for orig, arg in zip(live_ins, entry.arguments)}
+            def _remap_nested_regions(root_op: Any, val_map: Dict[Value, Value]) -> None:
+                """Recursively remap implicit outer SSA captures inside cloned op regions (F-08)."""
+                stack = [root_op]
+                while stack:
+                    cur = stack.pop()
+                    for reg in getattr(cur, "regions", ()) or ():
+                        for blk in getattr(reg, "blocks", ()) or ():
+                            for child in getattr(blk, "operations", ()) or ():
+                                for ci, c_opnd in enumerate(list(child.operands)):
+                                    nv_c = val_map.get(c_opnd)
+                                    if nv_c is not None:
+                                        child.operands[ci] = nv_c
+                                if getattr(child, "regions", None):
+                                    stack.append(child)
+
             with ir.InsertionPoint(entry):
                 for op in ordered_ops:
                     cloned = op.clone()
@@ -888,6 +906,8 @@ def method_clone(
                         nv = vmap.get(operand)
                         if nv is not None:
                             cloned.operands[i] = nv
+                    if getattr(cloned, "regions", None):
+                        _remap_nested_regions(cloned, vmap)
                     for old_r, new_r in zip(op.results, cloned.results):
                         vmap[old_r] = new_r
                 ir.Operation.create("func.return", operands=[vmap[v] for v in live_outs])
@@ -912,9 +932,16 @@ def method_clone(
 
 def cmd_slice(args: argparse.Namespace) -> None:
     m = load(args.bc)
+    stage_info = detect_bc_stage(m)
+    if stage_info["stage"] != "qat_hbir_bc":
+        raise ValueError(
+            f"Refusing to slice non-QAT BC (stage={stage_info['stage']}, dialects={stage_info['dialects']}); "
+            "bpu-qat-bc-hpc-opt strictly slices pre-convert QAT HBIR (.bc) only."
+        )
     fn = m.functions[0]
     ops = list(fn.op.regions[0].blocks[0].operations)
 
+    explicit_indices: Optional[List[int]] = None
     if args.mod_prefix:
         matched = [
             i
@@ -940,9 +967,11 @@ def cmd_slice(args: argparse.Namespace) -> None:
             )
             begin_idx = min(chosen)
             end_idx = max(chosen) + 1
+            explicit_indices = list(chosen)
         else:
             begin_idx = min(matched)
             end_idx = max(matched) + 1
+            explicit_indices = list(matched)
     elif args.begin is not None and args.end is not None:
         begin_idx, end_idx = args.begin, args.end
     else:
@@ -954,6 +983,7 @@ def cmd_slice(args: argparse.Namespace) -> None:
         end_idx,
         include_boundary_fq=not args.no_boundary_fq,
         io_prefix=args.io_prefix,
+        explicit_op_indices=explicit_indices,
     )
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     save(sliced, args.out)

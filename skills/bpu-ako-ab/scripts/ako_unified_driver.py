@@ -254,6 +254,25 @@ def _sanitize_seed_compile_opts_patch(
     return patch
 
 
+def _first_existing_path(*candidates: Optional[str]) -> Optional[str]:
+    """Return the first non-empty candidate path that actually exists as a regular file."""
+    for cand in candidates:
+        if cand and os.path.isfile(cand):
+            return cand
+    return None
+
+
+def _plan_core_num(plan_doc: Optional[Dict[str, Any]]) -> int:
+    if not isinstance(plan_doc, dict):
+        return 1
+    cores = plan_doc.get("cores")
+    if isinstance(cores, (list, tuple)) and cores:
+        return max(1, len(cores))
+    if plan_doc.get("core_num") is not None:
+        return max(1, int(plan_doc["core_num"]))
+    return 1
+
+
 def generate_candidates_from_scan(
     scan_doc: Dict[str, Any],
     base_compile_opts: Dict[str, Any],
@@ -273,6 +292,7 @@ def generate_candidates_from_scan(
     no_hpc: bool = False,
     l2_advice: Optional[Dict[str, Any]] = None,
     chip: Optional[str] = None,
+    core_num: int = 1,
 ) -> List[Dict[str, Any]]:
     """Translate decoupled `bpu-qat-bc-equiv-opt` + `bpu-qat-bc-hpc-opt` scan reports into
     strict single-variable AKO v3.4 iteration steps:
@@ -302,6 +322,7 @@ def generate_candidates_from_scan(
         equiv_scan_doc=equiv_scan_doc,
         prof_summary=prof_summary,
         baseline_l2m_mb=baseline_l2m_mb,
+        core_num=max(1, int(core_num)),
     )
     preset_bundle = _compiler_presets.build_compiler_preset_envs(
         signals=signals,
@@ -1119,12 +1140,14 @@ def cmd_plan_qat_bc(args: argparse.Namespace) -> None:
             seed_recipe_doc = json.load(open(default_seed_json, encoding="utf-8"))
 
     plan_l2m_mb = 24.0 if plan.get("whole_chip_l2m_mb") is None else float(plan["whole_chip_l2m_mb"])
+    plan_cores = _plan_core_num(plan)
     baseline_l2m_mb = 0.0 if plan_l2m_mb <= 0.0 else _infer_baseline_l2m_mb(scan_doc, base_opts)
     signals = _compiler_presets.extract_model_signals(
         scan_doc=scan_doc,
         equiv_scan_doc=equiv_scan_doc,
         prof_summary=prof_summary,
         baseline_l2m_mb=baseline_l2m_mb,
+        core_num=plan_cores,
     )
     seed_origin = (
         f"{seed_recipe_doc.get('source_model_id')}__{seed_recipe_doc.get('source_tier')}"
@@ -1163,6 +1186,7 @@ def cmd_plan_qat_bc(args: argparse.Namespace) -> None:
         no_hpc=bool(getattr(args, "no_hpc", False)),
         l2_advice=None,  # filter explicitly below so we capture `blocked_by_guards` in JSON
         chip=str(plan.get("chip") or "") or None,
+        core_num=plan_cores,
     )
     blocked_by_guards: List[Dict[str, Any]] = []
     if l2_advice is not None:
@@ -1316,7 +1340,14 @@ def cmd_init_e1_branch(args: argparse.Namespace) -> None:
                 dst_f = os.path.join(dst_root, fn)
                 if not os.path.exists(dst_f):
                     os.symlink(src_f, dst_f)
-        for rel in ("state/prebuilt", "state/tools", "state/e0"):
+        for rel in (
+            "state/prebuilt",
+            "state/tools",
+            "state/e0",
+            "state/qat_equiv_scan_report.json",
+            "state/e1_sensitivity_probe.json",
+            "state/e1_safe_equiv_spec.json",
+        ):
             src_p = os.path.join(ws, rel)
             dst_p = os.path.join(target_ws, rel)
             if os.path.exists(src_p) and not os.path.exists(dst_p):
@@ -1343,22 +1374,24 @@ def cmd_init_e1_branch(args: argparse.Namespace) -> None:
     meta = json.load(open(meta_path, encoding="utf-8")) if os.path.isfile(meta_path) else {}
 
     equiv_scan_doc: Optional[Dict[str, Any]] = None
-    eq_scan_path = (
-        args.equiv_scan_json
-        or os.path.join(target_ws, "state", "qat_equiv_scan_report.json")
-        or os.path.join(ws, "state", "qat_equiv_scan_report.json")
+    eq_scan_path = _first_existing_path(
+        args.equiv_scan_json,
+        os.path.join(target_ws, "state", "qat_equiv_scan_report.json"),
+        os.path.join(ws, "state", "qat_equiv_scan_report.json"),
     )
-    if os.path.isfile(eq_scan_path):
-        equiv_scan_doc = json.load(open(eq_scan_path, encoding="utf-8"))
+    if eq_scan_path:
+        with open(eq_scan_path, encoding="utf-8") as efh:
+            equiv_scan_doc = json.load(efh)
 
     e1_probe_doc: Optional[Dict[str, Any]] = None
-    probe_path = (
-        getattr(args, "e1_probe_json", None)
-        or os.path.join(target_ws, "state", "e1_sensitivity_probe.json")
-        or os.path.join(ws, "state", "e1_sensitivity_probe.json")
+    probe_path = _first_existing_path(
+        getattr(args, "e1_probe_json", None),
+        os.path.join(target_ws, "state", "e1_sensitivity_probe.json"),
+        os.path.join(ws, "state", "e1_sensitivity_probe.json"),
     )
-    if probe_path and os.path.isfile(probe_path):
-        e1_probe_doc = json.load(open(probe_path, encoding="utf-8"))
+    if probe_path:
+        with open(probe_path, encoding="utf-8") as pfh:
+            e1_probe_doc = json.load(pfh)
 
     e1_steps = generate_e1_branch_candidates(
         base_equiv_spec=base_equiv,
@@ -1432,6 +1465,17 @@ def cmd_apply_step(args: argparse.Namespace) -> None:
     opts = json.load(open(opts_path, encoding="utf-8"))
     new_opts = dict(opts)
     new_opts.update(step.get("compile_opts_patch") or {})
+    if isinstance(new_opts.get("explicit_env"), dict):
+        viols, clean_env = _compiler_presets.validate_explicit_env(
+            new_opts["explicit_env"],
+            tier=step_tier,
+            allow_tight_retry_2=bool(step.get("allow_tight_retry_2")),
+        )
+        hard_viols = [v for v in viols if str(v.get("severity") or "").upper() == "HARD_BLOCK"]
+        if hard_viols:
+            reasons = "; ".join(f"{v['env']}={v['value']} ({v['reason']})" for v in hard_viols)
+            raise SystemExit(f"Step {args.step} violates HARD_BLOCK env guards: {reasons}")
+        new_opts["explicit_env"] = clean_env
 
     new_meta = dict(meta)
     new_meta["iter"] = int(args.step)
@@ -1677,11 +1721,13 @@ def cmd_advise_kb(args: argparse.Namespace) -> None:
     if args.workspace and os.path.isdir(args.workspace):
         ws = os.path.abspath(args.workspace)
         plan_p = os.path.join(ws, "plan.json")
+        plan_doc: Dict[str, Any] = {}
         if os.path.isfile(plan_p):
             try:
                 plan_doc = json.load(open(plan_p, encoding="utf-8"))
                 plan_chip = str(plan_doc.get("chip") or "").strip() or None
             except Exception:
+                plan_doc = {}
                 plan_chip = None
         prof = _load_latest_prof_summary(ws)
         eq_p = os.path.join(ws, "state", "qat_equiv_scan_report.json")
@@ -1692,7 +1738,11 @@ def cmd_advise_kb(args: argparse.Namespace) -> None:
         opts_doc = json.load(open(opts_p, encoding="utf-8")) if os.path.isfile(opts_p) else {}
         l2m = _infer_baseline_l2m_mb(sc_doc or {}, opts_doc)
         signals = _compiler_presets.extract_model_signals(
-            scan_doc=sc_doc, equiv_scan_doc=eq_doc, prof_summary=prof, baseline_l2m_mb=l2m
+            scan_doc=sc_doc,
+            equiv_scan_doc=eq_doc,
+            prof_summary=prof,
+            baseline_l2m_mb=l2m,
+            core_num=_plan_core_num(plan_doc),
         )
     if args.warp_count is not None:
         signals["warp_count"] = int(args.warp_count)

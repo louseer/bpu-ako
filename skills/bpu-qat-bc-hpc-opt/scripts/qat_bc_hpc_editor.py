@@ -377,18 +377,33 @@ def check_bc_loadable_subprocess(bc_path: str, timeout: int = 60) -> Tuple[bool,
     return False, f"returncode={proc.returncode}: {err_msg.strip()[-800:]}"
 
 
+def _iter_module_ops_recursive(module: Any):
+    """Yield every MLIR operation across all functions and nested regions (no truncation)."""
+    funcs = list(getattr(module, "functions", ()) or ())
+    roots = [getattr(fn, "op", fn) for fn in funcs] if funcs else [getattr(getattr(module, "module", module), "operation", module)]
+    stack = list(roots)
+    while stack:
+        cur = stack.pop()
+        for reg in getattr(cur, "regions", ()) or ():
+            for blk in getattr(reg, "blocks", ()) or ():
+                for child in getattr(blk, "operations", ()) or ():
+                    yield child
+                    if getattr(child, "regions", None):
+                        stack.append(child)
+
+
 def detect_bc_stage(module) -> Dict[str, Any]:
-    """Classify whether a loaded BC is pre-convert QAT HBIR (`hbir`+`qnt`) or already-converted (`b30`/`hbdk`)."""
-    ops = list(module.functions[0].op.regions[0].blocks[0].operations)
-    dialects = collections.Counter(o.name.split(".")[0] for o in ops if "." in o.name)
+    """Classify whether a loaded BC is pure pre-convert QAT HBIR (`hbir`+`qnt`) or contains converted backend ops (`b30*`/`b25`/`hbdk`/`hbtl`)."""
+    ops = list(_iter_module_ops_recursive(module))
+    dialects = collections.Counter(str(o.name).split(".")[0] for o in ops if "." in str(o.name))
     has_hbir = dialects.get("hbir", 0) > 0
-    has_backend = (
-        dialects.get("b30", 0)
-        + dialects.get("b30vpu", 0)
-        + dialects.get("b30spu", 0)
-        + dialects.get("hbdk", 0)
-    ) > 0
-    if has_backend and not has_hbir:
+    has_backend = any(
+        cnt > 0 and (d.startswith("b30") or d in ("hbdk", "hbtl", "b25"))
+        for d, cnt in dialects.items()
+    )
+    if has_backend and has_hbir:
+        stage = "hybrid_backend_bc"
+    elif has_backend:
         stage = "converted_backend_bc"
     elif has_hbir:
         stage = "qat_hbir_bc"
@@ -613,10 +628,10 @@ class QatBcHpcEditor:
 
     def __init__(self, module):
         stage_info = detect_bc_stage(module)
-        if stage_info["stage"] == "converted_backend_bc":
+        if stage_info["stage"] != "qat_hbir_bc":
             raise ValueError(
-                f"Input module is an already-converted backend BC (dialects={stage_info['dialects']}). "
-                f"bpu-qat-bc-hpc-opt requires a pre-convert QAT HBIR .bc (`hbir.*` + `qnt.*`)."
+                f"Input module stage is '{stage_info['stage']}' (dialects={stage_info['dialects']}). "
+                f"bpu-qat-bc-hpc-opt strictly requires a pure pre-convert QAT HBIR .bc (`hbir.*` + `qnt.*`)."
             )
         self.module = module
         self.func = module.functions[0]
@@ -1165,15 +1180,25 @@ class QatBcHpcEditor:
                     already_nhwc_vals.add(r)
             return False
 
-        # 4) 4D hbir.pad -> permute begin/end from NCHW to NHWC
+        # 4) 4D hbir.pad -> permute begin/end from NCHW to NHWC (accounting for all 4 dims incl. N & C)
         if op.name == "hbir.pad" and op.operands[0] in nhwc_map:
             src = nhwc_map[op.operands[0]]
             b_ = self._int_list(op, "begin")
             e_ = self._int_list(op, "end")
+            if len(b_) != 4 or len(e_) != 4:
+                return False
             nb = [b_[0], b_[2], b_[3], b_[1]]
             ne = [e_[0], e_[2], e_[3], e_[1]]
             ish = list(src.type.shape)
-            osh = [ish[0], ish[1] + nb[1] + ne[1], ish[2] + nb[2] + ne[2], ish[3]]
+            osh = [
+                ish[0] + nb[0] + ne[0],
+                ish[1] + nb[1] + ne[1],
+                ish[2] + nb[2] + ne[2],
+                ish[3] + nb[3] + ne[3],
+            ]
+            r_sh = list(op.results[0].type.shape)
+            if osh != [r_sh[0], r_sh[2], r_sh[3], r_sh[1]]:
+                return False
             attrs = {na.name: na.attr for na in op.attributes}
             attrs["begin"] = self._i64_array(nb)
             attrs["end"] = self._i64_array(ne)
@@ -2045,11 +2070,29 @@ class QatBcHpcEditor:
                             if want_t
                             else "[]"
                         )
-                        patched_s = re.sub(
-                            r"tiling_infos=\[.*?\](?=,\s*memorySpace=)",
-                            f"tiling_infos={want_str}",
-                            cur_s,
-                        )
+                        # Bracket-balanced replacement for `tiling_infos=[...]` regardless of attr ordering
+                        m_ti = re.search(r"tiling_infos\s*=\s*\[", cur_s)
+                        if m_ti is None:
+                            raise ValueError(
+                                f"Unparseable hpc_info attribute (missing tiling_infos=[...]): {cur_s!r}"
+                            )
+                        br_start = m_ti.end() - 1
+                        depth = 0
+                        br_end = -1
+                        for ci in range(br_start, len(cur_s)):
+                            ch = cur_s[ci]
+                            if ch == "[":
+                                depth += 1
+                            elif ch == "]":
+                                depth -= 1
+                                if depth == 0:
+                                    br_end = ci + 1
+                                    break
+                        if br_end < 0:
+                            raise ValueError(
+                                f"Unbalanced brackets in hpc_info tiling_infos attribute: {cur_s!r}"
+                            )
+                        patched_s = cur_s[: m_ti.start()] + f"tiling_infos={want_str}" + cur_s[br_end:]
                         if patched_s != cur_s:
                             k.attributes["hpc_info"] = Attribute.parse(patched_s)
 

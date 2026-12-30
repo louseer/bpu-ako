@@ -519,6 +519,87 @@ let state = {
 
 function curVar() { return REPORT.variants[state.varIdx]; }
 function fmt(v, d=2) { return (v === null || v === undefined || Number.isNaN(Number(v))) ? "—" : Number(v).toFixed(d); }
+function escHtml(s) {
+  return String(s === null || s === undefined ? "" : s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+function ensureEventIndex(v) {
+  if (v._evIdxBuilt) return;
+  const byStart = (v.events || []).slice().sort((a, b) => a.start - b.start);
+  const pMax = new Float64Array(byStart.length);
+  const lanes = {};
+  let mx = -Infinity;
+  for (let i = 0; i < byStart.length; i++) {
+    const e = byStart[i];
+    if (e.end > mx) mx = e.end;
+    pMax[i] = mx;
+    const lk = `${e.core}_${e.unit}`;
+    (lanes[lk] || (lanes[lk] = [])).push(e);
+  }
+  const laneIdx = {};
+  for (const lk of Object.keys(lanes)) {
+    const arr = lanes[lk];
+    const lm = new Float64Array(arr.length);
+    let lmx = -Infinity;
+    for (let i = 0; i < arr.length; i++) {
+      if (arr[i].end > lmx) lmx = arr[i].end;
+      lm[i] = lmx;
+    }
+    laneIdx[lk] = { arr, pMax: lm };
+  }
+  v._evByStart = byStart;
+  v._evPMax = pMax;
+  v._evLaneIdx = laneIdx;
+  v._evIdxBuilt = true;
+}
+function _bsearchInterval(arr, pMax, t) {
+  const n = arr.length;
+  if (!n || t < arr[0].start || t > pMax[n - 1]) return null;
+  let lo = 0, hi = n - 1, pos = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (arr[mid].start <= t) { pos = mid; lo = mid + 1; }
+    else hi = mid - 1;
+  }
+  for (let i = pos; i >= 0 && pMax[i] >= t; i--) {
+    if (arr[i].end >= t) return arr[i];
+  }
+  return null;
+}
+function findEventAt(v, t) {
+  ensureEventIndex(v);
+  return _bsearchInterval(v._evByStart, v._evPMax, t);
+}
+function findLaneEventAt(v, core, unitIdx, t) {
+  ensureEventIndex(v);
+  const bucket = v._evLaneIdx[`${core}_${unitIdx}`];
+  return bucket ? _bsearchInterval(bucket.arr, bucket.pMax, t) : null;
+}
+let _canvasRafId = 0;
+function scheduleCanvasRedraw() {
+  if (_canvasRafId) return;
+  _canvasRafId = requestAnimationFrame(() => {
+    _canvasRafId = 0;
+    redrawCanvasesOnly();
+  });
+}
+let _hoverRafId = 0;
+let _pendingHover = null;
+function scheduleHoverTooltip(cid, cv, ev) {
+  _pendingHover = { cid, cv, clientX: ev.clientX, clientY: ev.clientY };
+  if (_hoverRafId) return;
+  _hoverRafId = requestAnimationFrame(() => {
+    _hoverRafId = 0;
+    if (!_pendingHover || state.drag || state.miniDrag) return;
+    const p = _pendingHover;
+    _pendingHover = null;
+    showSynchronizedTooltip(p.cid, p.cv, p);
+  });
+}
 function fmtTimeSpan(us) {
   if (us >= 1000.0) return (us / 1000.0).toFixed(2) + " ms";
   return us.toFixed(1) + " μs";
@@ -614,7 +695,7 @@ function renderL2mWhatIfControls() {
     sel.style.display = "none";
     if (v.has_l2 && noPhysL2m) {
       strip.style.display = "flex";
-      strip.innerHTML = `<span class="wi-lbl">L2M 容量推演:</span><span class="wi-meta">物理无 L2M (${cs.bpu_arch || "B30GA"})</span>`;
+      strip.innerHTML = `<span class="wi-lbl">L2M 容量推演:</span><span class="wi-meta">物理无 L2M (${escHtml(cs.bpu_arch || "B30GA")})</span>`;
     } else {
       strip.style.display = "none";
     }
@@ -630,7 +711,7 @@ function renderL2mWhatIfControls() {
     `<option value="actual">L2M 视图: 实测编译 (${cCap}M)</option>` +
     wi.quota_keys.map(qk => {
       const s = wi.by_quota[qk];
-      return `<option value="${qk}">L2M 推算: ${qk} MiB (均${fmt(s.l2m_avg_mb)}M · 省${fmt(s.ddr_saved_vs_0m_mb,1)}M)</option>`;
+      return `<option value="${escHtml(qk)}">L2M 推算: ${escHtml(qk)} MiB (均${fmt(s.l2m_avg_mb)}M · 省${fmt(s.ddr_saved_vs_0m_mb,1)}M)</option>`;
     }).join("");
   sel.value = state.l2mQuotaMode;
 
@@ -650,7 +731,7 @@ function renderL2mWhatIfControls() {
   const btnsHtml =
     `<button class="wi-btn actual-btn ${state.l2mQuotaMode==='actual'?'active':''}" data-qk="actual">实测 (${cCap}M)</button>` +
     wi.quota_keys.map(qk =>
-      `<button class="wi-btn ${state.l2mQuotaMode===qk?'active':''}" data-qk="${qk}">${qk}M</button>`
+      `<button class="wi-btn ${state.l2mQuotaMode===qk?'active':''}" data-qk="${escHtml(qk)}">${escHtml(qk)}M</button>`
     ).join("");
   strip.innerHTML = `<span class="wi-lbl">L2M 容量推演 (What-If):</span>${btnsHtml}<span class="wi-meta">${modeMeta}</span>`;
   strip.querySelectorAll("button.wi-btn").forEach(btn => {
@@ -958,7 +1039,7 @@ function renderTopAndKpis() {
       `L1M 均 <b>${fmt(l1Avg)} MiB (${fmt(l1Avg/l1Cap*100,1)}%)</b> / 峰 ${fmt(l1Pk)} MiB &nbsp;|&nbsp; ` +
       (hasPhysL2m
         ? `L2M [${l2Tag}] 均 <b>${fmt(l2Avg)} MiB (${l2Cap>0?fmt(l2Avg/l2Cap*100,1)+'%':'-'})</b> / 峰 ${fmt(l2Pk)} MiB &nbsp;|&nbsp; `
-        : `L2M <b>物理无 L2M (${cs.bpu_arch || "B30GA"})</b> &nbsp;|&nbsp; `) +
+        : `L2M <b>物理无 L2M (${escHtml(cs.bpu_arch || "B30GA")})</b> &nbsp;|&nbsp; `) +
       `激活 Spill 写 <b style="color:#dc2626">${fmt(sAct, 2)} MiB</b> / 重读 <b>${fmt(lAct, 2)} MiB</b>` + vpuTagSummary;
 
     const effBwFull = v.defined_bytes_mb ? (v.defined_bytes_mb * 1048.576 / Math.max(v.latency_us, 0.001)) : null;
@@ -988,7 +1069,7 @@ function renderTopAndKpis() {
     const cards = [
       {cls: "", lbl: full ? "端到端中位数延迟 (5 runs)" : "当前视窗/选区跨度", val: full ? `${fmt(v.latency_ms, 3)} ms` : fmtTimeSpan(m.durUs), sub: full ? `${fmt(1000.0/Math.max(1e-3,v.latency_ms), 2)} FPS · 极差噪声 ${fmt(v.noise_us, 1)} μs · ${v.n_cores} 核` : `[${fmtMs(rt0)} ~ ${fmtMs(rt1)}] · 占整网 ${fmt(m.durUs/v.latency_us*100,1)}%`},
       {cls: "hi-blue", lbl: `L1M Occupancy (${l1Cap} MiB/核)`, val: `${fmt(l1Avg)} MiB (${fmt(l1Avg/l1Cap*100, 1)}%)`, sub: `峰值 ${fmt(l1Pk)} MiB (${fmt(l1Pk/l1Cap*100, 1)}%)` + (full && l2s.vpu_l1m_ext_events ? ` · 纯ACU峰 ${l2s.l1m_peak_mb_acu}M` : "")},
-      {cls: "hi-amber", lbl: hasPhysL2m ? `L2M Occupancy (${effL2.isSim ? "推算 " + l2Cap + " MiB" : "配额 " + l2Cap + " MiB"})` : `L2M Occupancy`, val: hasPhysL2m ? (l2Cap > 0 ? `${fmt(l2Avg)} MiB (${fmt(l2Avg/l2Cap*100, 1)}%)` : (effL2.isSim ? "0 MiB (全 DDR)" : "未启用 L2M")) : `物理无 L2M (${cs.bpu_arch || "B30GA"})`, sub: hasPhysL2m ? (l2Cap > 0 ? (`峰值 ${fmt(l2Pk)} MiB` + l2SubExtra) : `整芯片总 L2M ${fmt(cs.whole_chip_l2m_mb,0)}M` + (effL2.isSim ? " · 全部 Heap 落 DDR" : "")) : "全部激活/权重经 DDR 访存"},
+      {cls: "hi-amber", lbl: hasPhysL2m ? `L2M Occupancy (${effL2.isSim ? "推算 " + l2Cap + " MiB" : "配额 " + l2Cap + " MiB"})` : `L2M Occupancy`, val: hasPhysL2m ? (l2Cap > 0 ? `${fmt(l2Avg)} MiB (${fmt(l2Avg/l2Cap*100, 1)}%)` : (effL2.isSim ? "0 MiB (全 DDR)" : "未启用 L2M")) : `物理无 L2M (${escHtml(cs.bpu_arch || "B30GA")})`, sub: hasPhysL2m ? (l2Cap > 0 ? (`峰值 ${fmt(l2Pk)} MiB` + l2SubExtra) : `整芯片总 L2M ${fmt(cs.whole_chip_l2m_mb,0)}M` + (effL2.isSim ? " · 全部 Heap 落 DDR" : "")) : "全部激活/权重经 DDR 访存"},
       {cls: "hi-red", lbl: effL2.isSim ? `推算 DDR 激活溢出 (@${l2Cap}M)` : "DDR 激活溢出 (Temp Spill)", val: `写 ${fmt(sAct, 1)} · 读 ${fmt(lAct, 1)} M`, sub: `权重读 ${fmt(wtMb, 1)} MiB · 区间 DDR 共 ${fmt(ddrTot, 1)} MiB`, vcls: sAct > 0.1 ? "kpi-spill" : ""},
       {cls: "", lbl: effL2.isSim ? `推算 DDR 带宽 (@${l2Cap}M)` : "定义有效带宽 vs 实测带宽", val: (full && !effL2.isSim && effBwFull !== null) ? `${fmt(effBwFull, 1)} / ${fmt(measBw, 1)} GB/s` : `${fmt(measBw, 1)} GB/s (${effL2.isSim ? "推算" : "实测"})`, sub: (full && v.defined_bytes_mb) ? `定义 ${fmt(v.defined_bytes_mb, 1)}M · 流量放大比 ${fmt(ddrTot/v.defined_bytes_mb, 2)}×` : `区间平均带宽 (峰值 ${cs.ddr_peak_gbps} GB/s)`},
       {cls: "hi-green", lbl: (full && hasIdealMac) ? "有效算力 & 三档 MAC 利用率" : "有效算力 & 计算单元忙碌", val: kpiTopsVal, sub: kpiTopsSub},
@@ -1004,8 +1085,8 @@ function renderTopAndKpis() {
     const cards = [
       {lbl: "端到端中位数延迟", val: `${fmt(v.latency_ms, 3)} ms`, sub: `${v.n_cores} 核 · 噪声 ${fmt(v.noise_us, 1)} μs`},
       {lbl: "有效带宽 vs 实测带宽", val: effBw !== null ? `${fmt(effBw, 1)} / ${fmt(measBw, 1)} GB/s` : `${fmt(measBw, 1)} GB/s`, sub: v.defined_bytes_mb ? `定义 ${fmt(v.defined_bytes_mb,1)}M / 实测 ${fmt(v.ddr_measured_total_mb,1)}M` : `实测 ${fmt(v.ddr_measured_total_mb,1)}M`},
-      {lbl: "L1M 活区水位", val: "— (L1 模式)", sub: v.degrade_reason || "无 .core_0.log"},
-      {lbl: "L2M 活区水位", val: hasPhysL2m ? "— (L1 模式)" : `物理无 L2M (${cs.bpu_arch || "B30GA"})`, sub: hasPhysL2m ? `整芯片上限 ${fmt(cs.whole_chip_l2m_mb,0)} MiB` : "全部激活/权重经 DDR 访存"},
+      {lbl: "L1M 活区水位", val: "— (L1 模式)", sub: escHtml(v.degrade_reason || "无 .core_0.log")},
+      {lbl: "L2M 活区水位", val: hasPhysL2m ? "— (L1 模式)" : `物理无 L2M (${escHtml(cs.bpu_arch || "B30GA")})`, sub: hasPhysL2m ? `整芯片上限 ${fmt(cs.whole_chip_l2m_mb,0)} MiB` : "全部激活/权重经 DDR 访存"},
       {lbl: "当前视窗跨度", val: fmtTimeSpan(m.durUs), sub: `${fmtMs(rt0)} ~ ${fmtMs(rt1)}`},
       {lbl: "整芯片有效算力 & MAC 利用率", val: v.whole_tops_a ? `${fmt(v.whole_tops_a, 2)} T${mwL1 && mwL1.ideal_mac_us > 0 ? " · MAC " + fmt(mwL1.effective_mac_util_pct, 1) + "%" : ""}` : "—", sub: `单核峰值 ${taeDen.cost_model_peak} / ${taeDen.measured_limit} TOPS`},
     ];
@@ -1034,8 +1115,8 @@ function renderTopAndKpis() {
           (ls.vpu_active_gops > 0 ? ` · <b style="color:#6a4ce2">${fmt(ls.vpu_active_gops, 1)} GOPS</b>` : "")
         : "—";
       return `<tr data-vi="${idx}" class="${idx===state.varIdx?'active-var':''}">
-        <td><b>${idx===state.varIdx?'▶ ':''}${vr.display}</b></td>
-        <td>${vr.chip_spec.name} (${fmt(vr.chip_spec.freq_ghz,2)} GHz)</td>
+        <td><b>${idx===state.varIdx?'▶ ':''}${escHtml(vr.display)}</b></td>
+        <td>${escHtml(vr.chip_spec.name)} (${fmt(vr.chip_spec.freq_ghz,2)} GHz)</td>
         <td><b>${fmt(vr.latency_ms, 3)} ms</b> (${fmt(1000/Math.max(1e-3,vr.latency_ms),2)} FPS)</td>
         <td>${vr.defined_bytes_mb ? fmt(vr.defined_bytes_mb,1)+' M' : '—'} / ${fmt(vr.ddr_measured_total_mb, 1)} M (${amp})</td>
         <td>${ls ? fmt(ls.l1m_avg_mb)+' ('+ls.l1m_avg_pct+'%) / '+fmt(ls.l1m_peak_mb)+' M'+acuNote : '—'}</td>
@@ -1082,7 +1163,7 @@ function renderLegend() {
     if (present.size > 0 && !present.has(i)) return "";
     const col = segColor(v, i);
     const sel = state.selSegs.has(i) ? "selected" : "";
-    return `<span class="lg-item ${sel}" data-seg="${i}"><span class="lg-sw" style="background:${col}"></span>${s}</span>`;
+    return `<span class="lg-item ${sel}" data-seg="${i}"><span class="lg-sw" style="background:${col}"></span>${escHtml(s)}</span>`;
   }).join("") + `<span style="margin-left:auto;font-size:10.5px;color:#64748b">单击图例高亮该阶段 · Shift+单击多选 · 双击图例直接放大聚焦该阶段</span>`;
 
   bar.querySelectorAll(".lg-item").forEach(el => {
@@ -1863,7 +1944,7 @@ function renderStatsAndTable() {
       const eg = full ? (v.l2_summary.vae_active_gops || 0) : (rmTbl.vaeActiveGops || 0);
       if (eg > 0) extraSub = `<div style="font-size:10px;color:#c2410c;margin-top:3px;font-weight:600">活跃 ${fmt(eg,1)} GOPS</div>`;
     }
-    return `<div class="unit-bar"><div class="k">${u}</div><div class="v">${fmtTimeSpan(busy)} <span style="font-size:10.5px;color:#64748b;font-weight:500">(${pct.toFixed(1)}%)</span></div><div class="bar-bg"><div class="bar-fg" style="width:${Math.min(100,pct).toFixed(1)}%;background:${col}"></div></div>${extraSub}</div>`;
+    return `<div class="unit-bar"><div class="k">${escHtml(u)}</div><div class="v">${fmtTimeSpan(busy)} <span style="font-size:10.5px;color:#64748b;font-weight:500">(${pct.toFixed(1)}%)</span></div><div class="bar-bg"><div class="bar-fg" style="width:${Math.min(100,pct).toFixed(1)}%;background:${col}"></div></div>${extraSub}</div>`;
   }).join("");
 
   // HBM .horizon.vpu_elf Disassembled Kernel Breakdown Table (#vpuKernelTable)
@@ -1887,7 +1968,7 @@ function renderStatsAndTable() {
       const fp32Pct = vden.fp32_alu_gops > 0 ? (kr.active_gops / vden.fp32_alu_gops * 100.0) : 0;
       const fp16Pct = vden.fp16_alu_gops > 0 ? (kr.active_gops / vden.fp16_alu_gops * 100.0) : 0;
       return `<tr>
-        <td><span class="lg-sw" style="background:#6a4ce2;vertical-align:middle"></span><b>${kName}</b></td>
+        <td><span class="lg-sw" style="background:#6a4ce2;vertical-align:middle"></span><b>${escHtml(kName)}</b></td>
         <td><b>${kr.calls}</b> <span style="color:#64748b;font-size:10px">(${kr.vpu0_calls} / ${kr.vpu1_calls})</span></td>
         <td><b>${fmt(kr.union_us / 1000.0, 3)} ms</b></td>
         <td>${fmt(kr.engine_us / 1000.0, 3)} ms</td>
@@ -1923,7 +2004,7 @@ function renderStatsAndTable() {
   const noPhysL2mWi = (csWi.whole_chip_l2m_mb !== undefined && csWi.whole_chip_l2m_mb <= 0) || (wi && wi.supported === false);
   if (wiWrap && noPhysL2mWi) {
     wiWrap.style.display = "block";
-    wiWrap.innerHTML = `<div class="whatif-panel"><div class="wp-hdr"><span>物理无 L2M (${csWi.bpu_arch || "B30GA"})</span><span style="font-weight:500;font-size:10.5px">跳过 L2M What-If 容量推演</span></div></div>`;
+    wiWrap.innerHTML = `<div class="whatif-panel"><div class="wp-hdr"><span>物理无 L2M (${escHtml(csWi.bpu_arch || "B30GA")})</span><span style="font-weight:500;font-size:10.5px">跳过 L2M What-If 容量推演</span></div></div>`;
   } else if (wiWrap && wi && wi.sweep_summary && wi.sweep_summary.length) {
     wiWrap.style.display = "block";
     const vc = wi.validation_at_compiled;
@@ -1941,7 +2022,7 @@ function renderStatsAndTable() {
         : (r.meets_marginal_redline
           ? `<span class="wi-badge-pass">+${fmt(r.marginal_yield_gbps_per_mb, 2)} GB/s/M</span>`
           : `<span class="wi-badge-dim">+${fmt(r.marginal_yield_gbps_per_mb, 2)} GB/s/M</span>`);
-      return `<tr class="${active}" data-qk="${r.quota_key}">
+      return `<tr class="${active}" data-qk="${escHtml(r.quota_key)}">
         <td><b>${r.quota_mb} MiB</b>${r.quota_mb === wi.compiled_l2m_mb ? ' <span style="color:#2563eb;font-size:10px">[原编译]</span>' : ''}${dipNote}</td>
         <td>${fmt(r.l2m_avg_mb)} M (${fmt(r.l2m_avg_pct, 1)}%)</td>
         <td>${fmt(r.l2m_peak_mb)} M (${fmt(r.l2m_peak_pct, 1)}%)</td>
@@ -2046,7 +2127,7 @@ function renderStatsAndTable() {
       ? `<td>${(r.vpu_us || 0) > 0 ? `${fmt((r.vpu_us||0)/1000.0, 2)} ms · <b style="color:#6a4ce2">${fmt(r.vpu_gops, 1)} G</b>` : "—"}</td>`
       : "";
     return `<tr data-seg="${r.seg_idx}" class="${selCls}">
-      <td><span class="lg-sw" style="background:${segColor(v, r.seg_idx)};vertical-align:middle"></span><b>${r.seg}</b></td>
+      <td><span class="lg-sw" style="background:${segColor(v, r.seg_idx)};vertical-align:middle"></span><b>${escHtml(r.seg)}</b></td>
       <td>${(r.start/1000).toFixed(2)} ~ ${(r.end/1000).toFixed(2)}</td>
       <td><b>${(r.sel_busy_us/1000).toFixed(2)}</b></td>
       <td>${(r.busy_us/1000).toFixed(2)}</td>
@@ -2109,8 +2190,8 @@ function renderTileView() {
   if (state.tileWinIdx >= wins.length) state.tileWinIdx = 0;
   const win = wins[state.tileWinIdx];
 
-  bar.innerHTML = `<span style="font-weight:700;color:#334155">按主阶段选微秒级 3-Tile 窗口 (锚点: ${v.tile_anchor_unit}):</span>` +
-    wins.map((w, i) => `<button class="win-btn ${i===state.tileWinIdx?'active':''}" data-wi="${i}">${w.id}: ${w.title} [Tile ${w.tile_lo}-${w.tile_hi}]</button>`).join("") +
+  bar.innerHTML = `<span style="font-weight:700;color:#334155">按主阶段选微秒级 3-Tile 窗口 (锚点: ${escHtml(v.tile_anchor_unit)}):</span>` +
+    wins.map((w, i) => `<button class="win-btn ${i===state.tileWinIdx?'active':''}" data-wi="${i}">${escHtml(w.id)}: ${escHtml(w.title)} [Tile ${w.tile_lo}-${w.tile_hi}]</button>`).join("") +
     `<button id="btnJumpGlobalTile" class="ctrl-btn active" style="margin-left:auto">在全局时间轴 &amp; L1M/L2M 曲线中自动放大定位此窗口 ↗</button>`;
 
   bar.querySelectorAll(".win-btn").forEach(btn => {
@@ -2202,14 +2283,14 @@ function renderTileView() {
     <th>窗口 ID</th><th>主着色阶段 (搬运蓝 / 计算红 / 改布局绿)</th><th>中心 Tile 跨度</th><th>片上水位 (中心 Tile)</th>
     <th>LOAD 忙碌</th><th>STORE 忙碌</th><th>TAE 忙碌</th><th>VAE 忙碌</th><th>VPU 忙碌</th><th>TRANS 忙碌</th><th>主导瓶颈单元</th>
   </tr></thead><tbody><tr>
-    <td><b>${win.id}</b> (Tile ${win.tile_lo}-${win.tile_hi})</td>
-    <td style="text-align:left">${win.title}</td>
+    <td><b>${escHtml(win.id)}</b> (Tile ${win.tile_lo}-${win.tile_hi})</td>
+    <td style="text-align:left">${escHtml(win.title)}</td>
     <td>${fmt(midSpan, 2)} μs</td>
     <td><b>${occNote}</b></td>
     <td>${fmt(unitBusyUs.LOAD, 2)} μs</td><td>${fmt(unitBusyUs.STORE, 2)} μs</td>
     <td>${fmt(unitBusyUs.TAE, 2)} μs</td><td>${fmt(unitBusyUs.VAE, 2)} μs</td>
     <td>${fmt(unitBusyUs.VPU, 2)} μs</td><td>${fmt(unitBusyUs.TRANS, 2)} μs</td>
-    <td><b>${busiest ? busiest[0] : "—"}</b></td>
+    <td><b>${escHtml(busiest ? busiest[0] : "—")}</b></td>
   </tr></tbody></table>`;
 }
 
@@ -2264,8 +2345,8 @@ function renderMacWaterfall() {
   }
 
   const utilPill = hasIdeal
-    ? `<span class="wf-pill">当前 [${v.display}] 有效 MAC 利用率 <b>${fmt(mw.effective_mac_util_pct, 2)}%</b> = TAE占空 ${fmt(mw.tae_duty_cycle_pct, 2)}% × 几何效率 ${fmt(mw.tae_active_geom_eff_pct, 2)}%</span>`
-    : `<span class="wf-pill">当前 [${v.display}] TAE 占空比 <b>${fmt(mw.tae_duty_cycle_pct, 2)}%</b></span>`;
+    ? `<span class="wf-pill">当前 [${escHtml(v.display)}] 有效 MAC 利用率 <b>${fmt(mw.effective_mac_util_pct, 2)}%</b> = TAE占空 ${fmt(mw.tae_duty_cycle_pct, 2)}% × 几何效率 ${fmt(mw.tae_active_geom_eff_pct, 2)}%</span>`
+    : `<span class="wf-pill">当前 [${escHtml(v.display)}] TAE 占空比 <b>${fmt(mw.tae_duty_cycle_pct, 2)}%</b></span>`;
 
   if (state.wfCollapsed) {
     wrap.innerHTML = `<div class="wf-box"><div class="wf-hdr">
@@ -2277,7 +2358,7 @@ function renderMacWaterfall() {
   }
 
   const legendHtml = WF_SERIES.map(s =>
-    `<span class="wf-lg"><span class="wf-sw" style="background:${s.color}"></span>${s.label}</span>`
+    `<span class="wf-lg"><span class="wf-sw" style="background:${s.color}"></span>${escHtml(s.label)}</span>`
   ).join("");
 
   const rowsHtml = REPORT.variants.map((vr, idx) => {
@@ -2297,13 +2378,13 @@ function renderMacWaterfall() {
       const pctOfVar = (p.us / spanUs) * 100.0;
       const labelInside = pctOfVar >= 11.5 ? `${(p.us / 1000).toFixed(1)}ms (${pctOfVar.toFixed(0)}%)` : (pctOfVar >= 6.5 ? `${pctOfVar.toFixed(0)}%` : "");
       const tipTxt = `${vr.display}\n${p.label}\n耗时: ${(p.us / 1000).toFixed(3)} ms (${p.us.toFixed(1)} μs)\n占本变体总延迟: ${pctOfVar.toFixed(2)}%`;
-      return `<div class="wf-seg" style="width:${pctOfVar.toFixed(3)}%;background:${p.color}" data-wftip="${tipTxt.replace(/"/g, '&quot;')}">${labelInside}</div>`;
+      return `<div class="wf-seg" style="width:${pctOfVar.toFixed(3)}%;background:${p.color}" data-wftip="${escHtml(tipTxt)}">${labelInside}</div>`;
     }).join("");
     const topsTxt = vr.whole_tops_a !== null ? `${fmt(vr.whole_tops_a, 2)}T` : "—";
     const eqTxt = vr.equiv_int8_tops ? `/${fmt(vr.equiv_int8_tops, 1)}T` : "";
     const macTxt = w.ideal_mac_us > 0 ? `MAC <b>${fmt(w.effective_mac_util_pct, 2)}%</b>` : `TAE ${fmt(w.tae_duty_cycle_pct, 1)}%`;
     return `<div class="wf-row ${idx === state.varIdx ? 'active' : ''}" data-vi="${idx}">
-      <div class="wf-lbl" title="${vr.display}">${idx === state.varIdx ? "▶ " : ""}<b>${vr.display}</b></div>
+      <div class="wf-lbl" title="${escHtml(vr.display)}">${idx === state.varIdx ? "▶ " : ""}<b>${escHtml(vr.display)}</b></div>
       <div class="wf-track">
         <div class="wf-bar-group" style="width:${barWidthPct.toFixed(2)}%">${segsHtml}</div>
       </div>
@@ -2320,7 +2401,7 @@ function renderMacWaterfall() {
       const us = eb[k] || 0;
       const pct = (us / mw.span_us) * 100.0;
       const col = UNIT_COLORS[k] || "#475569";
-      return `<span class="wf-chip"><span class="wf-sw" style="background:${col};width:8px;height:8px"></span><b>${k}</b> ${(us / 1000).toFixed(2)} ms (${pct.toFixed(1)}%)</span>`;
+      return `<span class="wf-chip"><span class="wf-sw" style="background:${col};width:8px;height:8px"></span><b>${escHtml(k)}</b> ${(us / 1000).toFixed(2)} ms (${pct.toFixed(1)}%)</span>`;
     }).join("");
 
   const fac = mw.factors_us || {};
@@ -2344,9 +2425,9 @@ function renderMacWaterfall() {
       <div class="wf-legend">${legendHtml}<span style="margin-left:auto;color:#64748b">点击任意变体行切换时间轴 · 悬停色块看精确微秒归因</span></div>
       <div class="wf-rows">${rowsHtml}</div>
       <div class="wf-substrip">
-        <span style="font-weight:700;color:#0f172a">当前 [${v.display}] 非 TAE 空窗期精确并发分摊 (TAE 空闲 ${((mw.span_us - mw.tae_busy_us)/1000).toFixed(2)} ms，含 Spill 停顿 ${((fac.L_spill_recompute||0)/1000).toFixed(2)} ms)：</span>
+        <span style="font-weight:700;color:#0f172a">当前 [${escHtml(v.display)}] 非 TAE 空窗期精确并发分摊 (TAE 空闲 ${((mw.span_us - mw.tae_busy_us)/1000).toFixed(2)} ms，含 Spill 停顿 ${((fac.L_spill_recompute||0)/1000).toFixed(2)} ms)：</span>
         ${chipsHtml}
-        <span style="margin-left:auto;color:#475569">头号损耗因子: <b>${domTxt}</b></span>
+        <span style="margin-left:auto;color:#475569">头号损耗因子: <b>${escHtml(domTxt)}</b></span>
       </div>
     </div>
   </div>`;
@@ -2419,7 +2500,7 @@ function showSynchronizedTooltip(cid, cv, ev) {
     const my = ev.clientY - rect.top;
     const lane = cv._rowsLayout.find(r => r.kind === "lane" && my >= r.y && my <= r.y + r.h);
     if (lane) {
-      const hit = v.events.find(e => e.core === lane.core && e.unit === lane.unitIdx && e.start <= t && e.end >= t);
+      const hit = findLaneEventAt(v, lane.core, lane.unitIdx, t);
       if (hit) {
         lines.push(`泳道: Core ${lane.core} · ${lane.unitName} | 阶段: ${v.seg_order[hit.seg] || ""} (${hit.n || 1} insts)`);
       } else {
@@ -2427,8 +2508,8 @@ function showSynchronizedTooltip(cid, cv, ev) {
       }
     }
   } else {
-    // Find actual active event at timestamp t so stage tooltip is exact, not coarse bounding-box
-    const evHit = v.events.find(e => e.start <= t && e.end >= t);
+    // O(log N) binary search over sorted events with prefixMaxEnd (HWPERF-09)
+    const evHit = findEventAt(v, t);
     if (evHit) lines.push(`阶段: ${v.seg_order[evHit.seg] || ""}`);
   }
 
@@ -2555,21 +2636,22 @@ function bindInteractiveCanvas(cid) {
     const x = ev.clientX - rect.left;
     if (x >= PAD_L && x <= rect.width - PAD_R) {
       const t = xToT(x, rect.width);
-      const hit = v.events.find(e => e.start <= t && e.end >= t);
+      const hit = findEventAt(v, t);
       if (hit) focusOnSegment(hit.seg);
     }
   });
 
   cv.addEventListener("mousemove", (ev) => {
     if (state.drag || state.miniDrag) return;
-    showSynchronizedTooltip(cid, cv, ev);
+    scheduleHoverTooltip(cid, cv, ev);
   });
 
   cv.addEventListener("mouseleave", () => {
     if (state.drag || state.miniDrag) return;
+    _pendingHover = null;
     state.hoverX = null;
     document.getElementById("tooltip").style.display = "none";
-    redrawCanvasesOnly();
+    scheduleCanvasRedraw();
   });
 }
 
@@ -2580,7 +2662,7 @@ function bindEvents() {
     vsel.style.display = "inline-block";
     lockWrap.style.display = "inline-flex";
     vsel.innerHTML = REPORT.variants.map((vr, i) =>
-      `<option value="${i}">${vr.display} (${fmt(vr.latency_ms,2)} ms)</option>`
+      `<option value="${i}">${escHtml(vr.display)} (${fmt(vr.latency_ms,2)} ms)</option>`
     ).join("");
     vsel.onchange = () => switchVariant(Number(vsel.value));
   }
@@ -2685,7 +2767,8 @@ function bindEvents() {
         state.viewT0 = Math.max(0, Math.min(md.anchorT, curT));
         state.viewT1 = Math.min(v.t_end, Math.max(md.anchorT, curT, state.viewT0 + 5.0));
       }
-      renderAll();
+      // HWPERF-09: Throttle live drag to rAF canvas redraw; refresh DOM tables once on mouseup
+      scheduleCanvasRedraw();
       return;
     }
 
@@ -2700,18 +2783,19 @@ function bindEvents() {
     if (d.mode === "pan") {
       state.viewT0 = Math.max(0, Math.min(v.t_end - span, d.origV0 + (d.startT - curT)));
       state.viewT1 = state.viewT0 + span;
-      renderAll();
+      scheduleCanvasRedraw();
     } else if (d.mode === "select") {
       state.selT0 = Math.min(d.startT, curT);
       state.selT1 = Math.max(d.startT, curT);
-      renderAll();
+      scheduleCanvasRedraw();
     } else {
-      // Brush-to-Zoom live preview: update drag rectangle smoothly on all canvases
-      redrawCanvasesOnly();
+      // Brush-to-Zoom live preview: update drag rectangle smoothly via rAF
+      scheduleCanvasRedraw();
     }
   });
 
   window.addEventListener("mouseup", () => {
+    if (_canvasRafId) { cancelAnimationFrame(_canvasRafId); _canvasRafId = 0; }
     if (state.miniDrag) {
       state.miniDrag = null;
       renderAll();

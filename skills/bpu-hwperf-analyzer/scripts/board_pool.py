@@ -24,14 +24,17 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import fcntl
 import json
 import os
+import shlex
 import socket
 import subprocess
 import sys
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from contextlib import contextmanager
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
@@ -94,7 +97,7 @@ carve_tot=$(grep -m1 "heap total size" /sys/kernel/debug/ion/heaps/carveout 2>/d
 carve_used=$(awk '/^[[:space:]]*total[[:space:]]+[0-9]+/ {print $2; exit}' /sys/kernel/debug/ion/heaps/carveout 2>/dev/null)
 freq=$(cat /sys/devices/system/bpu/bpu0/devfreq/*/cur_freq 2>/dev/null | head -1)
 speed=$(ethtool eth0 2>/dev/null | awk '/Speed:/ {gsub(/[^0-9]/,"",$2); print $2; exit}')
-wd="__WORKDIR__"
+wd=__WORKDIR__
 wd_probe="$wd"
 [ -d "$wd_probe" ] || wd_probe=$(dirname "$wd")
 [ -d "$wd_probe" ] || wd_probe=/tmp
@@ -143,6 +146,24 @@ def read_local_lease(
     }
 
 
+def _local_lease_flock_path(board_ip: str, lease_dir: str = LOCAL_LEASE_DIR) -> str:
+    safe_ip = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in board_ip)
+    return os.path.join(lease_dir, f".{safe_ip}.lease.flock")
+
+
+@contextmanager
+def _lease_mutex(board_ip: str, lease_dir: str = LOCAL_LEASE_DIR) -> Iterator[None]:
+    """Non-unlinked per-board advisory `fcntl.flock` protecting local lease check/unlink/create (HWPERF-04)."""
+    os.makedirs(lease_dir, exist_ok=True)
+    lpath = _local_lease_flock_path(board_ip, lease_dir=lease_dir)
+    with open(lpath, "a+", encoding="utf-8") as lfh:
+        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+
+
 def write_local_lease(
     board_ip: str,
     *,
@@ -152,42 +173,43 @@ def write_local_lease(
     lease_dir: str = LOCAL_LEASE_DIR,
     now_s: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Atomically create a local soft-lease file (O_CREAT|O_EXCL after pruning expired lease)."""
+    """Atomically create a local soft-lease file under per-board `fcntl.flock` (zero TOCTOU — HWPERF-04)."""
     os.makedirs(lease_dir, exist_ok=True)
     path = _local_lease_path(board_ip, lease_dir=lease_dir)
-    now = time.time() if now_s is None else now_s
-    existing = read_local_lease(board_ip, lease_dir=lease_dir, now_s=now)
-    if existing is not None:
-        raise RuntimeError(
-            f"board {board_ip} already locally leased by {existing.get('holder')} "
-            f"({existing.get('remaining_s')}s left)"
-        )
-    if os.path.exists(path):
+    with _lease_mutex(board_ip, lease_dir=lease_dir):
+        now = time.time() if now_s is None else now_s
+        existing = read_local_lease(board_ip, lease_dir=lease_dir, now_s=now)
+        if existing is not None:
+            raise RuntimeError(
+                f"board {board_ip} already locally leased by {existing.get('holder')} "
+                f"({existing.get('remaining_s')}s left)"
+            )
+        if os.path.exists(path):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        lease_token = token or uuid.uuid4().hex[:12]
+        lease_holder = holder or f"{os.environ.get('USER', 'user')}@{socket.gethostname()}:{os.getpid()}"
+        payload = {
+            "board_ip": board_ip,
+            "token": lease_token,
+            "holder": lease_holder,
+            "created_at": int(now),
+            "expires_at": int(now + max(1, ttl_s)),
+            "ttl_s": int(max(1, ttl_s)),
+        }
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
         try:
-            os.unlink(path)
-        except OSError:
-            pass
-    lease_token = token or uuid.uuid4().hex[:12]
-    lease_holder = holder or f"{os.environ.get('USER', 'user')}@{socket.gethostname()}:{os.getpid()}"
-    payload = {
-        "board_ip": board_ip,
-        "token": lease_token,
-        "holder": lease_holder,
-        "created_at": int(now),
-        "expires_at": int(now + max(1, ttl_s)),
-        "ttl_s": int(max(1, ttl_s)),
-    }
-    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, indent=2)
-    except Exception:
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
-        raise
-    return payload
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2)
+        except Exception:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            raise
+        return payload
 
 
 def release_local_lease(
@@ -196,27 +218,31 @@ def release_local_lease(
     token: Optional[str] = None,
     lease_dir: str = LOCAL_LEASE_DIR,
 ) -> bool:
-    """Release a local soft-lease (if token given, only when token matches)."""
+    """Release a local soft-lease atomically under per-board `fcntl.flock` (HWPERF-04)."""
     path = _local_lease_path(board_ip, lease_dir=lease_dir)
-    if not os.path.isfile(path):
+    if not os.path.isdir(lease_dir):
         return False
-    if token:
-        try:
-            with open(path, encoding="utf-8") as fh:
-                data = json.load(fh)
-            if data.get("token") != token:
-                return False
-        except (OSError, ValueError):
+    with _lease_mutex(board_ip, lease_dir=lease_dir):
+        if not os.path.isfile(path):
             return False
-    try:
-        os.unlink(path)
-        return True
-    except OSError:
-        return False
+        if token:
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    data = json.load(fh)
+                if data.get("token") != token:
+                    return False
+            except (OSError, ValueError):
+                return False
+        try:
+            os.unlink(path)
+            return True
+        except OSError:
+            return False
 
 
 def _render_probe_cmd(workdir: str) -> str:
-    safe_wd = workdir.replace('"', "").replace("'", "")
+    # HWPERF-03: Strict shlex.quote prevents $(...), backticks, $VAR, or quotes executing on board as root.
+    safe_wd = shlex.quote(str(workdir or "/tmp"))
     return (
         PROBE_REMOTE_CMD
         .replace("__WORKDIR__", safe_wd)

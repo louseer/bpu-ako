@@ -80,6 +80,120 @@ def _resolve_j6m_l2m_guard(
     return max_l2m_mb, False
 
 
+_FLAT_ARCH_CACHE_SUBDIRS = ("b30p", "b30h", "b30g2", "b30gua", "b30g", "b25", "b25e")
+
+_FALLBACK_BARE_COMPILER_ENVS = frozenset({
+    "ALLOW_ANY_TRANS_LAYOUT",
+    "CODEGEN_DP_LOG_DUMP",
+    "CODEGEN_ENABLE",
+    "CODEGEN_INFO_DUMP",
+    "CODEGEN_INFO_PATH",
+    "CODEGEN_KEEP_PARTIAL_SIZE",
+    "CODEGEN_MAX_TILING_NUM",
+    "COMPRESS_ENABLE",
+    "CORE_NUM",
+    "DEV_HBM_MERGE_BPU_ENTRY_CALLS",
+    "DEV_PRINT_UTIL",
+    "DEV_SPLITINFO_DUMP",
+    "DEV_SPLITINFO_PATH",
+    "ESTIMATION_ENABLE",
+    "MAX_LAYER_GROUP_SIZE",
+    "MAX_SYNC_LAYERS",
+    "MIX_SOFTMAX_DETECT",
+    "MIX_SOFTMAX_VAE_RATIO",
+    "MIX_SOFTMAX_VPU_RATIO",
+})
+
+
+def _known_bare_compiler_envs() -> frozenset:
+    try:
+        ako_scripts = os.path.normpath(
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "bpu-ako-ab", "scripts")
+        )
+        if os.path.isdir(ako_scripts) and ako_scripts not in sys.path:
+            sys.path.insert(0, ako_scripts)
+        from ako_contracts import KNOWN_BARE_COMPILER_ENVS
+
+        return frozenset(KNOWN_BARE_COMPILER_ENVS)
+    except Exception:
+        return _FALLBACK_BARE_COMPILER_ENVS
+
+
+def compute_compile_cache_bucket_name(
+    *,
+    march: str,
+    opt: int,
+    debug: bool,
+    enable_hpc: bool,
+    balance: int,
+    max_layer_group_size: Optional[int],
+    max_l2m_bytes: Optional[int],
+    max_l2m_size_none: bool = False,
+    alloc_l2m_only_for_specified: bool = False,
+    enable_merge_layer: Optional[bool] = False,
+    disable_broadcast_const_fold: bool = False,
+    max_time_per_fc: Optional[float] = None,
+    environ: Optional[Dict[str, str]] = None,
+) -> str:
+    """Shared R-04 HBDK compile-cache bucket name used by `apply_full_recipe.py` and `fast_hpc_search.py` (F-09)."""
+    import hashlib as _hb
+
+    march_tag = re.sub(r"[^a-zA-Z0-9_-]+", "_", (march or "nash-p").strip().lower()) or "nash-p"
+    lg_tag = f"lg{int(max_layer_group_size)}" if max_layer_group_size is not None else "lgdef"
+    l2m_tag = (
+        "l2mNone"
+        if max_l2m_size_none
+        else (f"l2m{int(max_l2m_bytes)}" if max_l2m_bytes is not None else "l2mdef")
+    )
+    if alloc_l2m_only_for_specified:
+        l2m_tag += "_specOnly"
+    ml_tag = "_ml1" if enable_merge_layer is True else ("_ml0" if enable_merge_layer is False else "")
+    bcf_tag = "_bcf0" if disable_broadcast_const_fold else ""
+    mt_tag = f"_mt{int(round(float(max_time_per_fc)))}" if max_time_per_fc is not None else ""
+
+    bare_envs = _known_bare_compiler_envs()
+    env_src = os.environ if environ is None else environ
+    active_env_items = sorted(
+        (k.strip(), v.strip())
+        for k, v in env_src.items()
+        if str(v).strip() != ""
+        and (
+            k in bare_envs
+            or k.startswith(("HBDK_", "DEV_B30_", "DEV_B30P_", "DEV_B30G_", "DEV_ENABLE_", "DEV_DISABLE_"))
+        )
+    )
+    env_tag = (
+        "_env" + _hb.sha256(json.dumps(active_env_items, separators=(",", ":")).encode()).hexdigest()[:8]
+        if active_env_items
+        else ""
+    )
+    return (
+        f"m{march_tag}_o{int(opt)}_d{int(bool(debug))}_ehpc_{int(bool(enable_hpc))}"
+        f"_b{int(balance)}_{lg_tag}_{l2m_tag}{ml_tag}{bcf_tag}{mt_tag}{env_tag}"
+    )
+
+
+def resolve_compile_cache_dir(cache_dir: str, bucket_name: str) -> str:
+    """Resolve and create the HBDK cache directory with JuiceFS redirect and flat arch-cache compatibility."""
+    import hashlib as _hb
+    import tempfile as _tf
+
+    eff_cache_dir = os.path.abspath(cache_dir)
+    if eff_cache_dir.startswith("/horizon-bucket/"):
+        h_tag = _hb.sha256(eff_cache_dir.encode()).hexdigest()[:10]
+        eff_cache_dir = os.path.join(_tf.gettempdir(), f"hbdk_cache_{os.getuid()}_{h_tag}")
+    bucket_dir = os.path.join(eff_cache_dir, bucket_name)
+    has_flat_arch_cache = any(
+        os.path.isdir(os.path.join(eff_cache_dir, sub))
+        for sub in _FLAT_ARCH_CACHE_SUBDIRS
+    )
+    if has_flat_arch_cache and not os.path.isdir(bucket_dir):
+        os.makedirs(eff_cache_dir, exist_ok=True)
+        return eff_cache_dir
+    os.makedirs(bucket_dir, exist_ok=True)
+    return bucket_dir
+
+
 def _adaptive_compile_jobs(requested_jobs: int) -> int:
     """Throttle compile threads automatically when shared dev host CPU load is high."""
     try:
@@ -381,10 +495,14 @@ def cmd_apply(args: argparse.Namespace) -> None:
     use_ref_io = bool(args.ref_hbm and args.align_ref_io and os.path.isfile(args.ref_hbm))
     nv12_cfg = recipe.get("nv12_preprocess")
     do_replace_idx = bool(args.replace_index_type or recipe.get("replace_index_type", False))
-    forbid_post_convert = bool(
-        args.forbid_post_convert_edit
-        and recipe.get("forbid_post_convert_bc_edit", True)
-    )
+    # F-04: CLI `--forbid-post-convert-edit` (default True) is authoritative; recipe JSON cannot silently weaken it.
+    # Only explicit CLI `--allow-post-convert-edit` (`args.forbid_post_convert_edit is False`) permits post-convert repair.
+    forbid_post_convert = bool(args.forbid_post_convert_edit)
+    if forbid_post_convert and recipe.get("forbid_post_convert_bc_edit") is False:
+        print(
+            "[post-convert-guard] Ignoring recipe['forbid_post_convert_bc_edit']=False because CLI "
+            "--forbid-post-convert-edit is active (pass --allow-post-convert-edit on CLI to override)."
+        )
     report["forbid_post_convert_bc_edit"] = forbid_post_convert
     if use_ref_io:
         conv_m = ed.convert_and_prepare(
@@ -498,75 +616,21 @@ def cmd_apply(args: argparse.Namespace) -> None:
         if args.print_l2m_search_report:
             ckw["print_l2m_search_report"] = True
         if args.cache_dir:
-            eff_cache_dir = os.path.abspath(args.cache_dir)
-            if eff_cache_dir.startswith("/horizon-bucket/"):
-                import hashlib
-                import tempfile
-                h_tag = hashlib.sha256(eff_cache_dir.encode()).hexdigest()[:10]
-                eff_cache_dir = os.path.join(tempfile.gettempdir(), f"hbdk_cache_{os.getuid()}_{h_tag}")
-            lg_tag = f"lg{args.max_layer_group_size}" if args.max_layer_group_size is not None else "lgdef"
-            l2m_tag = (
-                "l2mNone"
-                if args.max_l2m_size_none
-                else (f"l2m{ckw['max_l2m_size']}" if "max_l2m_size" in ckw else "l2mdef")
+            bucket_name = compute_compile_cache_bucket_name(
+                march=args.march,
+                opt=args.opt,
+                debug=eff_debug,
+                enable_hpc=bool(args.enable_hpc),
+                balance=args.balance,
+                max_layer_group_size=args.max_layer_group_size,
+                max_l2m_bytes=ckw.get("max_l2m_size"),
+                max_l2m_size_none=bool(args.max_l2m_size_none),
+                alloc_l2m_only_for_specified=bool(args.alloc_l2m_only_for_specified),
+                enable_merge_layer=getattr(args, "enable_merge_layer", None),
+                disable_broadcast_const_fold=bool(getattr(args, "disable_broadcast_const_fold", False)),
+                max_time_per_fc=getattr(args, "max_time_per_fc", None),
             )
-            if args.alloc_l2m_only_for_specified:
-                l2m_tag += "_specOnly"
-            ml_tag = "_ml1" if getattr(args, "enable_merge_layer", False) else ""
-            bcf_tag = "_bcf0" if getattr(args, "disable_broadcast_const_fold", False) else ""
-            # Include BOTH prefixed (`HBDK_*`/`DEV_B30_*`/`DEV_ENABLE_*`) AND bare compiler
-            # env vars (`CODEGEN_*`, `MAX_SYNC_LAYERS`, `MIX_SOFTMAX_*`, etc. — R-04) in cache
-            # bucket hash so distinct compiler arms never collide in the same cache bucket!
-            import hashlib as _hb
-            _bare_compiler_envs = {
-                "ALLOW_ANY_TRANS_LAYOUT",
-                "CODEGEN_DP_LOG_DUMP",
-                "CODEGEN_ENABLE",
-                "CODEGEN_INFO_DUMP",
-                "CODEGEN_INFO_PATH",
-                "CODEGEN_KEEP_PARTIAL_SIZE",
-                "CODEGEN_MAX_TILING_NUM",
-                "COMPRESS_ENABLE",
-                "CORE_NUM",
-                "DEV_HBM_MERGE_BPU_ENTRY_CALLS",
-                "DEV_PRINT_UTIL",
-                "DEV_SPLITINFO_DUMP",
-                "DEV_SPLITINFO_PATH",
-                "ESTIMATION_ENABLE",
-                "MAX_LAYER_GROUP_SIZE",
-                "MAX_SYNC_LAYERS",
-                "MIX_SOFTMAX_DETECT",
-                "MIX_SOFTMAX_VAE_RATIO",
-                "MIX_SOFTMAX_VPU_RATIO",
-            }
-            active_env_items = sorted(
-                (k.strip(), v.strip())
-                for k, v in os.environ.items()
-                if v.strip() != ""
-                and (
-                    k in _bare_compiler_envs
-                    or k.startswith(("HBDK_", "DEV_B30_", "DEV_B30P_", "DEV_B30G_", "DEV_ENABLE_", "DEV_DISABLE_"))
-                )
-            )
-            env_tag = (
-                "_env" + _hb.sha256(json.dumps(active_env_items, separators=(",", ":")).encode()).hexdigest()[:8]
-                if active_env_items
-                else ""
-            )
-            bucket_dir = os.path.join(
-                eff_cache_dir, f"ehpc_{int(bool(args.enable_hpc))}_b{args.balance}_{lg_tag}_{l2m_tag}{ml_tag}{bcf_tag}{env_tag}"
-            )
-            # Backward-compatible warm-cache reuse: if caller passed a pre-populated flat hbdk cache
-            # directory (containing `b30p/` / `b30h/` / `b30g2/` / `b30gua/` or `b25*/` directly and no bucket dirs yet), seed/use it directly.
-            has_flat_arch_cache = any(
-                os.path.isdir(os.path.join(eff_cache_dir, sub))
-                for sub in ("b30p", "b30h", "b30g2", "b30gua", "b30g", "b25", "b25e")
-            )
-            if has_flat_arch_cache and not os.path.isdir(bucket_dir):
-                os.makedirs(eff_cache_dir, exist_ok=True)
-            else:
-                eff_cache_dir = bucket_dir
-                os.makedirs(eff_cache_dir, exist_ok=True)
+            eff_cache_dir = resolve_compile_cache_dir(args.cache_dir, bucket_name)
             ckw["cache_mode"] = "enable"
             ckw["cache_path"] = eff_cache_dir
         import shutil as _shutil

@@ -508,11 +508,33 @@ def build_summary_html(
         else "独立 <code>ako/e1-opt</code> 分支无超越 E0 `2×noise` 候选（或未启用 E1），全量保留纯 E0 封板产物"
     )
 
+    safe_deliv_a = ""
+    if deliverable_a_href:
+        _href_s = str(deliverable_a_href).strip()
+        if _href_s.startswith(("https://", "http://", "./", "../")) or (
+            "://" not in _href_s and not _href_s.lower().startswith(("javascript:", "data:", "vbscript:"))
+        ):
+            safe_deliv_a = _href_s
     deliv_a_link_html = (
-        f'<a class="btn-link" href="{_esc(deliverable_a_href)}" target="_blank" rel="noopener">'
+        f'<a class="btn-link" href="{_esc(safe_deliv_a)}" target="_blank" rel="noopener">'
         f"打开交付物 A：四账合一微架构 1μs 活区剖析报告 →</a>"
-        if deliverable_a_href
+        if safe_deliv_a
         else "<span class='muted'>（同目录 `*_all_in_one.html` 为交付物 A 微架构时间线报告）</span>"
+    )
+    e0_diff_val = e0_win.get("diff_bytes")
+    e0_corr_ok = (e0_diff_val == 0) if e0_diff_val is not None else bool(e0_win.get("correct", True))
+    e0_gate_badge = "0-Byte E0 ✓" if e0_corr_ok else f"E0 未过门禁 (diff={e0_diff_val})"
+    e1_cos_val = e1_win.get("cos") if e1_win else None
+    e1_gate_sub = (
+        f"独立 E1 分支 min cos={float(e1_cos_val):.6f} ({'✓' if float(e1_cos_val) >= 0.999 else '✕'})"
+        if (e1_win and e1_cos_val is not None)
+        else ("独立 E1 分支已启用（待核验 min cos）" if e1_win else ("主干 100% 零字节差异" if e0_corr_ok else "请检查 E0 精度门禁"))
+    )
+    cpu_hbtl_cnt = e0_win.get("cpu_hbtl_ops")
+    hbtl_badge = (
+        "0 CPU hbtl ✓"
+        if (cpu_hbtl_cnt is None or int(cpu_hbtl_cnt) == 0)
+        else f"{int(cpu_hbtl_cnt)} CPU hbtl ✕"
     )
 
     page_title = title_override or f"{model_name} · BPU AKO 优化分析与复盘总报告（双轨 E0 封板 + 独立 E1 分支）"
@@ -721,12 +743,12 @@ pre {{ overflow-x: auto; font-size: 12px; background: var(--surface-0); padding:
       </div>
       <div class="kpi">
         <div class="kpi-lbl">3-Seed 精度门禁结论</div>
-        <div class="kpi-val">0-Byte E0 ✓</div>
-        <div class="kpi-delta">{'独立 E1 分支 min cos ≥ 0.999 ✓' if e1_win else '主干 100% 零字节差异'}</div>
+        <div class="kpi-val">{_esc(e0_gate_badge)}</div>
+        <div class="kpi-delta">{_esc(e1_gate_sub)}</div>
       </div>
       <div class="kpi">
         <div class="kpi-lbl">工程安全红线自检</div>
-        <div class="kpi-val">0 CPU hbtl ✓</div>
+        <div class="kpi-val">{_esc(hbtl_badge)}</div>
         <div class="kpi-delta">0 触碰 post-convert BC · 契约 100% 一致</div>
       </div>
     </div>

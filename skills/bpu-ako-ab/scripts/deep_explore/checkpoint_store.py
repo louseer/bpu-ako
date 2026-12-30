@@ -40,6 +40,7 @@ class TrialSpec:
     compile_opts: Dict[str, Any]
     description: str = ""
     pfir_spec: Optional[Dict[str, Any]] = None
+    allow_tight_retry_2: bool = False
 
 
 class CheckpointStore:
@@ -295,7 +296,10 @@ class CheckpointStore:
                     "updated_at": now,
                 }
                 for fk, fv in coalesce_fields.items():
-                    merged[fk] = fv if fv is not None else prev.get(fk)
+                    if fk == "error_msg" and status in ("DONE", "PENDING") and fv is None:
+                        merged[fk] = None
+                    else:
+                        merged[fk] = fv if fv is not None else prev.get(fk)
                 self._json_doc["deep_trials"][spec.trial_id] = merged
 
             self._mutate_json_locked(
@@ -341,7 +345,10 @@ class CheckpointStore:
                 mac_util_pct=COALESCE(excluded.mac_util_pct, deep_trials.mac_util_pct),
                 paired_recheck=MAX(deep_trials.paired_recheck, excluded.paired_recheck),
                 waterfall_json=COALESCE(excluded.waterfall_json, deep_trials.waterfall_json),
-                error_msg=COALESCE(excluded.error_msg, deep_trials.error_msg),
+                error_msg=CASE
+                    WHEN excluded.status IN ('DONE', 'PENDING') AND excluded.error_msg IS NULL THEN NULL
+                    ELSE COALESCE(excluded.error_msg, deep_trials.error_msg)
+                END,
                 updated_at=excluded.updated_at;
             """,
             (
@@ -370,6 +377,7 @@ class CheckpointStore:
                     self._json_doc["deep_trials"][tid] = {
                         **self._json_doc["deep_trials"][tid],
                         "status": "PENDING",
+                        "error_msg": None,
                         "updated_at": now,
                     }
                 ids.extend(found)
@@ -384,7 +392,7 @@ class CheckpointStore:
         if ids:
             now = time.time()
             self._conn.executemany(
-                "UPDATE deep_trials SET status = 'PENDING', updated_at = ? WHERE trial_id = ?;",
+                "UPDATE deep_trials SET status = 'PENDING', error_msg = NULL, updated_at = ? WHERE trial_id = ?;",
                 [(now, tid) for tid in ids],
             )
             self._conn.commit()

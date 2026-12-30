@@ -352,7 +352,7 @@ def _discover_pass_prefixes(module: Any, pass_name: str, depth: int = 2) -> List
         elif pass_name == "e1_rmsnorm":
             mods = [str(s.get("mod") or "") for s in (sc.get("decomposed_rmsnorm_sites") or [])]
         else:
-            mods = [
+            mods = list(sc.get("e1_mixed_out_fq_mods") or []) or [
                 str(g.get("mod_sample") or "")
                 for g in (sc.get("conv1x1_groups") or []) + (sc.get("linear_groups") or [])
             ]

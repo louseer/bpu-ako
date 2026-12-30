@@ -152,9 +152,11 @@ def build_orthogonal_crossover_spec(
     champion: Mapping[str, Any],
     runner_ups: Sequence[Mapping[str, Any]],
     core_num: int = 1,
+    allow_tight_retry_2: bool = False,
 ) -> Optional[TrialSpec]:
     """Merge non-conflicting same-tier deltas from runner-ups into champion (preserving E0/E1 isolation)."""
     champ_tier = str(champion.get("tier") or "E0").strip().upper()
+    champ_is_e0 = champ_tier in ("E0", "E0_PFIR")
     e1_equiv_keys = set(cp.E1_ONLY_EQUIV_SPEC_KEYS)
 
     champ_eq = copy.deepcopy(champion["equiv_spec"])
@@ -165,11 +167,11 @@ def build_orthogonal_crossover_spec(
 
     for ru in runner_ups:
         ru_tier = str(ru.get("tier") or "E0").strip().upper()
-        if champ_tier == "E0" and ru_tier != "E0":
+        if champ_is_e0 and ru_tier != champ_tier:
             continue
         ru_eq = ru.get("equiv_spec") or {}
         for k, v in ru_eq.items():
-            if champ_tier == "E0" and k in e1_equiv_keys:
+            if champ_is_e0 and k in e1_equiv_keys:
                 continue
             if v is True and not champ_eq.get(k):
                 champ_eq[k] = True
@@ -184,7 +186,9 @@ def build_orthogonal_crossover_spec(
         return None
 
     resolved_env, _ = cp.resolve_pairwise_env_mutexes(champ_env, core_num=core_num)
-    _, clean_env = cp.validate_explicit_env(resolved_env, tier=champ_tier)
+    _, clean_env = cp.validate_explicit_env(
+        resolved_env, tier=champ_tier, allow_tight_retry_2=allow_tight_retry_2
+    )
     if clean_env == dict((champion["compile_opts"].get("explicit_env") or {})) and champ_eq == champion["equiv_spec"]:
         return None
     champ_opts["explicit_env"] = clean_env
@@ -199,6 +203,7 @@ def build_orthogonal_crossover_spec(
         hpc_recipe=champ_rec,
         compile_opts=champ_opts,
         description=f"Orthogonal crossover merging {len(added_keys)} delta(s): {', '.join(added_keys[:5])}",
+        allow_tight_retry_2=allow_tight_retry_2,
     )
 
 

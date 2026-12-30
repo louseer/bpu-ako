@@ -33,6 +33,7 @@ import json
 import os
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
+import ako_contracts as _ac
 import compiler_presets as _presets
 import kb_config as _kb_config
 
@@ -45,16 +46,8 @@ PLATFORM_ALIASES = {
     "any": "any", "all": "any",
 }
 
-LOCKED_SEARCH_KEYS_OUT_OF_SCOPE = frozenset({
-    "max_l2m_size", "l2m_size", "l2m_mb", "core_num", "cores", "num_cores",
-})
-MULTICORE_ENVS_OUT_OF_SCOPE = frozenset({
-    "DEV_SPLITINFO_PATH",
-    "HBDK_POST_SCG_SYNC_ELIDE",
-    "HBDK_SYNC_POST_ELIDE_OPT",
-    "HBDK_SCG_INTERNAL_OUTPUT_COMPOSE",
-    "MAX_SYNC_LAYERS",
-})
+LOCKED_SEARCH_KEYS_OUT_OF_SCOPE = _ac.LOCKED_CONTRACT_KEY_SET
+MULTICORE_ENVS_OUT_OF_SCOPE = _ac.FORBIDDEN_MULTICORE_ENV_KEYS
 
 
 def is_card_eligible_for_tier(card: Mapping[str, Any], tier: str = "E0") -> bool:
@@ -491,6 +484,8 @@ def filter_steps_with_l2_guards(
     steps: Sequence[Dict[str, Any]],
     advice: Mapping[str, Any],
     signals: Optional[Mapping[str, Any]] = None,
+    *,
+    allow_tight_retry_2: bool = False,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Filter candidate steps using Layer-2 executable guard rules.
 
@@ -543,7 +538,12 @@ def filter_steps_with_l2_guards(
                 })
 
         # Also enforce compiler_presets tier validation on explicit_env
-        tier_viols, _ = _presets.validate_explicit_env(env_map, tier=step_tier)
+        step_allow_tr2 = bool(allow_tight_retry_2 or step.get("allow_tight_retry_2"))
+        tier_viols, _ = _presets.validate_explicit_env(
+            env_map,
+            tier=step_tier,
+            allow_tight_retry_2=step_allow_tr2,
+        )
         for tv in tier_viols:
             if tv["severity"] == "TIER_BLOCK":
                 hard_hits.append({
@@ -587,7 +587,7 @@ def filter_steps_with_l2_guards(
                     hit = True
             elif rkind in ("env_combo_warn", "mutex_pair"):
                 eks = list(rule.get("env_keys") or [])
-                if eks and all(env_map.get(k) in ("1", "true", "on") for k in eks):
+                if eks and all(k in env_map and not _ac.is_falsy_env_value(env_map.get(k)) for k in eks):
                     hit = True
 
             if hit:

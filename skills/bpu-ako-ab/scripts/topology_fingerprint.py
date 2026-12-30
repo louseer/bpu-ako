@@ -513,13 +513,27 @@ def extract_bc_profile(bc_path: str) -> Dict[str, Any]:
         if blk_ops and str(blk_ops[-1].name) == "func.return":
             outputs = [(f"ret{i}", str(v.type)) for i, v in enumerate(blk_ops[-1].operands)]
 
-    # Build SSA Value -> canonical producer reference map
+    # Build SSA Value -> canonical producer reference map across ALL functions & nested regions
     val_to_ref: Dict[Any, str] = {}
-    for arg_idx, arg in enumerate(blk_args):
-        val_to_ref[arg] = f"arg:{arg_idx}"
+    all_ops: List[Any] = []
+
+    def _collect_region_ops(op_or_fn: Any, scope_tag: str) -> None:
+        regions = getattr(op_or_fn, "regions", None) or ()
+        for r_idx, reg in enumerate(regions):
+            for b_idx, b in enumerate(getattr(reg, "blocks", ()) or ()):
+                for arg_idx, arg in enumerate(getattr(b, "arguments", ()) or ()):
+                    if arg not in val_to_ref:
+                        val_to_ref[arg] = f"arg:{scope_tag}:{r_idx}:{b_idx}:{arg_idx}" if scope_tag != "f0:root" else f"arg:{arg_idx}"
+                for sub_op in (getattr(b, "operations", ()) or ()):
+                    all_ops.append(sub_op)
+                    if getattr(sub_op, "regions", None):
+                        _collect_region_ops(sub_op, f"{scope_tag}:op{len(all_ops)-1}")
+
+    for fn_idx, cur_fn in enumerate(mod.functions):
+        _collect_region_ops(cur_fn.op, "f0:root" if fn_idx == 0 else f"f{fn_idx}:root")
 
     ops_ir: List[Dict[str, Any]] = []
-    for op_idx, op in enumerate(blk_ops):
+    for op_idx, op in enumerate(all_ops):
         op_name = str(op.name)
         operand_refs: List[str] = []
         for operand in op.operands:

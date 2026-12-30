@@ -47,6 +47,7 @@ _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 
+import ako_contracts as _ac  # noqa: E402
 import kb_config as _kb_config  # noqa: E402
 import kb_portal_template as _tpl  # noqa: E402
 from substrate.agentic_hbdk_bridge import (  # noqa: E402
@@ -103,18 +104,28 @@ def _render_latest_loader_html(manifest_url: str, fallback_url: str) -> str:
   const msg = document.getElementById("msg");
   const fb = document.getElementById("fallback");
   const fbLink = document.getElementById("fbLink");
+  function safeHttpUrl(u) {{
+    try {{
+      const parsed = new URL(String(u || ""), window.location.href);
+      if (parsed.protocol === "https:" || parsed.protocol === "http:") return parsed.href;
+    }} catch (_e) {{}}
+    return "";
+  }}
+  const SAFE_FALLBACK = safeHttpUrl(FALLBACK_URL) || "#";
   try {{
     const resp = await fetch(MANIFEST_URL, {{ cache: "no-store" }});
     if (!resp.ok) throw new Error("HTTP " + resp.status);
     const doc = JSON.parse(await resp.text());
-    const target = doc.hviz_revision_url || doc.hviz_portal_url || FALLBACK_URL;
+    const rawTarget = doc.hviz_revision_url || doc.hviz_portal_url || FALLBACK_URL;
+    const target = safeHttpUrl(rawTarget) || SAFE_FALLBACK;
+    if (target === "#") throw new Error("Unsafe redirect URL scheme");
     msg.textContent = "已定位最新版本 " + (doc.revision_filename || "") + "（" + (doc.recipes_count || "?") + " 配方 / " + (doc.cards_count || "?") + " 卡片），正在跳转…";
     fbLink.href = target;
     fb.style.display = "block";
     window.location.replace(target);
   }} catch (err) {{
     msg.textContent = "查询最新清单失败（" + String(err.message || err) + "），将使用兜底链接。";
-    fbLink.href = FALLBACK_URL;
+    fbLink.href = SAFE_FALLBACK;
     fb.style.display = "block";
   }}
 }})();
@@ -224,29 +235,34 @@ def _load_recipe_bundle(kb_dir: str, entry: Dict[str, Any]) -> Dict[str, Any]:
     tier = str(entry.get("tier") or "e0")
     stem = f"{model_id}__{tier}"
     asset_rel = str(entry.get("asset_dir") or f"assets/{stem}")
-    asset_dir = os.path.join(kb_dir, asset_rel)
+    asset_dir = _ac.safe_under(kb_dir, asset_rel)
 
     yaml_rel = str(entry.get("yaml_path") or f"{stem}.yaml")
     sh_rel = str(entry.get("script_path") or f"{stem}.sh")
+    yaml_abs = _ac.safe_under(kb_dir, yaml_rel)
+    sh_abs = _ac.safe_under(kb_dir, sh_rel)
 
-    compile_opts = _read_json(os.path.join(asset_dir, "compile_opts.json"))
-    equiv_spec = _read_json(os.path.join(asset_dir, "equiv_spec.json"))
-    hpc_recipe = _read_json(os.path.join(asset_dir, "hpc_recipe.json"))
-    receipt = _read_json(os.path.join(asset_dir, "acceptance_receipt.json"))
-    resolved = _read_json(os.path.join(asset_dir, "recipe_resolved.json"))
+    def _asset_file(name: str) -> str:
+        return (_ac.safe_under(asset_dir, name) or "") if asset_dir else ""
+
+    compile_opts = _read_json(_asset_file("compile_opts.json"))
+    equiv_spec = _read_json(_asset_file("equiv_spec.json"))
+    hpc_recipe = _read_json(_asset_file("hpc_recipe.json"))
+    receipt = _read_json(_asset_file("acceptance_receipt.json"))
+    resolved = _read_json(_asset_file("recipe_resolved.json"))
 
     files: Dict[str, str] = {}
     for label, fpath in (
-        (os.path.basename(yaml_rel), os.path.join(kb_dir, yaml_rel)),
-        (os.path.basename(sh_rel), os.path.join(kb_dir, sh_rel)),
-        ("compile_opts.json", os.path.join(asset_dir, "compile_opts.json")),
-        ("equiv_spec.json", os.path.join(asset_dir, "equiv_spec.json")),
-        ("hpc_recipe.json", os.path.join(asset_dir, "hpc_recipe.json")),
-        ("acceptance_receipt.json", os.path.join(asset_dir, "acceptance_receipt.json")),
-        ("bc_patch.py", os.path.join(asset_dir, "bc_patch.py")),
-        ("ASSET_MANIFEST.sha256", os.path.join(asset_dir, "ASSET_MANIFEST.sha256")),
+        (os.path.basename(yaml_rel), yaml_abs or ""),
+        (os.path.basename(sh_rel), sh_abs or ""),
+        ("compile_opts.json", _asset_file("compile_opts.json")),
+        ("equiv_spec.json", _asset_file("equiv_spec.json")),
+        ("hpc_recipe.json", _asset_file("hpc_recipe.json")),
+        ("acceptance_receipt.json", _asset_file("acceptance_receipt.json")),
+        ("bc_patch.py", _asset_file("bc_patch.py")),
+        ("ASSET_MANIFEST.sha256", _asset_file("ASSET_MANIFEST.sha256")),
     ):
-        txt = _read_text(fpath)
+        txt = _read_text(fpath) if fpath else None
         if txt is not None:
             files[label] = txt
 
@@ -510,7 +526,8 @@ def _collect_compiler_capabilities() -> Dict[str, Any]:
 def _compact_card(kc_dir: str, card: Dict[str, Any]) -> Dict[str, Any]:
     """Normalize a Layer-2 knowledge card and embed its raw YAML text for offline/hviz viewing."""
     cp = str(card.get("card_path") or "")
-    yaml_txt = _read_text(os.path.join(kc_dir, cp), max_bytes=32 * 1024) if cp else None
+    cp_safe = _ac.safe_under(kc_dir, cp) if cp else None
+    yaml_txt = _read_text(cp_safe, max_bytes=32 * 1024) if cp_safe else None
 
     def _as_list(val: Any) -> List[str]:
         if isinstance(val, list):
@@ -600,7 +617,8 @@ def collect_portal_data(
         if not isinstance(fval, dict):
             continue
         digest_rel = str(fval.get("digest_path") or "")
-        digest_md = _read_text(os.path.join(kc_dir, digest_rel), max_bytes=24 * 1024) if digest_rel else None
+        digest_safe = _ac.safe_under(kc_dir, digest_rel) if digest_rel else None
+        digest_md = _read_text(digest_safe, max_bytes=24 * 1024) if digest_safe else None
         families.append({
             "key": fkey,
             "label": str(fval.get("label") or fkey),
@@ -641,7 +659,8 @@ def collect_portal_data(
             continue
         seen_model_ids.add(mid)
         sig_file = str(mval.get("signature_file") or "")
-        sig_doc = _read_json(os.path.join(kc_dir, "signatures", sig_file)) if sig_file else {}
+        sig_safe = _ac.safe_under(os.path.join(kc_dir, "signatures"), sig_file) if sig_file else None
+        sig_doc = _read_json(sig_safe) if sig_safe else {}
         models.append({
             "model_id": mid,
             "aliases": list(mval.get("aliases") or []),

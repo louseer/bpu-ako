@@ -78,7 +78,7 @@ DEFAULT_COMPILE_KW: Dict[str, Any] = {
     "output_no_padding": True,
     "cache_mode": "disable",
     "cache_path": "",
-    "max_l2m_size": 12582912,
+    "max_l2m_size": None,
     "core_num": 1,
     "enable_hpc": True,
     "enable_opt_info_dump": True,
@@ -496,7 +496,7 @@ def _add_common_compile_flags(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--balance", type=int, default=100)
     sp.add_argument("--jobs", type=int, default=16)
     sp.add_argument("--core-num", type=int, default=1)
-    sp.add_argument("--max-l2m-size", "--max-l2m-bytes", dest="max_l2m_size", type=int, default=12582912)
+    sp.add_argument("--max-l2m-size", "--max-l2m-bytes", dest="max_l2m_size", type=int, default=None)
     sp.add_argument("--max-layer-group-size", "--max-lg-size", dest="max_layer_group_size", type=int, default=None)
     sp.add_argument("--enable-hpc", dest="disable_hpc", action="store_false", default=False)
     sp.add_argument("--disable-hpc", dest="disable_hpc", action="store_true")

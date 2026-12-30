@@ -529,23 +529,52 @@ def _merge_boards_json(boards: Dict[str, Dict[str, Any]], json_path: str) -> Non
         }
 
 
-def parse_env_board_file(env_path: str = "~/.horizon/.env.board") -> Dict[str, Dict[str, Any]]:
+_DEFAULT_ENV_BOARD_PATH = "~/.horizon/.env.board"
+
+
+def _validate_shell_safe_field(name: str, value: str, *, allow_path: bool = False) -> str:
+    """Reject control characters, quotes, or path traversal in board config fields exported to shell."""
+    s = str(value or "").strip()
+    if not s or any(ord(c) < 32 for c in s):
+        raise ValueError(f"Unsafe or empty {name}: {value!r}")
+    if allow_path:
+        if any(c in s for c in ("'", '"', "`", "$", ";", "|", "&", " ", "\t")):
+            raise ValueError(f"Unsafe characters in {name}: {value!r}")
+        if ".." in s.split("/"):
+            raise ValueError(f"Path traversal '..' disallowed in {name}: {value!r}")
+        return s
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", s):
+        raise ValueError(f"Unsafe characters in {name}: {value!r}")
+    return s
+
+
+def parse_env_board_file(env_path: str = _DEFAULT_ENV_BOARD_PATH) -> Dict[str, Dict[str, Any]]:
     expanded = os.path.expanduser(env_path)
+    is_custom_env = os.path.abspath(expanded) != os.path.abspath(os.path.expanduser(_DEFAULT_ENV_BOARD_PATH))
     boards = {ip: dict(cfg) for ip, cfg in DEFAULT_BOARDS.items()}
 
-    # Layer 1: sibling / OE-workspace boards.json (if present)
+    # Layer 1: sibling / OE-workspace boards.json (skip implicit OE-workspace when custom env_path is provided)
     env_dir = os.path.dirname(expanded)
-    for jpath in (
-        os.path.expanduser("~/.dsh/oe-skills/workspace/.horizon/boards.json"),
-        os.path.join(env_dir, "boards.json"),
-    ):
+    json_candidates = (
+        (os.path.join(env_dir, "boards.json"),)
+        if is_custom_env
+        else (
+            os.path.expanduser("~/.dsh/oe-skills/workspace/.horizon/boards.json"),
+            os.path.join(env_dir, "boards.json"),
+        )
+    )
+    for jpath in json_candidates:
         _merge_boards_json(boards, jpath)
 
     # Layer 2: .env.board (supports ANY BOARD_IP<SUFFIX>=<ip> key dynamically!)
-    candidate_env_paths = [
-        os.path.expanduser("~/.dsh/oe-skills/workspace/.horizon/.env.board"),
-        expanded,
-    ]
+    candidate_env_paths = (
+        [expanded]
+        if is_custom_env
+        else [
+            os.path.expanduser("~/.dsh/oe-skills/workspace/.horizon/.env.board"),
+            expanded,
+        ]
+    )
     seen_paths = set()
     for p in candidate_env_paths:
         ap = os.path.abspath(p)
@@ -878,13 +907,19 @@ def main() -> None:
             probe_live=args.probe_live,
         )
         if args.shell_exports:
-            print(f"CHIP_KEY={bcfg['chip_key']}")
-            print(f"BOARD_SSH_USER={bcfg['ssh_user']}")
-            print(f"BOARD_IS_SHARED={'1' if bcfg['is_shared'] else '0'}")
-            print(f"BOARD_IDLE_SPAN={bcfg['idle_span_s']}")
-            print(f"BOARD_BASE_WORKDIR={bcfg['workdir']}")
-            print(f"MARCH_PERF={spec['march_perf']}")
-            print(f"BOARD_NUM_CORES={spec['num_cores']}")
+            import shlex
+
+            safe_chip = _validate_shell_safe_field("chip_key", str(bcfg["chip_key"]))
+            safe_user = _validate_shell_safe_field("ssh_user", str(bcfg["ssh_user"]))
+            safe_wd = _validate_shell_safe_field("workdir", str(bcfg["workdir"]), allow_path=True)
+            safe_march = _validate_shell_safe_field("march_perf", str(spec["march_perf"]))
+            print(f"CHIP_KEY={shlex.quote(safe_chip)}")
+            print(f"BOARD_SSH_USER={shlex.quote(safe_user)}")
+            print(f"BOARD_IS_SHARED={shlex.quote('1' if bcfg['is_shared'] else '0')}")
+            print(f"BOARD_IDLE_SPAN={shlex.quote(str(int(bcfg['idle_span_s'])))}")
+            print(f"BOARD_BASE_WORKDIR={shlex.quote(safe_wd)}")
+            print(f"MARCH_PERF={shlex.quote(safe_march)}")
+            print(f"BOARD_NUM_CORES={shlex.quote(str(int(spec['num_cores'])))}")
             return
         print(json.dumps({"board": bcfg, "chip_spec": spec}, indent=2, ensure_ascii=False))
         return

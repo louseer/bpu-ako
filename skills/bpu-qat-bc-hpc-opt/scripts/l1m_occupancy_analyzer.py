@@ -423,6 +423,8 @@ def parse_occupancy_payload(
     segments_out: List[Dict[str, Any]] = []
     seg_l1m_by_prefix: Dict[str, float] = {}
     seg_spill_by_prefix: Dict[str, float] = {}
+    seg_l1m_by_hier: Dict[str, float] = {}
+    seg_spill_by_hier: Dict[str, float] = {}
     for seg in data.get("segments", []):
         seg_name = str(seg.get("seg", ""))
         st_mb = float(seg.get("ddr_st_act_mb") or 0.0)
@@ -441,6 +443,10 @@ def parse_occupancy_payload(
             "l2m_ld_mb": round(l2m_ld_mb, 3),
         })
         norm_tokens = [t.strip() for t in seg_name.replace("/", ".").split(".") if t.strip()]
+        if norm_tokens and norm_tokens[0].lower() not in ("io", "input-output", "other"):
+            hier_key = ".".join(norm_tokens)
+            seg_l1m_by_hier[hier_key] = max(seg_l1m_by_hier.get(hier_key, 0.0), lm_mb)
+            seg_spill_by_hier[hier_key] = seg_spill_by_hier.get(hier_key, 0.0) + st_mb
         for tok in norm_tokens:
             if tok.lower() not in ("io", "input-output", "other"):
                 seg_l1m_by_prefix[tok] = max(seg_l1m_by_prefix.get(tok, 0.0), lm_mb)
@@ -489,6 +495,8 @@ def parse_occupancy_payload(
         "low_watermark_bins": low_water_bins,
         "active_spill_bins": spill_bins,
         "segments": segments_out,
+        "seg_l1m_by_hier": seg_l1m_by_hier,
+        "seg_spill_by_hier": seg_spill_by_hier,
         "seg_l1m_by_token": seg_l1m_by_prefix,
         "seg_spill_by_token": seg_spill_by_prefix,
         "l2m_quota_audit": l2m_audit,
@@ -853,7 +861,6 @@ def run_tri_source_l1m_analysis(
         if eff_whole_l2m <= 0.0
         else (float(target_deploy_l2m_mb) if target_deploy_l2m_mb is not None else float(th["default_deploy_l2m_mb"]))
     )
-    eff_configured_l2m_mb = configured_l2m_mb if configured_l2m_mb is not None else eff_deploy_l2m_mb
 
     bc_prof = extract_bc_topology_profile(
         qat_bc_path=qat_bc_path,
@@ -872,9 +879,24 @@ def run_tri_source_l1m_analysis(
             chip=th["chip_key"],
         )
         l2m_audit = occ_summary["l2m_quota_audit"]
+    elif configured_l2m_mb is None:
+        # F-10: Do NOT default unprovided configured_l2m_mb to eff_deploy_l2m_mb (would trivially report MATCHED).
+        l2m_audit = audit_deployment_l2m_quota(
+            configured_l2m_mb=None,
+            target_deploy_l2m_mb=eff_deploy_l2m_mb,
+            chip=th["chip_key"],
+            whole_chip_l2m_mb=eff_whole_l2m,
+            l1m_cap_mb=th["l1m_cap_mb"],
+        )
+        l2m_audit["status"] = "UNKNOWN_NOT_PROVIDED"
+        l2m_audit["compliant"] = False
+        l2m_audit["message"] = (
+            "Neither --occ-json nor --configured-l2m-mb was provided; compiled L2M quota is unknown "
+            f"(target deploy quota={eff_deploy_l2m_mb:.2f} MiB)."
+        )
     else:
         l2m_audit = audit_deployment_l2m_quota(
-            configured_l2m_mb=eff_configured_l2m_mb,
+            configured_l2m_mb=float(configured_l2m_mb),
             target_deploy_l2m_mb=eff_deploy_l2m_mb,
             chip=th["chip_key"],
             whole_chip_l2m_mb=eff_whole_l2m,
@@ -919,14 +941,34 @@ def run_tri_source_l1m_analysis(
         l1m_est = 4.5 if eff_l1m_cap_gt_6(th["l1m_cap_mb"]) else 3.4
         spill_est = 0.0
         if occ_summary is not None:
-            matched_l1m = [occ_summary["seg_l1m_by_token"][t] for t in tokens if t in occ_summary["seg_l1m_by_token"]]
-            matched_sp = [occ_summary["seg_spill_by_token"][t] for t in tokens if t in occ_summary["seg_spill_by_token"]]
-            if matched_l1m:
-                l1m_est = min(matched_l1m)
+            # F-10: Exact / longest hierarchical prefix matching avoids both bag-of-tokens `min` false-zeros
+            # and parent-sum `max` over-attribution.
+            hier_l1m = occ_summary.get("seg_l1m_by_hier") or {}
+            hier_sp = occ_summary.get("seg_spill_by_hier") or {}
+            matched_hier_key: Optional[str] = None
+            for depth_k in range(len(tokens), 0, -1):
+                cand_k = ".".join(tokens[:depth_k])
+                if cand_k in hier_sp or cand_k in hier_l1m:
+                    matched_hier_key = cand_k
+                    break
+            if matched_hier_key is not None:
+                l1m_est = float(hier_l1m.get(matched_hier_key, occ_summary["l1m_avg_mb"]))
+                spill_est = float(hier_sp.get(matched_hier_key, 0.0))
             else:
-                l1m_est = occ_summary["l1m_avg_mb"]
-            if matched_sp:
-                spill_est = min(matched_sp)
+                # Check if any finer child segment sits strictly underneath `prefix.`
+                child_keys = [
+                    k for k in hier_sp
+                    if k == prefix or k.startswith(prefix + ".")
+                ]
+                if child_keys:
+                    l1m_est = max(float(hier_l1m.get(k, 0.0)) for k in child_keys)
+                    spill_est = sum(float(hier_sp.get(k, 0.0)) for k in child_keys)
+                else:
+                    # Fallback to deepest matching token (avoid min() collapsing real spill to 0.0)
+                    tok_l1m = [occ_summary["seg_l1m_by_token"][t] for t in reversed(tokens) if t in occ_summary["seg_l1m_by_token"]]
+                    tok_sp = [occ_summary["seg_spill_by_token"][t] for t in reversed(tokens) if t in occ_summary["seg_spill_by_token"]]
+                    l1m_est = float(tok_l1m[0]) if tok_l1m else float(occ_summary["l1m_avg_mb"])
+                    spill_est = float(tok_sp[0]) if tok_sp else 0.0
 
         lg_agg = lg_by_prefix.get(prefix, {})
         presc = classify_spill_and_prescribe(

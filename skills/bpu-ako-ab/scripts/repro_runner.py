@@ -34,6 +34,7 @@ RUNTIME_DIR = os.path.dirname(os.path.abspath(__file__))
 if RUNTIME_DIR not in sys.path:
     sys.path.insert(0, RUNTIME_DIR)
 
+import ako_contracts as ac  # noqa: E402
 import toolchain_probe as tp  # noqa: E402
 import topology_fingerprint as tfp  # noqa: E402
 
@@ -48,21 +49,9 @@ EXIT_CONFIG_ERROR = 2
 DEFAULT_STACK_LIMIT_BYTES = 64 * 1024 * 1024  # 64 MiB (equivalent to `ulimit -s 65536`)
 DEFAULT_OMP_STACKSIZE = "64M"
 
-# Self-contained mirror of `compiler_presets.HARD_FORBIDDEN_ENVS` (zero skill-dir dependency).
-# Default behavior during zero-agent replay: strip any matching forbidden env, log [G1.5 SAFETY-STRIP],
-# record in `repro_receipt.json`, and relax Gate G4 old HBM SHA check (`requires_board_revalidation=True`)
-# unless the caller explicitly sets `--allow-forbidden-env` / `ALLOW_FORBIDDEN_ENV=1`.
-_HARD_FORBIDDEN_ENVS: Dict[str, Tuple[Tuple[str, ...], str]] = {
-    "DEV_B30_ENABLE_OUT_OF_ORDER_LOAD": (
-        ("1", "true", "on", "yes"),
-        "neg-fillback-b30-ooo-load-hang (Feishu TF8Xd7WW9oopZPxyUA9cumggnAc): BPU 557 / silent hang",
-    ),
-    "COMPRESS_ENABLE": (("1", "true", "on"), "L2 negative: B30P severe regression"),
-    "HBDK_VPU_PREFETCH": (("1", "true", "on"), "L2 negative: VPU prefetch regression"),
-    "HBDK_VPU_PRELOAD": (("1", "true", "on"), "L2 negative: VPU preload regression"),
-    "DEV_B30_TRANS_AAE_SHARE_PORT": (("0", "false", "off"), "L2 negative: disables TRANS/AAE port sharing"),
-    "HBDK_FORCE_F32_SOFTMAX": (("1", "true", "on"), "L2 negative: severe latency blowup"),
-}
+# Canonical single-source-of-truth policy bundled in `_shared_runtime/ako_contracts.py`
+# (sealed under `RUNTIME_MANIFEST.sha256`, zero external skill-dir dependency).
+_HARD_FORBIDDEN_ENVS: Dict[str, Tuple[Tuple[str, ...], str]] = ac.HARD_FORBIDDEN_ENVS
 
 
 def _raise_stack_limit_best_effort() -> Tuple[int, str]:
@@ -86,20 +75,13 @@ def _strip_hard_forbidden_envs(
     *,
     allow_forbidden_env: bool = False,
 ) -> Tuple[Dict[str, str], List[Dict[str, str]]]:
-    """Strip hard-forbidden compiler envs (e.g. `DEV_B30_ENABLE_OUT_OF_ORDER_LOAD=1`) unless opted in."""
-    clean: Dict[str, str] = {}
-    stripped: List[Dict[str, str]] = []
-    for raw_k, raw_v in explicit_env.items():
-        k = str(raw_k).strip()
-        v = str(raw_v).strip()
-        rule = _HARD_FORBIDDEN_ENVS.get(k)
-        if rule is not None and not allow_forbidden_env:
-            bad_vals, reason = rule
-            if v.lower() in bad_vals:
-                stripped.append({"env": k, "value": v, "reason": reason})
-                continue
-        clean[k] = v
-    return clean, stripped
+    """Strip hard-forbidden & numeric-unsafe compiler envs unless explicitly opted in."""
+    return ac.strip_hard_forbidden_envs(
+        explicit_env,
+        allow_forbidden_env=allow_forbidden_env,
+        allow_tight_retry_2=True,
+        allow_large_dp_search=True,
+    )
 
 
 def sha256_file(path: str) -> str:
@@ -143,28 +125,7 @@ def _resolve_rel(recipes_root: str, maybe_rel: Optional[str]) -> Optional[str]:
 
 
 def _has_active_equiv_stage(equiv_spec: Dict[str, Any]) -> bool:
-    return any(
-        bool(equiv_spec.get(k))
-        for k in (
-            "enable_bc_patch",
-            "enable_redundancy_elim",
-            "enable_cse",
-            "enable_sibling_fusion",
-            "enable_homog_separable_1d",
-            "enable_f16_sat_clip_bypass",
-            "enable_layernorm_pre_transpose",
-            "enable_concat_flatten",
-            "enable_zero_keepalive_reassoc",
-            "enable_warp_batch_fusion",
-            "enable_f16_mul_roundtrip_elim",
-            "enable_token_2d_balance",
-            "enable_channel_pad_align",
-            "allow_e1_commute",
-            "allow_e1_rmsnorm_fusion",
-            "allow_e1_mixed_out_fq",
-            "allow_e1_linear_shaping",
-        )
-    )
+    return any(bool(equiv_spec.get(k)) for k in ac.ACTIVE_EQUIV_SPEC_KEYS)
 
 
 _ALLOWED_HBDK_COMPILE_KEYS = frozenset(
@@ -840,17 +801,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
 
     # Scrub bare & prefixed compiler knobs in-process before injecting recipe `explicit_env` (R-04)
-    _bare_scrub = {
-        "ALLOW_ANY_TRANS_LAYOUT", "CODEGEN_DP_LOG_DUMP", "CODEGEN_ENABLE", "CODEGEN_INFO_DUMP",
-        "CODEGEN_INFO_PATH", "CODEGEN_KEEP_PARTIAL_SIZE", "CODEGEN_MAX_TILING_NUM", "COMPRESS_ENABLE",
-        "CORE_NUM", "DEV_HBM_MERGE_BPU_ENTRY_CALLS", "DEV_PRINT_UTIL", "DEV_SPLITINFO_DUMP",
-        "DEV_SPLITINFO_PATH", "ESTIMATION_ENABLE", "MAX_LAYER_GROUP_SIZE", "MAX_SYNC_LAYERS",
-        "MIX_SOFTMAX_DETECT", "MIX_SOFTMAX_VAE_RATIO", "MIX_SOFTMAX_VPU_RATIO",
-    }
+    _bare_scrub = set(ac.KNOWN_BARE_COMPILER_ENVS)
     for _ek in list(os.environ.keys()):
-        if _ek in ("HBDK_PYTHON", "HBDK_PYTHONPATH"):
+        if _ek in ac.PRESERVED_HOST_ENV_KEYS:
             continue
-        if _ek in _bare_scrub or _ek.startswith(("HBDK_", "DEV_B30_", "DEV_B30P_", "DEV_B30G_", "DEV_ENABLE_", "DEV_DISABLE_")):
+        if _ek in _bare_scrub or _ek.startswith(ac.SCRUB_ENV_PREFIXES):
             os.environ.pop(_ek, None)
     raw_explicit_env = stage2.get("explicit_env") or ((recipe_doc.get("pipeline") or {}).get("frozen_hbdk_opt") or {}).get("explicit_env") or {}
     drifted_env = (

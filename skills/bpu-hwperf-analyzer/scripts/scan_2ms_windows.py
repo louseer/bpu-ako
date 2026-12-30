@@ -27,6 +27,7 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
+import chip_specs  # noqa: E402
 import phase_classifier as pc  # noqa: E402
 
 SCHEMA_VERSION = "ako-2ms-window-scan-v1"
@@ -41,7 +42,7 @@ ZERO_TOPS_CLIFF_MIN_US = 200.0
 DOMINANT_FAMILY_SHARE_THRESHOLD = 0.50
 MIN_REPEATING_FAMILY_BLOCKS = 2
 DEFAULT_FREQ_GHZ = 1.5
-INT8_TOPS_PER_GHZ = 32.768
+INT8_TOPS_PER_GHZ = float(chip_specs.INT8_TOPS_PER_GHZ)
 
 CANONICAL_UNITS = ("TAE", "VAE", "VPU", "AAE", "LOAD", "STORE", "TRANS")
 _UNIT_ALIAS: Dict[str, str] = {
@@ -145,6 +146,9 @@ def _extract_events_with_source(
         if isinstance(first, list) and first:
             raw_list = first
             source = "decoded_details"
+        elif isinstance(first, Mapping):
+            raw_list = decoded_doc["details"]
+            source = "decoded_details"
     if not raw_list and occ_doc:
         if isinstance(occ_doc.get("events"), list) and occ_doc["events"]:
             source = "acu_occ_fallback"
@@ -175,7 +179,7 @@ def _extract_events_with_source(
             raw_list = decoded_occ
         elif isinstance(occ_doc.get("hw_unit_intervals"), list) and occ_doc["hw_unit_intervals"]:
             source = "acu_occ_fallback"
-            phases = list(occ_doc.get("phase_Windows") or occ_doc.get("phase_windows") or [])
+            phases = list(occ_doc.get("phase_windows") or occ_doc.get("phase_Windows") or [])
             synth: List[Dict[str, Any]] = []
             for iv in occ_doc["hw_unit_intervals"]:
                 if not isinstance(iv, Mapping):
@@ -196,10 +200,25 @@ def _extract_events_with_source(
     for ev in raw_list:
         if not isinstance(ev, Mapping):
             continue
-        unit = _normalize_unit(str(ev.get("engine") or ev.get("unit") or ev.get("type") or ""))
+        unit = _normalize_unit(
+            str(ev.get("inst_type") or ev.get("engine") or ev.get("unit") or ev.get("type") or "")
+        )
         if unit is None:
             continue
-        if "start_us" in ev or "begin_us" in ev or "ts" in ev:
+        if "start_time (us)" in ev or "start_time" in ev:
+            raw_st = ev.get("start_time (us)", ev.get("start_time"))
+            if raw_st is None:
+                continue
+            start = float(raw_st)
+            raw_wt = ev.get("working_time (us)", ev.get("working_time"))
+            raw_et = ev.get("end_time (us)", ev.get("end_time"))
+            if raw_wt is not None:
+                end = start + float(raw_wt)
+            elif raw_et is not None:
+                end = float(raw_et)
+            else:
+                continue
+        elif "start_us" in ev or "begin_us" in ev or "ts" in ev:
             start = float(ev.get("start_us", ev.get("begin_us", ev.get("ts", 0.0))) or 0.0)
             if "end_us" in ev and ev["end_us"] is not None:
                 end = float(ev["end_us"])
@@ -383,14 +402,51 @@ def _cluster_repeating_families(
     return families, allow_prefixes
 
 
+def _resolve_scan_chip_spec(
+    chip: Optional[str],
+    decoded_doc: Optional[Mapping[str, Any]],
+    occ_doc: Optional[Mapping[str, Any]],
+    freq_ghz: float,
+) -> Dict[str, Any]:
+    """Resolve chip spec (incl. chip-accurate `int8_tops_per_ghz`, e.g. 24.576 on J6M — HWPERF-06)."""
+    candidates: List[str] = []
+    if chip:
+        candidates.append(str(chip))
+    if occ_doc and isinstance(occ_doc.get("summary"), Mapping):
+        occ_sum = occ_doc["summary"]
+        cs = occ_sum.get("chip_spec")
+        if isinstance(cs, Mapping) and cs.get("chip_key"):
+            candidates.append(str(cs["chip_key"]))
+        if occ_sum.get("march"):
+            candidates.append(str(occ_sum["march"]).split()[0])
+    if decoded_doc and isinstance(decoded_doc.get("summary"), Mapping):
+        dec_sum = decoded_doc["summary"]
+        mi = dec_sum.get("model info") or dec_sum.get("model_info")
+        if isinstance(mi, Mapping):
+            bm = mi.get("BPU march") or mi.get("bpu_march") or mi.get("march")
+            if bm:
+                candidates.append(str(bm))
+    for cand in candidates:
+        try:
+            return chip_specs.resolve_chip_spec(cand, freq_ghz=freq_ghz)
+        except ValueError:
+            continue
+    return chip_specs.resolve_chip_spec("j6p", freq_ghz=freq_ghz)
+
+
 def scan_timeline_windows(
     *,
     decoded_doc: Optional[Mapping[str, Any]] = None,
     occ_doc: Optional[Mapping[str, Any]] = None,
     window_us: float = DEFAULT_WINDOW_US,
     freq_ghz: float = DEFAULT_FREQ_GHZ,
+    chip: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Scan a BPU timeline into fixed windows, 0-TOPS cliffs, and module families."""
+    spec = _resolve_scan_chip_spec(chip, decoded_doc, occ_doc, freq_ghz)
+    eff_tops_per_ghz = float(spec.get("int8_tops_per_ghz") or INT8_TOPS_PER_GHZ)
+    peak_tops = max(freq_ghz, 0.1) * eff_tops_per_ghz
+
     events, timeline_source = _extract_events_with_source(
         decoded_doc=decoded_doc, occ_doc=occ_doc, freq_ghz=freq_ghz
     )
@@ -398,6 +454,8 @@ def scan_timeline_windows(
         return {
             "schema_version": SCHEMA_VERSION,
             "timeline_source": "none",
+            "chip_key": spec.get("chip_key", "j6p"),
+            "peak_tops": round(peak_tops, 4),
             "span_us": 0.0,
             "window_us": window_us,
             "windows": [],
@@ -414,7 +472,14 @@ def scan_timeline_windows(
     ]
     explicit_span = 0.0
     if decoded_doc and isinstance(decoded_doc.get("summary"), Mapping):
-        explicit_span = max(explicit_span, float(decoded_doc["summary"].get("total_latency_us") or 0.0))
+        dec_sum = decoded_doc["summary"]
+        explicit_span = max(explicit_span, float(dec_sum.get("total_latency_us") or 0.0))
+        perf_sub = dec_sum.get("performance")
+        if isinstance(perf_sub, Mapping):
+            explicit_span = max(
+                explicit_span,
+                float(perf_sub.get("latency (us)") or perf_sub.get("latency_us") or 0.0),
+            )
     if occ_doc:
         explicit_span = max(explicit_span, float(occ_doc.get("total_span_us") or 0.0))
         if isinstance(occ_doc.get("summary"), Mapping):
@@ -425,7 +490,6 @@ def scan_timeline_windows(
         by_unit_raw[str(e["unit"])].append((float(e["start_us"]), float(e["end_us"])))
     by_unit = {u: merge_intervals(iv) for u, iv in by_unit_raw.items()}
 
-    peak_tops = max(freq_ghz, 0.1) * INT8_TOPS_PER_GHZ
     grid = build_window_grid(span_us, window_us=window_us)
     windows = [
         _compute_single_window(i, ws, we, by_unit, norm_events, peak_tops)
@@ -438,6 +502,9 @@ def scan_timeline_windows(
     return {
         "schema_version": SCHEMA_VERSION,
         "timeline_source": timeline_source,
+        "chip_key": spec.get("chip_key", "j6p"),
+        "int8_tops_per_ghz": eff_tops_per_ghz,
+        "peak_tops": round(peak_tops, 4),
         "span_us": round(span_us, 2),
         "window_us": float(window_us),
         "freq_ghz": float(freq_ghz),
@@ -465,6 +532,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--occ-json", default=None, help="ACU disassembly occupancy JSON (`events`)")
     ap.add_argument("--window-us", type=float, default=DEFAULT_WINDOW_US)
     ap.add_argument("--freq-ghz", type=float, default=DEFAULT_FREQ_GHZ)
+    ap.add_argument("--chip", default=None, help="Target BPU chip/march (j6p/j6h/j6m/s6p; auto-inferred when omitted)")
     ap.add_argument("--out-json", default=None)
     args = ap.parse_args(argv)
 
@@ -476,6 +544,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         occ_doc=_read_optional_json(args.occ_json),
         window_us=args.window_us,
         freq_ghz=args.freq_ghz,
+        chip=args.chip,
     )
     out_txt = json.dumps(report, indent=2, ensure_ascii=False)
     if args.out_json:

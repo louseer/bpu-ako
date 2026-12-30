@@ -241,8 +241,23 @@ def cmd_apply(args: argparse.Namespace) -> None:
     }
 
     # 1. Optional model-specific pre-convert QAT `.bc` hook (`solution/bc_patch.py`)
-    patch_py = args.patch_py or spec.get("patch_py")
+    # F-03: Never silently execute Python code referenced in declarative JSON `spec["patch_py"]`
+    # without explicit CLI opt-in (`--patch-py` on argv or `--allow-patch-py`).
+    cli_patch_py = args.patch_py
+    spec_patch_py = spec.get("patch_py")
+    allow_spec_patch_py = bool(getattr(args, "allow_patch_py", False))
     enable_patch = bool(spec.get("enable_bc_patch", True))
+    if cli_patch_py:
+        patch_py = cli_patch_py
+    elif spec_patch_py and enable_patch:
+        if not allow_spec_patch_py:
+            raise PermissionError(
+                f"Refusing to execute declarative spec['patch_py']={spec_patch_py!r} without explicit "
+                "--allow-patch-py CLI opt-in (or pass --patch-py on argv)."
+            )
+        patch_py = str(spec_patch_py)
+    else:
+        patch_py = None
     if patch_py and enable_patch and not os.path.isfile(patch_py):
         raise FileNotFoundError(f"Configured bc_patch hook file not found: {patch_py}")
     if patch_py and os.path.isfile(patch_py) and enable_patch:
@@ -266,6 +281,7 @@ def cmd_apply(args: argparse.Namespace) -> None:
         )
 
     # 1.6. Optional Phase 3A MAC Geometry Shaping (`E-TOKEN-2D-BALANCE` & `E-CHANNEL-PAD-ALIGN`, R-05/R-06)
+    handoff_json_path = os.path.join(os.path.dirname(os.path.abspath(args.out_bc)), "mac_shaped_prefixes.json")
     if enable_tok_2d or enable_ch_pad:
         from equiv_passes_mac_shaping import apply_mac_shaping, write_mac_shaped_prefixes
 
@@ -278,14 +294,19 @@ def cmd_apply(args: argparse.Namespace) -> None:
             allow_mod_prefixes=ms_allow,
             deny_mod_prefixes=ms_deny,
         )
-        # R-06 Integrity: ONLY persist `mac_shaped_prefixes.json` from verified IR rewrites!
+        # R-06 Integrity: ONLY persist `mac_shaped_prefixes.json` from verified IR rewrites;
+        # remove any stale sibling metadata from an earlier run if nothing was rewritten here.
         applied_tok_pfxs: List[str] = list(ms_res["applied_token_prefixes"])
         handoff_json: Optional[str] = None
         if applied_tok_pfxs:
-            handoff_json = os.path.join(os.path.dirname(os.path.abspath(args.out_bc)), "mac_shaped_prefixes.json")
+            handoff_json = handoff_json_path
             write_mac_shaped_prefixes(handoff_json, applied_tok_pfxs)
+        elif os.path.isfile(handoff_json_path):
+            os.unlink(handoff_json_path)
         ms_res["mac_shaped_prefixes_json"] = handoff_json
         report["passes_applied"]["e_mac_shaping"] = ms_res
+    elif os.path.isfile(handoff_json_path):
+        os.unlink(handoff_json_path)
 
     # 2. Pass E-REDUND (pre-CSE algebraic cleanup + tile hoist + concat const fold)
     if enable_redund:
@@ -317,6 +338,7 @@ def cmd_apply(args: argparse.Namespace) -> None:
             protect_attention_qkv=protect_qkv,
             allow_mod_prefixes=e1_mf_allow,
             deny_mod_prefixes=e1_mf_deny,
+            march=args.march,
         )
 
     # 5. Post-fusion algebraic cleanup if redundancy pass is enabled
@@ -332,7 +354,7 @@ def cmd_apply(args: argparse.Namespace) -> None:
     if allow_e1_rmsnorm:
         r_allow, r_deny = _resolve_pass_prefix_filters(spec, "e1_rmsnorm")
         report["passes_applied"]["e1_rmsnorm_fusion"] = apply_decomposed_rmsnorm_fusion(
-            mod, allow_mod_prefixes=r_allow, deny_mod_prefixes=r_deny
+            mod, allow_mod_prefixes=r_allow, deny_mod_prefixes=r_deny, march=args.march
         )
     if enable_f16_mul_rt:
         m_allow, m_deny = _resolve_pass_prefix_filters(spec, "e1_f16_mul_roundtrip")
@@ -365,28 +387,39 @@ def cmd_apply(args: argparse.Namespace) -> None:
             f"  ref_out={ref_out}\n  cand_out={cand_out}"
         )
 
-    os.makedirs(os.path.dirname(os.path.abspath(args.out_bc)), exist_ok=True)
-    save(mod, args.out_bc)
-    print(f"[bpu-qat-bc-equiv-opt] Saved equivalent pre-convert QAT BC -> {args.out_bc}")
-
-    # Optional read-only `convert()` preflight to guarantee 0 new CPU hbtl ops & fusion health
-    if args.verify_convert_preflight:
-        cand_pf = _count_converted_fusions_and_hbtl(args.out_bc, args.march, replace_index_type=False)
-        report["convert_preflight"] = {"candidate": cand_pf}
-        if args.expected_max_hbtl is not None:
-            max_hbtl = int(args.expected_max_hbtl)
-            got_hbtl = sum(cand_pf["raw_hbtl_ops_before_io_peel"].values())
-            if got_hbtl > max_hbtl:
-                raise RuntimeError(
-                    f"CPU hbtl op count exceeded in convert() preflight: "
-                    f"expected <={max_hbtl}, got {got_hbtl} ({cand_pf['raw_hbtl_ops_before_io_peel']})!"
-                )
-        print(
-            f"[bpu-qat-bc-equiv-opt preflight] PASS: "
-            f"conv2d={cand_pf['conv2d_op_count']}, "
-            f"fusions={cand_pf['fusion_op_total']}, "
-            f"hbtl={sum(cand_pf['raw_hbtl_ops_before_io_peel'].values())}"
-        )
+    out_dir = os.path.dirname(os.path.abspath(args.out_bc))
+    os.makedirs(out_dir, exist_ok=True)
+    # F-03: Write to a sibling temp file and only atomically commit `args.out_bc` after preflight passes.
+    tmp_bc = os.path.join(out_dir, f".{os.path.basename(args.out_bc)}.tmp.{os.getpid()}.bc")
+    try:
+        save(mod, tmp_bc)
+        # Optional read-only `convert()` preflight to guarantee 0 new CPU hbtl ops & fusion health
+        if args.verify_convert_preflight:
+            cand_pf = _count_converted_fusions_and_hbtl(tmp_bc, args.march, replace_index_type=False)
+            report["convert_preflight"] = {"candidate": cand_pf}
+            if args.expected_max_hbtl is not None:
+                max_hbtl = int(args.expected_max_hbtl)
+                got_hbtl = sum(cand_pf["raw_hbtl_ops_before_io_peel"].values())
+                if got_hbtl > max_hbtl:
+                    raise RuntimeError(
+                        f"CPU hbtl op count exceeded in convert() preflight: "
+                        f"expected <={max_hbtl}, got {got_hbtl} ({cand_pf['raw_hbtl_ops_before_io_peel']})!"
+                    )
+            print(
+                f"[bpu-qat-bc-equiv-opt preflight] PASS: "
+                f"conv2d={cand_pf['conv2d_op_count']}, "
+                f"fusions={cand_pf['fusion_op_total']}, "
+                f"hbtl={sum(cand_pf['raw_hbtl_ops_before_io_peel'].values())}"
+            )
+        os.replace(tmp_bc, args.out_bc)
+        print(f"[bpu-qat-bc-equiv-opt] Saved equivalent pre-convert QAT BC -> {args.out_bc}")
+    except BaseException:
+        if os.path.exists(tmp_bc):
+            try:
+                os.unlink(tmp_bc)
+            except OSError:
+                pass
+        raise
 
     if args.out_report:
         os.makedirs(os.path.dirname(os.path.abspath(args.out_report)), exist_ok=True)
@@ -415,6 +448,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_app.add_argument("--out-bc", required=True, help="Output pre-convert QAT .bc")
     sp_app.add_argument("--spec", default=None, help="Declarative JSON equivalence spec")
     sp_app.add_argument("--patch-py", default=None, help="Optional Python hook defining apply_pre_convert_bc_patch(module, spec)")
+    sp_app.add_argument("--allow-patch-py", action="store_true", default=False, help="Explicitly allow executing declarative spec['patch_py'] Python hooks")
     sp_app.add_argument("--enable-cse", action="store_true", default=False)
     sp_app.add_argument("--enable-redund", action="store_true", default=False)
     sp_app.add_argument("--enable-fusion", action="store_true", default=False)

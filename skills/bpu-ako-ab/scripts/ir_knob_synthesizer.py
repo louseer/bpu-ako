@@ -111,6 +111,9 @@ def synthesize_i16f_split_k_candidates(
         max_chunks = max(math.ceil(dk / cand_k) for dk in distinct_ks)
         if max_chunks > int(max_fp24_chunks):
             continue
+        # Ensure every overflowing FFN chunk fits inside the single-tensor L1M budget after splitting.
+        if any(e["m"] * cand_k * e["dtype_bytes"] > effective_l1m_budget for e in overflow):
+            continue
         kmax_skew = _chunk_skew(k_max, cand_k)
         ov_skew = _chunk_skew(k_overflow_min, cand_k)
         is_128 = (cand_k % PREFERRED_SPLIT_K_ALIGN) == 0
@@ -132,7 +135,15 @@ def synthesize_i16f_split_k_candidates(
         ))
 
     if not scored:
-        return {"candidates": [], "overflow_ffns": overflow, "k_max": k_max, "reason": "no_valid_split_k"}
+        return {
+            "candidates": [],
+            "recommended_values": [],
+            "overflow_ffns": overflow,
+            "k_max": k_max,
+            "k_overflow_min": k_overflow_min,
+            "reason": "no_valid_split_k_within_l1m_and_fp24_budget",
+            "compiler_gap_hint": "I16FFfnSplitKPatterns_per_op_l1m_or_max_chunks",
+        }
 
     picked: List[Dict[str, Any]] = []
     seen_ks = set()
@@ -198,19 +209,28 @@ def synthesize_sdpa_unfold_max_q(sdpa_q_lengths: Sequence[int]) -> Dict[str, Any
 
 
 def detect_si16_mix_softmax_hazard(sdpa_profiles: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
-    """Detect whether any SDPA site has SI16 `P@V` with long Q (`>= 1024`)."""
+    """Detect whether any SDPA site has SI16 (or indeterminate) `P@V` with long Q (`>= 1024`)."""
+    _HAZARDOUS_PV = frozenset({"si16", "i16", "i16f", "int16", "", "unknown", "none", "indeterminate"})
     si16_long = [
         dict(s)
         for s in sdpa_profiles
-        if str(s.get("pv_dtype") or "").strip().lower() in ("si16", "i16", "i16f", "int16")
+        if str(s.get("pv_dtype") or "").strip().lower() in _HAZARDOUS_PV
         and int(s.get("q") or 0) >= SI16_MIX_SOFTMAX_MIN_Q
     ]
     max_q = max((int(s.get("q") or 0) for s in sdpa_profiles), default=0)
-    pv_dtypes = sorted({str(s.get("pv_dtype") or "unknown").lower() for s in sdpa_profiles})
+    pv_dtypes = sorted({str(s.get("pv_dtype") or "unknown").strip().lower() or "unknown" for s in sdpa_profiles})
+    if any("16" in dt for dt in pv_dtypes):
+        summary_dt = "si16"
+    elif any(dt in ("unknown", "none", "indeterminate") for dt in pv_dtypes):
+        summary_dt = "unknown"
+    elif pv_dtypes:
+        summary_dt = pv_dtypes[0]
+    else:
+        summary_dt = "unknown"
     return {
         "has_si16_long_q_sdpa": bool(si16_long),
         "sdpa_max_q": max_q,
-        "sdpa_pv_dtype": "si16" if any("16" in dt for dt in pv_dtypes) else (pv_dtypes[0] if pv_dtypes else "unknown"),
+        "sdpa_pv_dtype": summary_dt,
         "hazardous_sites": si16_long[:16],
         "block_mix_softmax": bool(si16_long),
     }
@@ -233,37 +253,133 @@ def summarize_warp_fast_coverage(warp_channels: Sequence[int]) -> Dict[str, Any]
     }
 
 
+_TRANSPARENT_VIEW_OPS = frozenset({
+    "hbir.reshape",
+    "hbir.transpose",
+    "hbir.slice",
+    "hbir.cast_type",
+    "hbir.cast",
+    "hbir.contiguous",
+    "hbir.unsqueeze",
+    "hbir.squeeze",
+    "hbir.flatten",
+    "hbir.permute",
+    "hbir.view",
+    "hbir.broadcast_to",
+})
+
+
 def _extract_mod_name(op: Any) -> str:
     m = _MOD_RE.search(str(op.location))
     return m.group(1) if m else ""
 
 
-def _tensor_shape_and_bits(val: Any) -> Tuple[Tuple[int, ...], int]:
+def _tensor_shape_and_bits(val: Any) -> Tuple[Tuple[int, ...], Optional[int]]:
     ty = val.type
     shape = tuple(int(d) for d in getattr(ty, "shape", ()))
     elem_str = str(getattr(ty, "element_type", "")).lower()
     if "16" in elem_str:
-        bits = 16
+        bits: Optional[int] = 16
     elif "32" in elem_str:
         bits = 32
     elif "8" in elem_str:
         bits = 8
     else:
-        bits = 16
+        bits = None
     return shape, bits
 
 
-def _trace_fq_bits(val: Any) -> int:
-    owner = getattr(val, "owner", None)
-    if owner is not None and getattr(owner, "name", "") == "qnt.const_fake_quant":
-        try:
-            attrs = owner.attributes
-            if "bits" in attrs:
-                return int(attrs["bits"].value)
-        except Exception:
-            pass
+def _extract_fq_op_bits(op: Any) -> Optional[int]:
+    try:
+        attrs = op.attributes
+        if "bits" in attrs:
+            raw = attrs["bits"]
+            return int(getattr(raw, "value", raw))
+    except Exception:
+        pass
+    return None
+
+
+def _trace_fq_bits(val: Any, *, max_depth: int = 8) -> Optional[int]:
+    """Trace upstream across transparent view/layout ops to find `qnt.const_fake_quant` bitwidth."""
+    cur = val
+    visited: set[int] = set()
+    for _ in range(max_depth + 1):
+        if cur is None or id(cur) in visited:
+            break
+        visited.add(id(cur))
+        owner = getattr(cur, "owner", None)
+        if owner is None:
+            break
+        oname = str(getattr(owner, "name", "") or "")
+        if oname == "qnt.const_fake_quant":
+            fq_bits = _extract_fq_op_bits(owner)
+            if fq_bits is not None:
+                return fq_bits
+            break
+        if oname in _TRANSPARENT_VIEW_OPS:
+            operands = getattr(owner, "operands", ())
+            if operands:
+                cur = operands[0]
+                continue
+        break
     _, bits = _tensor_shape_and_bits(val)
     return bits
+
+
+def _trace_downstream_fq_bits(val: Any, *, max_depth: int = 8) -> Optional[int]:
+    """Trace downstream across transparent view/layout ops to find softmax P@V `qnt.const_fake_quant` bits."""
+    queue: List[Tuple[Any, int]] = [(val, 0)]
+    visited: set[int] = set()
+    found_bits: List[int] = []
+    while queue:
+        cur, depth = queue.pop(0)
+        if cur is None or id(cur) in visited or depth > max_depth:
+            continue
+        visited.add(id(cur))
+        for u in getattr(cur, "uses", ()) or ():
+            u_op = getattr(u, "owner", None)
+            if u_op is None:
+                continue
+            uname = str(getattr(u_op, "name", "") or "")
+            if uname == "qnt.const_fake_quant":
+                b = _extract_fq_op_bits(u_op)
+                if b is not None:
+                    found_bits.append(b)
+            elif uname in _TRANSPARENT_VIEW_OPS and depth < max_depth:
+                for res in getattr(u_op, "results", ()) or ():
+                    queue.append((res, depth + 1))
+    return max(found_bits) if found_bits else None
+
+
+def _extract_ffn_dims(
+    op_name: str,
+    in_shape: Tuple[int, ...],
+    wt_shape: Tuple[int, ...],
+) -> Optional[Tuple[int, int, int]]:
+    """Return `(m_tokens, k_dim, out_dim)` for FFN linear or 1x1 conv2d (NHWC or NCHW); `None` for non-1x1 conv."""
+    if op_name == "hbir.linear":
+        if len(in_shape) < 2:
+            return None
+        m_tokens = 1
+        for d in in_shape[:-1]:
+            m_tokens *= max(1, d)
+        k_dim = in_shape[-1]
+        out_dim = wt_shape[0] if wt_shape else 0
+        return m_tokens, k_dim, out_dim
+
+    # 4D hbir.conv2d / hbir.conv: only 1x1 pointwise convolutions act as FFN projections.
+    if len(in_shape) == 4 and len(wt_shape) == 4:
+        # HBIR canonical NHWC: input (N, H, W, C_in), weight (C_out, kH, kW, C_in)
+        if wt_shape[1] == 1 and wt_shape[2] == 1 and wt_shape[3] == in_shape[3]:
+            m_tokens = max(1, in_shape[0]) * max(1, in_shape[1]) * max(1, in_shape[2])
+            return m_tokens, in_shape[3], wt_shape[0]
+        # NCHW fallback: input (N, C_in, H, W), weight (C_out, C_in, kH, kW)
+        if wt_shape[2] == 1 and wt_shape[3] == 1 and wt_shape[1] == in_shape[1]:
+            m_tokens = max(1, in_shape[0]) * max(1, in_shape[2]) * max(1, in_shape[3])
+            return m_tokens, in_shape[1], wt_shape[0]
+        return None
+    return None
 
 
 def scan_bc_knob_profile(
@@ -290,38 +406,31 @@ def scan_bc_knob_profile(
             in_shape, _ = _tensor_shape_and_bits(op.operands[0])
             wt_shape, _ = _tensor_shape_and_bits(op.operands[1])
             act_bits = _trace_fq_bits(op.operands[0])
-            if act_bits == 16 and len(in_shape) >= 2:
-                m_tokens = 1
-                for d in in_shape[:-1]:
-                    m_tokens *= max(1, d)
-                k_dim = in_shape[-1]
-                out_dim = wt_shape[0] if wt_shape else 0
-                # Down-projection / FFN heuristic: large K >= 1024 and K > out_dim (e.g. 2048->512, 4096->512)
-                if k_dim >= 1024 and (out_dim == 0 or k_dim >= 2 * out_dim):
-                    ffn_profiles.append({
-                        "mod": mod_name,
-                        "op": name,
-                        "m": m_tokens,
-                        "k": k_dim,
-                        "n": out_dim,
-                        "dtype_bytes": 2,
-                    })
+            if act_bits == 16:
+                dims = _extract_ffn_dims(name, in_shape, wt_shape)
+                if dims is not None:
+                    m_tokens, k_dim, out_dim = dims
+                    # Down-projection / FFN heuristic: large K >= 1024 and K >= 2 * out_dim
+                    if k_dim >= 1024 and (out_dim == 0 or k_dim >= 2 * out_dim):
+                        ffn_profiles.append({
+                            "mod": mod_name,
+                            "op": name,
+                            "m": m_tokens,
+                            "k": k_dim,
+                            "n": out_dim,
+                            "dtype_bytes": 2,
+                        })
         elif name == "hbir.softmax" and len(op.operands) >= 1:
             s_shape, _ = _tensor_shape_and_bits(op.operands[0])
             if len(s_shape) >= 2:
                 q_len = s_shape[-2]
                 k_len = s_shape[-1]
-                pv_bits = 8
-                for u in op.results[0].uses:
-                    u_op = u.owner
-                    if u_op.name == "qnt.const_fake_quant":
-                        pv_bits = _trace_fq_bits(u_op.results[0])
-                        break
+                pv_bits = _trace_downstream_fq_bits(op.results[0])
                 sdpa_profiles.append({
                     "mod": mod_name,
                     "q": q_len,
                     "k": k_len,
-                    "pv_dtype": f"si{pv_bits}",
+                    "pv_dtype": f"si{pv_bits}" if pv_bits is not None else "unknown",
                 })
         elif name in ("hbir.grid_sample", "hbir.warp") and len(op.operands) >= 1:
             w_shape, _ = _tensor_shape_and_bits(op.operands[0])

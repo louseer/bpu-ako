@@ -164,7 +164,12 @@ def _extract_conv1x1_weight_fq(conv_op: Operation) -> Optional[Tuple[Value, int,
             return None
 
     wfq_attrs = {str(na.name): str(na.attr) for na in wfq_op.attributes}
-    hyper = (wfq_attrs.get("bits", ""), wfq_attrs.get("narrowRange", ""), wfq_attrs.get("dtype", ""))
+    hyper = (
+        wfq_attrs.get("bits", ""),
+        wfq_attrs.get("narrowRange", ""),
+        wfq_attrs.get("dtype", ""),
+        wfq_attrs.get("illegal", ""),
+    )
     return wfq_val, w_sh[0], w_sh[3], hyper
 
 
@@ -754,14 +759,23 @@ def scan_fusion_and_commutation(
                 "mod_sample": parse_mod_from_loc(sample_op),
             })
 
-    e1_conv_group_total = sum(
-        len(_chunk_sibling_items(raw_items, lambda x: x[2], max_conv_out_channels))
+    e1_conv_chunks = [
+        items
         for raw_items in conv_e1_buckets.values()
-    )
-    e1_lin_group_total = sum(
-        len(_chunk_sibling_items(raw_items, lambda x: x[2], max_linear_out_channels))
+        for items in _chunk_sibling_items(raw_items, lambda x: x[2], max_conv_out_channels)
+    ]
+    e1_lin_chunks = [
+        items
         for raw_items in lin_e1_buckets.values()
-    )
+        for items in _chunk_sibling_items(raw_items, lambda x: x[2], max_linear_out_channels)
+    ]
+    e1_conv_group_total = len(e1_conv_chunks)
+    e1_lin_group_total = len(e1_lin_chunks)
+    e1_mixed_mods = sorted({
+        parse_mod_from_loc(items[0][1])
+        for items in (e1_conv_chunks + e1_lin_chunks)
+        if parse_mod_from_loc(items[0][1])
+    })
 
     return {
         "conv1x1_group_count": len(conv_groups),
@@ -776,6 +790,7 @@ def scan_fusion_and_commutation(
         "decomposed_rmsnorm_sites": rmsnorm_sites,
         "e1_mixed_out_fq_extra_conv_groups": max(0, e1_conv_group_total - len(conv_groups)),
         "e1_mixed_out_fq_extra_linear_groups": max(0, e1_lin_group_total - len(linear_groups)),
+        "e1_mixed_out_fq_mods": e1_mixed_mods,
     }
 
 
@@ -860,19 +875,23 @@ def apply_sibling_fusion(
                         else:
                             bias_parts.append(np.zeros(out_c, dtype=np.float32))
 
+                w_elem_ty = wfq_vals[0].type.element_type
+                if any(str(wv.type.element_type) != str(w_elem_ty) for wv in wfq_vals):
+                    continue
                 with first_op.location, InsertionPoint(first_op):
                     wf_cat = hbir.concat(
                         wfq_vals,
                         dim=0,
-                        output_type=RankedTensorType.get([total_c, in_ch, 1, 1], f32),
+                        output_type=RankedTensorType.get([total_c, in_ch, 1, 1], w_elem_ty),
                     )
                     wf_tr = hbir.transpose(wf_cat, [0, 2, 3, 1])
                     bias_val = hbir.constant(np.concatenate(bias_parts, axis=0)) if has_any_bias else None
+                    out_elem_ty = first_op.results[0].type.element_type
                     conv_kwargs: Dict[str, Any] = {
                         "stride": (1, 1),
                         "pad": (0, 0, 0, 0),
                         "dilation": (1, 1),
-                        "output_type": RankedTensorType.get([n_dim, h_dim, w_dim, total_c], f32),
+                        "output_type": RankedTensorType.get([n_dim, h_dim, w_dim, total_c], out_elem_ty),
                     }
                     if bias_val is not None:
                         conv_kwargs["bias"] = bias_val

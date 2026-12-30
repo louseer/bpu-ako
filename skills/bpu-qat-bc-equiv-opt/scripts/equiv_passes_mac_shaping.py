@@ -28,7 +28,6 @@ import numpy as np
 try:
     from hbdk4.compiler._mlir_libs._mlir.ir import (
         ArrayAttr,
-        F32Type,
         InsertionPoint,
         IntegerAttr,
         Operation,
@@ -37,7 +36,6 @@ try:
     from hbdk4.compiler.ops import hbir
 except ModuleNotFoundError:
     ArrayAttr: Any = object
-    F32Type: Any = object
     InsertionPoint: Any = object
     IntegerAttr: Any = object
     Operation: Any = object
@@ -482,7 +480,7 @@ def _fq_spans_zero(fq_op: Any) -> bool:
     try:
         mns = [float(getattr(x, "value", float(str(x).split(":")[0]))) for x in fq_op.attributes["min"]]
         mxs = [float(getattr(x, "value", float(str(x).split(":")[0]))) for x in fq_op.attributes["max"]]
-        return all(lo <= 0.0 for lo in mns) and all(hi >= 0.0 for hi in mxs)
+        return bool(mns) and bool(mxs) and all(lo <= 0.0 for lo in mns) and all(hi >= 0.0 for hi in mxs)
     except Exception:
         return False
 
@@ -709,11 +707,12 @@ def _apply_channel_pad_paired_conv1x1(
 
     block = module.functions[0].op.regions[0].blocks[0]
     rewritten = 0
-    f32_ty = F32Type.get()
 
     with module.module.context:
         for op in list(block.operations):
             if len(getattr(op, "results", ())) == 0 or str(op.name) != "hbir.conv":
+                continue
+            if all(len(list(r.uses)) == 0 for r in op.results):
                 continue
             mod_name = parse_mod_from_loc(op)
             if not _mod_allowed(mod_name, allow_pfxs, deny_pfxs):
@@ -736,6 +735,9 @@ def _apply_channel_pad_paired_conv1x1(
                 nxt = uses[0].owner
                 nm = str(nxt.name)
                 if nm == "hbir.relu" or (_is_scalar_fq(nxt) and len(nxt.operands) == 1 and _fq_spans_zero(nxt)):
+                    if not _mod_allowed(parse_mod_from_loc(nxt), allow_pfxs, deny_pfxs):
+                        ok_chain = False
+                        break
                     mid_ops.append(nxt)
                     cur_val = nxt.results[0]
                     continue
@@ -744,12 +746,22 @@ def _apply_channel_pad_paired_conv1x1(
             if not ok_chain or len(uses_end) != 1 or uses_end[0].operand_number != 0:
                 continue
             op2 = uses_end[0].owner
+            if not _mod_allowed(parse_mod_from_loc(op2), allow_pfxs, deny_pfxs):
+                continue
             c2_info = _extract_conv1x1_weight_fq(op2)
             if c2_info is None or c2_info[2] != k1:
                 continue
             wfq2_val, k2, _, _ = c2_info
             wfq1_op, wfq2_op = wfq1_val.owner, wfq2_val.owner
             if not (_fq_spans_zero(wfq1_op) and _fq_spans_zero(wfq2_op)):
+                continue
+
+            # Preserve exact weight element types (reject non-f32 weights explicitly instead of silently coercing)
+            w1_elem_ty = wfq1_op.results[0].type.element_type
+            w2_elem_ty = wfq2_op.results[0].type.element_type
+            if str(w1_elem_ty) != "f32" or str(w2_elem_ty) != "f32":
+                continue
+            if len(op.operands) == 3 and str(op.operands[2].type.element_type) != "f32":
                 continue
 
             ev = evaluate_channel_pad_candidate(
@@ -777,7 +789,7 @@ def _apply_channel_pad_paired_conv1x1(
                     a1["max"] = ArrayAttr.get(mxs1 + [mxs1[-1]] * pad_ch)
                 wfq1_new = Operation.create(
                     "qnt.const_fake_quant",
-                    results=[RankedTensorType.get([padded_k, c0, 1, 1], f32_ty)],
+                    results=[RankedTensorType.get([padded_k, c0, 1, 1], w1_elem_ty)],
                     operands=[wc1],
                     attributes=a1,
                     loc=wfq1_op.location,
@@ -807,7 +819,7 @@ def _apply_channel_pad_paired_conv1x1(
                 wc2 = _val_of(hbir.constant(np.ascontiguousarray(w2_p, dtype=np.float32)))
                 wfq2_new = Operation.create(
                     "qnt.const_fake_quant",
-                    results=[RankedTensorType.get([k2, padded_k, 1, 1], f32_ty)],
+                    results=[RankedTensorType.get([k2, padded_k, 1, 1], w2_elem_ty)],
                     operands=[wc2],
                     attributes={str(na.name): na.attr for na in wfq2_op.attributes},
                     loc=wfq2_op.location,
@@ -821,7 +833,8 @@ def _apply_channel_pad_paired_conv1x1(
                     loc=op2.location,
                 )
                 op2.results[0].replace_all_uses_with(op2_new.results[0])
-                op2.erase()
+                # Do NOT call op2.erase() inside the loop (prevents use-after-erase on A->B->C chains;
+                # _erase_dead_ops(block) reclaims dead op2, mid_ops, and op safely after the loop).
                 rewritten += 1
 
     if rewritten > 0:

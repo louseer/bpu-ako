@@ -133,19 +133,21 @@ def _expand_strided_slots(
 def _add_interval_bytes(
     arr: Any, t_s: float, t_e: float, nbytes: float, bin_us: int, n_bins: int
 ) -> None:
+    """Proportionally split `nbytes` across `[t_s, t_e]` bins without sub-50ns byte loss (HWPERF-10)."""
     if nbytes <= 0 or n_bins <= 0:
         return
-    dur = max(t_e - t_s, 0.05)
-    b0 = max(0, int(t_s / bin_us))
-    b1 = min(n_bins - 1, int(t_e / bin_us))
-    if b0 > b1:
+    dur = t_e - t_s
+    b0 = max(0, min(n_bins - 1, int(t_s / bin_us)))
+    if dur <= 0.0:
+        arr[b0] += nbytes
         return
-    if b0 == b1:
+    b1 = max(0, min(n_bins - 1, int(t_e / bin_us)))
+    if b0 >= b1:
         arr[b0] += nbytes
         return
     for b in range(b0, b1 + 1):
         ov = min(t_e, (b + 1) * bin_us) - max(t_s, b * bin_us)
-        if ov > 0:
+        if ov > 0.0:
             arr[b] += nbytes * (ov / dur)
 
 

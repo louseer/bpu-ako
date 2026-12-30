@@ -275,7 +275,7 @@ def resolve_board_and_clock(board_ip: str, chip_arg: str, freq_hz: Optional[int]
     info["num_cores"] = int(c_spec.get("num_cores", 1 if is_j6m else 4))
     info["l1m_per_core_mb"] = float(c_spec.get("l1m_per_core_mb", 6.0 if is_j6m else 8.0))
     info["aae_engines_per_core"] = int(c_spec.get("aae_engines_per_core", 3 if is_j6m else 6))
-    info["vae_engines_per_core"] = int(c_spec.get("vae_engines_per_core", 3 if is_j6m else 4))
+    info["vae_engines_per_core"] = int(c_spec.get("vae_engines_per_core", 3 if is_j6m else 5))
     info["ddr_qos_per_core_gbps"] = (
         float(c_spec["ddr_qos_per_core_gbps"])
         if c_spec.get("ddr_qos_per_core_gbps") is not None

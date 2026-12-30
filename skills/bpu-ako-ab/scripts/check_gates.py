@@ -412,9 +412,14 @@ def workspace_compare(root, allow_iface, allow_mock, require_e0_bitwise=False,
 
     cand = parse_result(rows[-1][1])
     earlier = [parse_result(p) for _, p in rows[:-1]]
-    earlier = [r for r in earlier if r.get("median_us") is not None]
+    earlier = [
+        r for r in earlier
+        if r.get("median_us") is not None
+        and r.get("correct") is not False
+        and (allow_mock or not r.get("mock"))
+    ]
     if not earlier:
-        raise SystemExit("no earlier result with LAT_US")
+        raise SystemExit("no earlier valid (non-mock, correct) result with LAT_US")
     base = min(earlier, key=lambda r: r["median_us"])
     for name, p in rows[:-1]:
         if is_noise_label(name) or re.search(r"_b\d+_base$", name):

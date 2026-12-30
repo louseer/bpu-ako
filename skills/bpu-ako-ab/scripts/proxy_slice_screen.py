@@ -219,13 +219,17 @@ def rank_slice_candidates(
         per_slice = cand.get("slices") or {}
         weighted_delta_us = 0.0
         weighted_base_us = 0.0
-        gate_ok = True
+        gate_ok = bool(baseline_slice_metrics)
         fail_reasons: List[str] = []
+        matched_slices = 0
 
         for sname, bm in baseline_slice_metrics.items():
             cm = per_slice.get(sname)
-            if not cm:
+            if not cm or cm.get("latency_us") is None:
+                gate_ok = False
+                fail_reasons.append(f"{sname}:missing_slice")
                 continue
+            matched_slices += 1
             w = float(weights.get(sname, 1.0))
             b_us = float(bm["latency_us"])
             c_us = float(cm["latency_us"])
@@ -233,14 +237,23 @@ def rank_slice_candidates(
             weighted_delta_us += w * (c_us - b_us)
 
             if tier_u == "E0":
-                if cm.get("diff_bytes") is not None and int(cm["diff_bytes"]) != 0:
+                if cm.get("diff_bytes") is None:
+                    gate_ok = False
+                    fail_reasons.append(f"{sname}:missing_diff_bytes")
+                elif int(cm["diff_bytes"]) != 0:
                     gate_ok = False
                     fail_reasons.append(f"{sname}:diff_bytes={cm['diff_bytes']}")
             else:
                 floor = float(bm.get("scaled_e1_cos_floor") or DEFAULT_WHOLE_GRAPH_E1_COS)
-                if cm.get("min_cos") is not None and float(cm["min_cos"]) < floor:
+                if cm.get("min_cos") is None:
+                    gate_ok = False
+                    fail_reasons.append(f"{sname}:missing_min_cos")
+                elif float(cm["min_cos"]) < floor:
                     gate_ok = False
                     fail_reasons.append(f"{sname}:min_cos={cm['min_cos']:.6f}<{floor:.6f}")
+
+        if matched_slices < len(baseline_slice_metrics):
+            gate_ok = False
 
         pct_delta = (100.0 * weighted_delta_us / weighted_base_us) if weighted_base_us > 0 else 0.0
         severe_reg = pct_delta > SEVERE_REGRESSION_PCT
@@ -254,10 +267,12 @@ def rank_slice_candidates(
             "weighted_delta_us": round(weighted_delta_us, 2),
             "weighted_delta_pct": round(pct_delta, 3),
             "fidelity_mode": fidelity["fidelity_mode"],
+            "matched_slices": matched_slices,
+            "expected_slices": len(baseline_slice_metrics),
             "gate_ok": gate_ok,
             "fail_reasons": fail_reasons,
         }
-        if keep_for_ranking or fidelity["fidelity_mode"] == "whole_graph_required":
+        if gate_ok and (keep_for_ranking or fidelity["fidelity_mode"] == "whole_graph_required"):
             evaluated.append(rec)
         else:
             pruned.append(rec)

@@ -31,13 +31,13 @@ _SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
+import ako_contracts as _ac  # noqa: E402
 import compiler_gap_packager as _cgp  # noqa: E402
 import export_recipes as _exp  # noqa: E402
 import kb_config as _kb_cfg  # noqa: E402
 import l2_kb_advisor as _l2_adv  # noqa: E402
 import recipe_matcher as _rm  # noqa: E402
 from fabric.board_fabric import BoardFabric  # noqa: E402
-from fabric.compile_fabric import CompileFabric  # noqa: E402
 from substrate.agentic_hbdk_bridge import (  # noqa: E402
     analyze_whitebox_diagnostics,
     audit_and_plan_io_alignment,
@@ -194,13 +194,24 @@ def cmd_v4_diagnose(args: argparse.Namespace) -> None:
 
 def cmd_v4_explore(args: argparse.Namespace) -> None:
     """Launch stage-locked `deep-explore` under strict baseline core & L2M lock."""
+    from deep_explore.backends import CompileFabricWorkspaceBackend
     from deep_explore.runner import DeepExploreConfig, DeepExploreRunner
     import build_deep_explore_report as _bder
 
-    _ = CompileFabric(mode=args.compile_fabric)
     plan_doc = _read_json_opt(os.path.join(os.path.abspath(args.workspace), "plan.json")) or {}
     locked_cores = list(plan_doc.get("cores") or [0])
     eff_chip = str(args.chip or plan_doc.get("chip") or "j6p").strip()
+    eff_core_num = max(1, len(locked_cores))
+    eff_allow_tr2 = bool(getattr(args, "allow_tight_retry_2", False))
+
+    compile_backend = CompileFabricWorkspaceBackend(
+        workspace=args.workspace,
+        mode=args.compile_fabric,
+        jobs=int(args.jobs),
+        core_num=eff_core_num,
+        chip=eff_chip,
+        allow_tight_retry_2=eff_allow_tr2,
+    )
 
     cfg = DeepExploreConfig(
         workspace=args.workspace,
@@ -209,13 +220,20 @@ def cmd_v4_explore(args: argparse.Namespace) -> None:
         target_mac_pct=float(args.target_mac_pct),
         plateau_waves=int(args.plateau_waves),
         chip=eff_chip,
-        core_num=max(1, len(locked_cores)),
+        core_num=eff_core_num,
         allow_shared_boards=bool(args.allow_shared_boards),
         enable_e1_stage=bool(args.enable_e1_stage),
         enable_post_fold=bool(args.enable_post_fold),
         compile_jobs=int(args.jobs),
+        allow_tight_retry_2=eff_allow_tr2,
     )
-    summary = DeepExploreRunner(config=cfg).run()
+    import inspect
+
+    runner_params = inspect.signature(DeepExploreRunner.__init__).parameters
+    if "compile_backend" in runner_params:
+        summary = DeepExploreRunner(config=cfg, compile_backend=compile_backend).run()
+    else:
+        summary = DeepExploreRunner(config=cfg).run()
     out_html = args.out_html or os.path.join(os.path.abspath(args.workspace), "reports", "deep_explore_dashboard.html")
     _bder.generate_deep_explore_html(
         db_path=summary["db_path"],
@@ -230,28 +248,10 @@ _G1_FIXED_POLLUTED_VARS: Tuple[str, ...] = (
     "LD_PRELOAD",
     "PYTHONSTARTUP",
     "PYTHONPATH",
-    "ALLOW_ANY_TRANS_LAYOUT",
-    "CODEGEN_DP_LOG_DUMP",
-    "CODEGEN_ENABLE",
-    "CODEGEN_INFO_DUMP",
-    "CODEGEN_INFO_PATH",
-    "CODEGEN_KEEP_PARTIAL_SIZE",
-    "CODEGEN_MAX_TILING_NUM",
-    "COMPRESS_ENABLE",
-    "CORE_NUM",
-    "DEV_HBM_MERGE_BPU_ENTRY_CALLS",
-    "DEV_PRINT_UTIL",
-    "DEV_SPLITINFO_DUMP",
-    "DEV_SPLITINFO_PATH",
-    "ESTIMATION_ENABLE",
-    "MAX_LAYER_GROUP_SIZE",
-    "MAX_SYNC_LAYERS",
-    "MIX_SOFTMAX_DETECT",
-    "MIX_SOFTMAX_VAE_RATIO",
-    "MIX_SOFTMAX_VPU_RATIO",
+    *_ac.KNOWN_BARE_COMPILER_ENVS,
 )
 _G1_POLLUTED_PREFIXES: Tuple[str, ...] = ("HBDK_", "DEV_", "XQENGINE_", "B30_")
-_G1_WHITELIST_KEYS = frozenset({"HBDK_PYTHON", "HBDK_PYTHONPATH"})
+_G1_WHITELIST_KEYS = _ac.PRESERVED_HOST_ENV_KEYS
 EXIT_G1_STRICT_CLEAN_FAIL = 3
 
 
@@ -595,6 +595,7 @@ def register_v4_subcommands(
     p_exp.add_argument("--allow-shared-boards", action="store_true", default=False)
     p_exp.add_argument("--enable-e1-stage", action="store_true", default=False)
     p_exp.add_argument("--enable-post-fold", action="store_true", default=False)
+    p_exp.add_argument("--allow-tight-retry-2", action="store_true", default=False)
     p_exp.add_argument("--jobs", type=int, default=16)
     p_exp.add_argument("--out-html", default=None)
     p_exp.add_argument("--oe-bucket-dir", default=None)

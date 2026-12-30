@@ -32,9 +32,46 @@ import fcntl
 import json
 import os
 import re
+import shlex
+import shutil
 import subprocess
+import sys
 import time
 from typing import Iterator, Optional
+
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+
+def _load_safe_remote_roots() -> dict:
+    fallback = {
+        "10.68.6.101": "/userdata/oe-skill-test",
+        "10.64.32.237": "/tmp",
+        "10.64.61.25": "/tmp",
+        "10.103.122.120": "/tmp",
+        "10.64.32.229": "/map/oe-skill-test",
+        "10.103.122.129": "/map/oe-skill-test",
+        "10.64.32.115": "/map/oe-skill-test",
+        "10.64.32.232": "/map/oe-skill-test",
+        "10.64.61.147": "/map/oe-skill-test",
+        "10.64.32.91": "/map/oe-skill-test",
+        "10.64.32.86": "/map/oe-skill-test",
+        "10.64.32.90": "/map/oe-skill-test",
+        "10.103.43.129": "/map/oe-skill-test",
+        "10.103.43.130": "/map/oe-skill-test",
+        "10.64.32.133": "/map/oe-skill-test",
+    }
+    try:
+        import chip_specs as _cs
+
+        roots = {ip: str(cfg.get("workdir") or "/tmp") for ip, cfg in _cs.DEFAULT_BOARDS.items()}
+        if roots:
+            return roots
+    except Exception:
+        pass
+    return fallback
+
 
 def _default_queue_dir() -> str:
     env_dir = os.environ.get("BPU_BOARD_QUEUE_DIR", "").strip()
@@ -49,24 +86,8 @@ def _default_queue_dir() -> str:
 DEFAULT_QUEUE_DIR = _default_queue_dir()
 BOARD_IP_CLEAN_RE = re.compile(r"(\d{1,3}(?:\.\d{1,3}){3})")
 
-# Canonical safe remote workdirs per board IP
-BOARD_SAFE_REMOTE_ROOT = {
-    "10.68.6.101": "/userdata/oe-skill-test",
-    "10.64.32.237": "/tmp",
-    "10.64.61.25": "/tmp",
-    "10.103.122.120": "/tmp",
-    "10.64.32.229": "/map/oe-skill-test",
-    "10.103.122.129": "/map/oe-skill-test",
-    "10.64.32.115": "/map/oe-skill-test",
-    "10.64.32.232": "/map/oe-skill-test",
-    "10.64.61.147": "/map/oe-skill-test",
-    "10.64.32.91": "/map/oe-skill-test",
-    "10.64.32.86": "/map/oe-skill-test",
-    "10.64.32.90": "/map/oe-skill-test",
-    "10.103.43.129": "/map/oe-skill-test",
-    "10.103.43.130": "/map/oe-skill-test",
-    "10.64.32.133": "/map/oe-skill-test",
-}
+# Canonical safe remote workdirs per board IP (derived from chip_specs.DEFAULT_BOARDS SSOT)
+BOARD_SAFE_REMOTE_ROOT = _load_safe_remote_roots()
 
 # Default campaign priorities (lower number = higher priority)
 DEFAULT_CAMPAIGN_PRIORITY = {
@@ -89,6 +110,89 @@ def sanitize_board_ip(raw_board: str) -> str:
     if not m:
         raise ValueError(f"invalid board IP: {raw_board!r}")
     return m.group(1)
+
+
+def _remote_idle_probe_script() -> str:
+    """Build remote board idle probe command sharing `board_pool` process regexes (HWPERF-01)."""
+    proc_match = (
+        r"hbrt4|hrt_model|run-model|model_exec|hbm_rpc_service|hbm_infer|"
+        r"simple_demo_request|ucp|dnn_|hbdk4\.|bpu_bench"
+    )
+    proc_exclude = (
+        r"grep|hobot-log|hrut_remoteproc|unattended-upgrade|fail2ban|"
+        r"networkd-dispatcher|j6p_openai_server|^ *[0-9]+ \[[A-Za-z0-9_./:-]+\]"
+    )
+    try:
+        import board_pool as _bp
+
+        proc_match = getattr(_bp, "BPU_PROC_MATCH_RE", proc_match)
+        proc_exclude = getattr(_bp, "BPU_PROC_EXCLUDE_RE", proc_exclude)
+    except Exception:
+        pass
+    return (
+        'busy=""; '
+        'for b in /sys/devices/system/bpu/bpu*; do '
+        '  [ -d "$b" ] || continue; '
+        '  bn=$(basename "$b"); '
+        '  r=$(cat "$b/ratio" 2>/dev/null || true); '
+        '  [ -z "$r" ] || [ "$r" = "0" ] || busy="$busy ${bn}.ratio=$r"; '
+        '  for pr in $(awk \'$1 ~ /^[0-9]+$/ {print $1":"$2}\' "$b/users" 2>/dev/null); do '
+        '    [ "${pr#*:}" = "0" ] || busy="$busy ${bn}.pid${pr%%:*}=${pr#*:}"; '
+        '  done; '
+        'done; '
+        'p=$(ps -eo pid,stat,args 2>/dev/null '
+        '  | awk \'$2 !~ /^Z/\' '
+        '  | sed -E \'s/^ *([0-9]+) +[^ ]+ +/\\1 /\' '
+        f'  | grep -E {shlex.quote(proc_match)} '
+        f'  | grep -v -E {shlex.quote(proc_exclude)} '
+        '  | head -3 | cut -c1-120 | tr \'\\n\' \';\'); '
+        '[ -n "$p" ] && busy="$busy procs=[$p]"; '
+        'if [ -z "$busy" ]; then echo "IDLE"; else echo "BUSY$busy"; fi'
+    )
+
+
+def wait_remote_board_idle(
+    board_ip: str,
+    *,
+    ssh_user: str = "root",
+    idle_span_s: float = 0.0,
+    max_wait_s: float = 300.0,
+    poll_s: float = 5.0,
+) -> bool:
+    """Poll the actual remote BPU board via SSH until confirmed idle for `idle_span_s` (HWPERF-01)."""
+    ip = sanitize_board_ip(board_ip)
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", ssh_user or ""):
+        raise ValueError(f"invalid ssh_user: {ssh_user!r}")
+    probe = _remote_idle_probe_script()
+    cmd = [
+        "ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "ConnectTimeout=8", "--", f"{ssh_user}@{ip}", probe,
+    ]
+    poll = max(0.2, float(poll_s))
+    required_idle = max(0.0, float(idle_span_s))
+    deadline = time.monotonic() + max(1.0, float(max_wait_s))
+    idle_since: Optional[float] = None
+
+    while True:
+        try:
+            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15)
+            out = (res.stdout or "").strip()
+            is_idle = (res.returncode == 0 and out.startswith("IDLE"))
+        except Exception:
+            is_idle = False
+
+        now = time.monotonic()
+        if is_idle:
+            if idle_since is None:
+                idle_since = now
+            if (now - idle_since) >= required_idle:
+                return True
+        else:
+            idle_since = None
+
+        if now >= deadline:
+            return False
+        time.sleep(min(poll, max(0.1, deadline - now)))
 
 
 def wait_active_board_runners(board_ip: str, max_wait_s: float = 300.0, poll_s: float = 2.0) -> bool:
@@ -209,8 +313,19 @@ def _locked_state(queue_dir: str, write: bool = True) -> Iterator[dict]:
                         loaded = json.load(rfh)
                     if isinstance(loaded, dict) and "waiters" in loaded:
                         state = loaded
-                except Exception:
-                    pass
+                    else:
+                        raise ValueError("missing 'waiters' key or non-dict queue state")
+                except Exception as exc:
+                    bak_path = f"{state_path}.corrupt.{int(time.time())}.{os.getpid()}"
+                    try:
+                        shutil.copy2(state_path, bak_path)
+                    except OSError:
+                        bak_path = "<backup-failed>"
+                    print(
+                        f"[board_lock] WARN: corrupt queue state {state_path} ({exc}); "
+                        f"backed up to {bak_path} and reinitialized empty state.",
+                        file=sys.stderr,
+                    )
             yield state
             if write:
                 tmp_path = f"{state_path}.tmp.{os.getpid()}"
@@ -264,38 +379,52 @@ def _pick_next_ticket_in_state(state: dict, board: str, fair_share: bool = True)
 
 
 class RemoteBoardFlock:
-    """Optional board-side SSH advisory flock (`/tmp/hbdk-agent-opt.board-lease`), compatible with `hbdk-agent-opt`."""
+    """Board-side SSH advisory flock (`/tmp/.bpu_board_unified.lease` + `/tmp/hbdk-agent-opt.board-lease`)."""
 
     def __init__(self, board_ip: str, ssh_user: str = "root", timeout_s: float = 1800.0):
         self.board_ip = sanitize_board_ip(board_ip)
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", ssh_user or ""):
+            raise ValueError(f"invalid ssh_user: {ssh_user!r}")
         self.ssh_user = ssh_user
         self.timeout_s = max(5.0, float(timeout_s))
         self.proc: Optional[subprocess.Popen] = None
+        self.last_error: str = ""
 
     def acquire(self) -> bool:
+        timeout_int = max(1, int(round(self.timeout_s)))
+        # HWPERF-01: Use integer `flock -w` (BusyBox & util-linux compatible) and support
+        # regular lock files (as well as pre-existing lock directories) without `test -d` failure.
         script = (
             f"set -eu; ulock='{UNIFIED_BOARD_LEASE_LOCK}'; llock='{REMOTE_BOARD_LEASE_LOCK}'; "
-            f"mkdir -m 755 \"$ulock\" 2>/dev/null || test -d \"$ulock\"; "
-            f"mkdir -m 755 \"$llock\" 2>/dev/null || test -d \"$llock\"; "
-            f"exec 9<\"$ulock\" 8<\"$llock\"; "
-            f"flock -x -w {self.timeout_s:.1f} 9 || exit 75; "
-            f"flock -x -w {self.timeout_s:.1f} 8 || exit 75; "
-            f"echo HELD; while IFS= read -r _; do echo HELD; done"
+            "if [ -d \"$ulock\" ]; then exec 9<\"$ulock\"; else exec 9>>\"$ulock\"; fi; "
+            "if [ -d \"$llock\" ]; then exec 8<\"$llock\"; else exec 8>>\"$llock\"; fi; "
+            f"flock -x -w {timeout_int} 9 || exit 75; "
+            f"flock -x -w {timeout_int} 8 || exit 75; "
+            "echo HELD; while IFS= read -r _; do echo HELD; done"
         )
         cmd = [
             "ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
             "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3",
-            f"{self.ssh_user}@{self.board_ip}", script,
+            "--", f"{self.ssh_user}@{self.board_ip}", script,
         ]
+        self.last_error = ""
         try:
             self.proc = subprocess.Popen(
-                cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0
+                cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0
             )
             line = self.proc.stdout.readline().decode("utf-8", "replace").strip() if self.proc.stdout else ""
             if line == "HELD" and self.proc.poll() is None:
                 return True
-        except Exception:
-            pass
+            err_b = b""
+            if self.proc.stderr is not None:
+                try:
+                    err_b = self.proc.stderr.read() or b""
+                except Exception:
+                    err_b = b""
+            rc = self.proc.poll()
+            self.last_error = f"rc={rc} stdout={line!r} stderr={err_b.decode('utf-8', 'replace').strip()!r}"
+        except Exception as exc:
+            self.last_error = f"exception={exc!r}"
         self.release()
         return False
 
@@ -316,11 +445,12 @@ class RemoteBoardFlock:
                 proc.wait(timeout=2)
             except Exception:
                 pass
-        try:
-            if proc.stdout:
-                proc.stdout.close()
-        except Exception:
-            pass
+        for stream in (proc.stdout, proc.stderr):
+            try:
+                if stream:
+                    stream.close()
+            except Exception:
+                pass
 
 
 @contextmanager
@@ -335,6 +465,8 @@ def acquire_board(
     timeout_s: float = DEFAULT_LOCK_TIMEOUT_SECONDS,
     fair_share: bool = True,
     also_remote_lease: bool = False,
+    allow_local_only: bool = False,
+    ssh_user: str = "root",
     queue_dir: Optional[str] = None,
     poll_s: float = POLL_SLEEP_SECONDS,
 ) -> Iterator[dict]:
@@ -414,9 +546,18 @@ def acquire_board(
             time.sleep(poll_s)
 
         if also_remote_lease:
-            rl = RemoteBoardFlock(ip, timeout_s=min(1800.0, max(30.0, timeout_s - (time.monotonic() - t0))))
+            rl = RemoteBoardFlock(
+                ip,
+                ssh_user=ssh_user,
+                timeout_s=min(1800.0, max(30.0, timeout_s - (time.monotonic() - t0))),
+            )
             if rl.acquire():
                 remote_lease = rl
+            elif not allow_local_only:
+                raise RuntimeError(
+                    f"Failed to acquire remote board lease on {ip} ({rl.last_error or 'unknown error'}). "
+                    "Pass allow_local_only=True only when explicitly bypassing cross-host locking."
+                )
 
         yield {
             "ticket_id": ticket_id,
@@ -424,6 +565,7 @@ def acquire_board(
             "priority": eff_prio,
             "waited_s": round(time.monotonic() - t0, 2),
             "remote_root": resolve_remote_root(ip),
+            "remote_lease_held": remote_lease is not None,
         }
     finally:
         if remote_lease is not None:
@@ -454,16 +596,29 @@ def BoardFairLock(
     caller: str = "ako-board-fabric",
     timeout_sec: float = DEFAULT_LOCK_TIMEOUT_SECONDS,
     idle_guard_sec: int = 0,
+    ssh_user: str = "root",
+    allow_local_only: bool = False,
 ) -> Iterator[dict]:
-    """Unified context manager acquiring both host fair-queue and board-side unified lease."""
-    if idle_guard_sec > 0:
-        wait_active_board_runners(board_ip, max_wait_s=float(idle_guard_sec))
+    """Unified context manager acquiring host fair-queue + board-side lease + remote idle guard (HWPERF-01)."""
     with acquire_board(
         board_ip,
         campaign=caller,
         timeout_s=float(timeout_sec),
         also_remote_lease=True,
+        allow_local_only=allow_local_only,
+        ssh_user=ssh_user,
     ) as lease_info:
+        if idle_guard_sec > 0:
+            ok_idle = wait_remote_board_idle(
+                board_ip,
+                ssh_user=ssh_user,
+                idle_span_s=float(idle_guard_sec),
+                max_wait_s=max(float(idle_guard_sec) * 3.0, min(float(timeout_sec), 1800.0)),
+            )
+            if not ok_idle:
+                raise TimeoutError(
+                    f"Board {board_ip} did not confirm {idle_guard_sec}s remote idle within guard timeout."
+                )
         yield lease_info
 
 
@@ -520,8 +675,14 @@ def main() -> int:
     p_run.add_argument("--priority", type=int, default=None)
     p_run.add_argument("--timeout", type=float, default=DEFAULT_LOCK_TIMEOUT_SECONDS)
     p_run.add_argument("--remote-lease", action="store_true")
+    p_run.add_argument("--allow-local-only", action="store_true")
+    p_run.add_argument("--ssh-user", default="root")
     p_run.add_argument("--queue-dir", default=None)
     p_run.add_argument("command", nargs=argparse.REMAINDER)
+
+    p_rr = sub.add_parser("resolve-root", help="Resolve canonical safe remote workdir root for a board IP")
+    p_rr.add_argument("--board", required=True)
+    p_rr.add_argument("--requested-root", default=None)
 
     args = ap.parse_args()
     if args.subcmd in (None, "status"):
@@ -546,6 +707,10 @@ def main() -> int:
                     print(f"    ... +{info['waiting_count'] - 8} more")
         return 0
 
+    if args.subcmd == "resolve-root":
+        print(resolve_remote_root(args.board, args.requested_root))
+        return 0
+
     if args.subcmd == "run":
         cmd = args.command[1:] if args.command[:1] == ["--"] else args.command
         if not cmd:
@@ -559,6 +724,8 @@ def main() -> int:
             priority=args.priority,
             timeout_s=args.timeout,
             also_remote_lease=args.remote_lease,
+            allow_local_only=args.allow_local_only,
+            ssh_user=args.ssh_user,
             queue_dir=args.queue_dir,
         ):
             p = subprocess.run(cmd)

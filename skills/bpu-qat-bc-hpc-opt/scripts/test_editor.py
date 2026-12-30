@@ -755,17 +755,31 @@ def test_v36_gap_fixes(sample_bc: str) -> None:
         assert stats["solo.m.n"]["overlap_ratio"] == 0.0, stats["solo.m.n"]
 
         # 4. L1M prescription closed-loop + opt-in --enable-merge-layer & cache bucket isolation
+        from l1m_occupancy_analyzer import classify_spill_and_prescribe
+
         rx_p = os.path.join(td, "l1m_rx.json")
+        rx_no_halo = classify_spill_and_prescribe(
+            mod_prefix="net.pw",
+            l1m_max_mb=3.4,
+            spill_mib=4.0,
+            has_hard_op=False,
+            has_halo_conv=False,
+            max_consumer_topo_distance=20,
+            n_cur_tiles=8,
+            valid_doing_ops=20,
+        )
+        rx_short = classify_spill_and_prescribe(
+            mod_prefix="net.sc",
+            l1m_max_mb=3.0,
+            spill_mib=4.0,
+            has_hard_op=False,
+            has_halo_conv=True,
+            max_consumer_topo_distance=10,
+            n_cur_tiles=4,
+            valid_doing_ops=60,
+        )
         with open(rx_p, "w", encoding="utf-8") as fh:
-            json.dump(
-                {
-                    "prescriptions": [
-                        {"category": "BYPASS_OR_NO_HALO_TILING", "mod_prefix": "net.pw", "recommended_tiling_n": 4},
-                        {"category": "SHORT_CHAIN_BREAK", "mod_prefix": "net.sc"},
-                    ]
-                },
-                fh,
-            )
+            json.dump({"prescriptions": [rx_no_halo, rx_short]}, fh)
         sp = build_search_parser()
         s_args = sp.parse_args([
             "--bc", sample_bc, "--out-dir", td, "--max-l2m-mb", "12", "--sweep-lg", "60",
@@ -774,7 +788,8 @@ def test_v36_gap_fixes(sample_bc: str) -> None:
         cands = build_pruned_candidates(s_args)
         rx_cand = next((c for c in cands if c["name"] == "04b_l1m_prescription"), None)
         assert rx_cand is not None and len(rx_cand["regions"]) == 2, cands
-        assert rx_cand["regions"][0]["tiling"] == [(1, 4)] and rx_cand["regions"][0]["in_layout"] == "LsAny"
+        expected_n_new = int(rx_no_halo["recipe_hint"]["tiling_n_new"])
+        assert rx_cand["regions"][0]["tiling"] == [(1, expected_n_new)] and rx_cand["regions"][0]["in_layout"] == "LsAny"
         assert rx_cand["regions"][1]["tiling"] == [(1, 1)] and rx_cand["regions"][1]["memory"] == "L1M"
         ml_cand = next((c for c in cands if c["name"].startswith("06m_merge_layer")), None)
         assert ml_cand is not None and ml_cand.get("enable_merge_layer") is True

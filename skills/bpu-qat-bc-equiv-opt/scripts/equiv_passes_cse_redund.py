@@ -76,15 +76,46 @@ def parse_mod_from_loc(op: Operation) -> str:
     return m2.group(1) if m2 else ""
 
 
+_BACKEND_OP_PREFIXES = ("hbdk.", "b25.", "b30", "hbtl.")
+
+
+def _iter_all_ops_recursive(root_op: Any):
+    """Yield every MLIR operation across all nested regions and blocks (no truncation)."""
+    stack = [root_op]
+    while stack:
+        cur = stack.pop()
+        for reg in getattr(cur, "regions", ()) or ():
+            for blk in getattr(reg, "blocks", ()) or ():
+                for child in getattr(blk, "operations", ()) or ():
+                    yield child
+                    if getattr(child, "regions", None):
+                        stack.append(child)
+
+
 def assert_pre_convert_qat_bc(module) -> None:
-    """Reject post-convert backend `.bc` IR (`hbdk.*`, `b25.*`, `b30.*`, `hbtl.*`)."""
-    fn = module.functions[0]
-    ops = list(fn.op.regions[0].blocks[0].operations)
-    backend_ops = [
-        str(op.name)
-        for op in ops[:256]
-        if str(op.name).startswith(("hbdk.", "b25.", "b30", "hbtl."))
-    ]
+    """Reject post-convert or hybrid backend `.bc` IR (`hbdk.*`, `b25.*`, `b30*`, `hbtl.*`) across all functions & regions."""
+    backend_ops: List[str] = []
+    funcs = list(getattr(module, "functions", ()) or ())
+    if funcs:
+        for fn in funcs:
+            fn_op = getattr(fn, "op", fn)
+            for op in _iter_all_ops_recursive(fn_op):
+                nm = str(getattr(op, "name", "") or "")
+                if nm.startswith(_BACKEND_OP_PREFIXES):
+                    backend_ops.append(nm)
+                    if len(backend_ops) >= 4:
+                        break
+            if len(backend_ops) >= 4:
+                break
+    else:
+        top_op = getattr(getattr(module, "module", module), "operation", module)
+        for op in _iter_all_ops_recursive(top_op):
+            nm = str(getattr(op, "name", "") or "")
+            if nm.startswith(_BACKEND_OP_PREFIXES):
+                backend_ops.append(nm)
+                if len(backend_ops) >= 4:
+                    break
+
     if backend_ops:
         raise ValueError(
             f"Refusing post-convert backend BC (found {backend_ops[:4]}); "
@@ -419,12 +450,43 @@ def _static_value_bounds(
                 res = (lo, hi)
     elif name == "qnt.const_fake_quant":
         try:
-            mn = [float(FloatAttr(x).value) for x in ow.attributes["min"]]
-            mx = [float(FloatAttr(x).value) for x in ow.attributes["max"]]
-            if mn and mx:
-                lo, hi = min(mn), max(mx)
-                if math.isfinite(lo) and math.isfinite(hi):
-                    res = (lo, hi)
+            attr_names = {str(na.name) for na in ow.attributes}
+            if "min" not in attr_names or "max" not in attr_names or "bits" not in attr_names:
+                res = None
+            else:
+                mn = [float(FloatAttr(x).value) for x in ow.attributes["min"]]
+                mx = [float(FloatAttr(x).value) for x in ow.attributes["max"]]
+                bits_attr = ow.attributes["bits"]
+                bits = int(getattr(bits_attr, "value", IntegerAttr(bits_attr).value))
+                if "narrowRange" in attr_names:
+                    nr_attr = ow.attributes["narrowRange"]
+                    narrow = bool(getattr(nr_attr, "value", str(nr_attr).strip().lower() in ("true", "1")))
+                else:
+                    narrow = False
+                if mn and mx and len(mn) == len(mx) and 2 <= bits <= 32:
+                    q_pos = (1 << (bits - 1)) - 1
+                    q_neg = -q_pos if narrow else -(1 << (bits - 1))
+                    q_span = max(1, (1 << bits) - (2 if narrow else 1))
+                    lo_list: List[float] = []
+                    hi_list: List[float] = []
+                    for lo_i, hi_i in zip(mn, mx):
+                        if not (math.isfinite(lo_i) and math.isfinite(hi_i)) or lo_i > hi_i:
+                            lo_list = []
+                            break
+                        # Account for quantized grid overshoot (e.g. full-range int8 narrowRange=False: -128/127 * max)
+                        step = abs(hi_i - lo_i) / float(q_span)
+                        eff_lo = lo_i - step
+                        eff_hi = hi_i + step
+                        if lo_i < 0.0 and hi_i > 0.0:
+                            scale_sym = max(abs(lo_i), abs(hi_i)) / float(max(1, q_pos))
+                            eff_lo = min(eff_lo, float(q_neg) * scale_sym)
+                            eff_hi = max(eff_hi, float(q_pos) * scale_sym)
+                        lo_list.append(eff_lo)
+                        hi_list.append(eff_hi)
+                    if lo_list and hi_list:
+                        lo, hi = min(lo_list), max(hi_list)
+                        if math.isfinite(lo) and math.isfinite(hi):
+                            res = (lo, hi)
         except Exception:
             res = None
     elif name in ("hbir.cast_type", "hbir.reshape", "hbir.transpose", "hbir.tile", "hbir.slice"):
@@ -434,8 +496,13 @@ def _static_value_bounds(
         c_min = _float_attr(ow, "min")
         c_max = _float_attr(ow, "max")
         up_b = _static_value_bounds(ow.operands[0], memo, depth + 1)
-        if c_min is not None and c_max is not None and math.isfinite(c_min) and math.isfinite(c_max):
-            res = (max(up_b[0], c_min), min(up_b[1], c_max)) if up_b is not None else (c_min, c_max)
+        if c_min is not None and c_max is not None and math.isfinite(c_min) and math.isfinite(c_max) and c_min <= c_max:
+            if up_b is not None:
+                lo = min(max(up_b[0], c_min), c_max)
+                hi = min(max(up_b[1], c_min), c_max)
+                res = (lo, hi)
+            else:
+                res = (c_min, c_max)
     elif name == "hbir.relu" and len(ow.operands) == 1:
         up_b = _static_value_bounds(ow.operands[0], memo, depth + 1)
         if up_b is not None:

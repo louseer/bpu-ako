@@ -20,47 +20,24 @@ import hashlib
 import json
 import os
 import re
+import sys
 from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
-SCRUB_ENV_PREFIXES: Tuple[str, ...] = (
-    "HBDK_",
-    "DEV_B30_",
-    "DEV_B30P_",
-    "DEV_B30G_",
-    "DEV_ENABLE_",
-    "DEV_DISABLE_",
-)
-PRESERVED_HOST_ENV_KEYS: Tuple[str, ...] = (
-    "HBDK_PYTHON",
-    "HBDK_PYTHONPATH",
-)
+_SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import ako_contracts as _ac  # noqa: E402
+
+SCRUB_ENV_PREFIXES: Tuple[str, ...] = _ac.SCRUB_ENV_PREFIXES
+PRESERVED_HOST_ENV_KEYS: Tuple[str, ...] = _ac.PRESERVED_HOST_ENV_KEYS
 
 # Bare compiler knobs from `hbdk/include/hbdk/Support/EnvVarSetup.h` lacking `HBDK_`/`DEV_B30_` prefix (R-04)
-KNOWN_BARE_COMPILER_ENVS: Tuple[str, ...] = (
-    "ALLOW_ANY_TRANS_LAYOUT",
-    "CODEGEN_DP_LOG_DUMP",
-    "CODEGEN_ENABLE",
-    "CODEGEN_INFO_DUMP",
-    "CODEGEN_INFO_PATH",
-    "CODEGEN_KEEP_PARTIAL_SIZE",
-    "CODEGEN_MAX_TILING_NUM",
-    "COMPRESS_ENABLE",
-    "CORE_NUM",
-    "DEV_HBM_MERGE_BPU_ENTRY_CALLS",
-    "DEV_PRINT_UTIL",
-    "DEV_SPLITINFO_DUMP",
-    "DEV_SPLITINFO_PATH",
-    "ESTIMATION_ENABLE",
-    "MAX_LAYER_GROUP_SIZE",
-    "MAX_SYNC_LAYERS",
-    "MIX_SOFTMAX_DETECT",
-    "MIX_SOFTMAX_VAE_RATIO",
-    "MIX_SOFTMAX_VPU_RATIO",
-)
+KNOWN_BARE_COMPILER_ENVS: Tuple[str, ...] = _ac.KNOWN_BARE_COMPILER_ENVS
 SCRUB_ENV_EXACT: Tuple[str, ...] = KNOWN_BARE_COMPILER_ENVS
 
-MAX_AUTO_LAYER_GROUP_SIZE = 100
-MAX_SAFE_L1M_TIGHT_RETRY = 1
+MAX_AUTO_LAYER_GROUP_SIZE = _ac.MAX_AUTO_LAYER_GROUP_SIZE
+MAX_SAFE_L1M_TIGHT_RETRY = _ac.MAX_SAFE_L1M_TIGHT_RETRY
 LARGE_SDPA_OP_THRESHOLD = 2800
 BEV_L2M0_SKIP_GENFUSION_OPS = 3000
 DEFAULT_HOIST_MIN_COMPUTE_OPS = "120"
@@ -104,6 +81,8 @@ B1_5_L1M_VPU_CORE: Dict[str, str] = {
 }
 
 # Tier B2-MC: Multi-Core Sync Elision & FlashAttention Track-1 Stack (`core_num > 1`, E0)
+# Note: `MAX_SYNC_LAYERS` is intentionally omitted here because multi-core partitioning knobs are
+# strictly out of scope in `ako_contracts.FORBIDDEN_MULTICORE_ENV_KEYS` (avoids CO-03 Stage 1B deadlock).
 B2_MULTICORE_SYNC_FA: Dict[str, str] = {
     "HBDK_GENERAL_SYNC_ELIDE": "1",
     "HBDK_SYNC_ALLTOALL_NARROW": "2",
@@ -116,7 +95,6 @@ B2_MULTICORE_SYNC_FA: Dict[str, str] = {
     "HBDK_FA_QK_SCALE_FOLD": "1",
     "HBDK_FA_SEQ_OUTER_HEAD_INNER_SCHED": "1",
     "HBDK_MLP_POST_SPLIT_FUSE_QUANT": "1",
-    "MAX_SYNC_LAYERS": "120",
 }
 
 # J6M (B30GA, 1 core, 6 MiB L1M, no L2M) guardrails & compact preset overrides
@@ -124,6 +102,8 @@ _J6M_CHIP_ALIASES = frozenset({"j6m", "nash-m", "nash_m", "b30g2", "b30ga", "bpu
 B30GA_FORBIDDEN_ENVS: frozenset[str] = frozenset({
     "DEV_B30_ATTN_OPROJ_SPLIT",
     "HBDK_L2M_SMART_BUDGET",
+    "HBDK_GENERIC_ADAPTIVE_L1M",
+    "MAX_SYNC_LAYERS",
     *B2_MULTICORE_SYNC_FA.keys(),
 })
 B1_J6M_COMPACT_OVERRIDES: Dict[str, str] = {
@@ -209,39 +189,7 @@ B3_CONDITIONAL_SPECS: Dict[str, Dict[str, Any]] = {
     },
 }
 
-HARD_FORBIDDEN_ENVS: Dict[str, Tuple[Tuple[str, ...], str]] = {
-    "HBDK_COMPRESS_ENABLE": (
-        ("1", "true", "on", "yes"),
-        "L2 negative_pattern: activation/weight compression consistently regresses J6P latency",
-    ),
-    "COMPRESS_ENABLE": (
-        ("1", "true", "on", "yes"),
-        "L2 negative_pattern: activation/weight compression consistently regresses J6P latency",
-    ),
-    "DEV_B30_ENABLE_VPU_PREFETCH": (
-        ("1", "true", "on", "yes"),
-        "L2 negative_pattern (1204T1_dt_stage12): VPU prefetch inflates DDR/L1M contention",
-    ),
-    "DEV_B30_ENABLE_VPU_PRELOAD": (
-        ("1", "true", "on", "yes"),
-        "L2 negative_pattern (1204T1_dt_stage12): VPU preload stalls TAE/LDDR overlap",
-    ),
-    "DEV_B30_TRANS_AAE_SHARE_PORT": (
-        ("0", "false", "off", "no"),
-        "L2 negative_pattern: disabling TRANS/AAE port sharing causes serialization regression",
-    ),
-    "HBDK_MIX_SOFTMAX_SPLIT_TAIL": (
-        ("1", "true", "on", "yes"),
-        "neg-seed-mix-softmax-split-tail-and-zp-bitexact: permanently blocklisted accuracy hazard",
-    ),
-    "DEV_B30_ENABLE_OUT_OF_ORDER_LOAD": (
-        ("1", "true", "on", "yes"),
-        "neg-fillback-b30-ooo-load-hang (Feishu TF8Xd7WW9oopZPxyUA9cumggnAc, 2026-12-30): "
-        "triggers BPU exception 557 w/ view_ddr (all_stage1) AND standalone silent infinite hang "
-        "even without view_ddr (all_stage1_dt) in one_perception fillback app (256B DDR alignment & OOO hazard); "
-        "permanently removed from AKO search space",
-    ),
-}
+HARD_FORBIDDEN_ENVS: Dict[str, Tuple[Tuple[str, ...], str]] = _ac.HARD_FORBIDDEN_ENVS
 
 E1_ONLY_ENV_KEYS: Dict[str, str] = {
     "HBDK_SOFTMAX_USE_FAST_EXP": "Non-bit-exact softmax approximation (E1 branch only)",
@@ -265,13 +213,7 @@ E1_ONLY_ENV_KEYS: Dict[str, str] = {
     "DEV_B30_ENABLE_FP_REDUCE_SUM_TILING": "Changes FP reduce-axis tiling/accumulation order (E1 branch only)",
 }
 
-E1_ONLY_EQUIV_SPEC_KEYS: Tuple[str, ...] = (
-    "allow_e1_commute",
-    "allow_e1_rmsnorm_fusion",
-    "allow_e1_mixed_out_fq",
-    "enable_f16_mul_roundtrip_elim",
-    "allow_e1_linear_shaping",
-)
+E1_ONLY_EQUIV_SPEC_KEYS: Tuple[str, ...] = _ac.E1_ONLY_EQUIV_SPEC_KEYS
 
 PRESET_ALIASES: Tuple[str, ...] = (
     "none",
@@ -291,13 +233,12 @@ _ENV_TOKEN_RE = re.compile(
 _BARE_ENV_BYTES: Tuple[Tuple[str, bytes], ...] = tuple((k, k.encode("ascii")) for k in KNOWN_BARE_COMPILER_ENVS)
 
 
-_VALID_ENV_KEY_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
-_FALSY_ENV_VALUES: Set[str] = {"0", "false", "off", "no", "disable", "disabled", ""}
+_FALSY_ENV_VALUES: Set[str] = set(_ac.FALSY_ENV_VALUES)
 
 
 def is_valid_env_key_identifier(key: str) -> bool:
     """Return True iff `key` is a strict POSIX shell identifier (prevents script command injection)."""
-    return isinstance(key, str) and bool(_VALID_ENV_KEY_RE.fullmatch(key))
+    return _ac.is_valid_env_key_identifier(key)
 
 
 def is_compiler_control_env_key(key: str) -> bool:
@@ -435,7 +376,11 @@ def resolve_pairwise_env_mutexes(
     return out, notes
 
 
-def build_large_lg_fusion_envs(signals: Mapping[str, Any]) -> Dict[str, str]:
+def build_large_lg_fusion_envs(
+    signals: Mapping[str, Any],
+    *,
+    chip: Optional[str] = None,
+) -> Dict[str, str]:
     """Build size- and family-aware Large-LG / Generic-Fusion E0 env overrides (R-02 safe scaling)."""
     core_num = int(signals.get("core_num") or 1)
     if core_num > 1:
@@ -446,8 +391,9 @@ def build_large_lg_fusion_envs(signals: Mapping[str, Any]) -> Dict[str, str]:
     l2m_mb = signals.get("baseline_l2m_mb")
     lg_size = int(signals.get("max_layer_group_size") or 36)
 
+    is_j6m = _is_j6m_chip(chip if chip is not None else signals.get("chip"))
     base: Dict[str, str] = {
-        "HBDK_GENERIC_ADAPTIVE_L1M": "1",
+        **({} if is_j6m else {"HBDK_GENERIC_ADAPTIVE_L1M": "1"}),
         "HBDK_POST_SPLIT_HOIST_SMALL_INPUTS": "1",
         "HBDK_POST_SPLIT_HOIST_MIN_COMPUTE_OPS": DEFAULT_HOIST_MIN_COMPUTE_OPS,
         "HBDK_SCHED_L1M_TIGHT_RETRY": "1",
@@ -650,7 +596,7 @@ def evaluate_b3_conditional_envs(
 
 
 SI16_MIX_SOFTMAX_UNSAFE_MIN_Q = 1024
-MAX_OPTIN_L1M_TIGHT_RETRY = 2
+MAX_OPTIN_L1M_TIGHT_RETRY = _ac.MAX_OPTIN_L1M_TIGHT_RETRY
 
 
 def is_si16_long_q_mix_softmax_unsafe(signals: Optional[Mapping[str, Any]]) -> Tuple[bool, str]:
@@ -683,36 +629,16 @@ def _check_numeric_guard(
     *,
     allow_tight_retry_2: bool = False,
 ) -> Optional[str]:
-    if key == "HBDK_SCHED_L1M_TIGHT_RETRY":
-        try:
-            retry_cap = MAX_OPTIN_L1M_TIGHT_RETRY if allow_tight_retry_2 else MAX_SAFE_L1M_TIGHT_RETRY
-            if int(val) > retry_cap:
-                return f"neg-5fdc9be82eda: HBDK_SCHED_L1M_TIGHT_RETRY={val} > {retry_cap} risks codegen segfault"
-        except ValueError:
-            return f"Invalid integer for {key}: {val}"
-    if key == "MAX_LAYER_GROUP_SIZE" and not allow_large_dp_search:
-        try:
-            if int(val) > MAX_AUTO_LAYER_GROUP_SIZE:
-                return f"neg-seed-dp-max-lg-over-100: MAX_LAYER_GROUP_SIZE={val} > {MAX_AUTO_LAYER_GROUP_SIZE} compile blowup"
-        except ValueError:
-            return f"Invalid integer for {key}: {val}"
-    if key in ("HBDK_DEV_B30_LOAD_BURST_LEN", "HBDK_DEV_B30_STORE_BURST_LEN"):
-        if val.strip() not in ("", "-1"):
-            return (
-                f"neg-ota22-b30-burst-smmu-hang: {key}={val} (non-default RDMA/WDMA burst override) "
-                "triggers J6P BPU exception 557 + arm-smmu-v3 CMD_SYNC timeout hardware hang; keep default -1"
-            )
-    return None
+    return _ac.check_numeric_env_guard(
+        key,
+        val,
+        allow_large_dp_search=allow_large_dp_search,
+        allow_tight_retry_2=allow_tight_retry_2,
+    )
 
 
 def _is_falsy_env_value(val: str) -> bool:
-    v_lo = val.strip().lower()
-    if v_lo in _FALSY_ENV_VALUES:
-        return True
-    try:
-        return int(v_lo) == 0
-    except ValueError:
-        return False
+    return _ac.is_falsy_env_value(val)
 
 
 def validate_explicit_env(
@@ -725,7 +651,7 @@ def validate_explicit_env(
     """Validate an `explicit_env` mapping against shell-injection, forbidden, numeric & tier rules."""
     violations: List[Dict[str, str]] = []
     clean: Dict[str, str] = {}
-    tier_u = str(tier or "E0").strip().upper()
+    tier_u = _ac.normalize_tier_for_env_gate(tier)
 
     for raw_k, raw_v in (env_map or {}).items():
         k = str(raw_k).strip()
@@ -735,13 +661,10 @@ def validate_explicit_env(
         if not is_valid_env_key_identifier(k):
             violations.append({"env": k, "value": v, "severity": "HARD_BLOCK", "reason": "Invalid shell env identifier"})
             continue
-        if k in HARD_FORBIDDEN_ENVS:
-            bad_vals, reason = HARD_FORBIDDEN_ENVS[k]
-            forbid_falsy = "0" in bad_vals
-            is_falsy = _is_falsy_env_value(v)
-            if (forbid_falsy and is_falsy) or ((not forbid_falsy) and (not is_falsy)):
-                violations.append({"env": k, "value": v, "severity": "HARD_BLOCK", "reason": reason})
-                continue
+        forbid_reason = _ac.is_hard_forbidden_env_pair(k, v)
+        if forbid_reason is not None:
+            violations.append({"env": k, "value": v, "severity": "HARD_BLOCK", "reason": forbid_reason})
+            continue
         num_err = _check_numeric_guard(k, v, allow_large_dp_search, allow_tight_retry_2=allow_tight_retry_2)
         if num_err:
             violations.append({"env": k, "value": v, "severity": "HARD_BLOCK", "reason": num_err})
@@ -774,7 +697,11 @@ def merge_e0_champion_with_e1_overlay(
     stripped_mix_keys: List[str] = []
     if mix_unsafe:
         for mk in list(overlay.keys()):
-            if mk.startswith("MIX_SOFTMAX_") or mk.startswith("HBDK_MIX_SOFTMAX_"):
+            if (
+                mk.startswith("MIX_SOFTMAX_")
+                or mk.startswith("HBDK_MIX_SOFTMAX_")
+                or mk in ("HBDK_VPU_SAFE_SOFTMAX_SI16", "HBDK_VPU_SAFE_SOFTMAX_SI8_SPLIT")
+            ):
                 overlay.pop(mk, None)
                 stripped_mix_keys.append(mk)
 
@@ -846,7 +773,7 @@ def build_compiler_preset_envs(
     _, b1_b2_b3_val = validate_explicit_env(full_raw, tier=tier)
 
     lg_merged, _ = resolve_pairwise_env_mutexes(
-        {**b1_b2_b3_val, **B1_5_L1M_VPU_CORE, **large_lg_raw},
+        {**b1_b2_b3_val, **b15_raw, **large_lg_raw},
         core_num=core_num,
     )
     _, large_lg_val = validate_explicit_env(lg_merged, tier=tier)

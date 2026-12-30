@@ -20,6 +20,7 @@ import contextlib
 from dataclasses import dataclass
 import importlib
 import os
+import re
 import sys
 import time
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
@@ -52,31 +53,96 @@ class BoardProfile:
     priority: int = 100
 
 
-DEFAULT_BOARD_PROFILES: List[BoardProfile] = [
-    BoardProfile("10.64.61.147", "J6P", 1000, "/map/ako_bench", shared=False, priority_tier=1),
-    BoardProfile("10.68.6.101", "J6P", 1000, "/userdata/oe-skill-test/ako_bench", shared=False, priority_tier=1),
-    BoardProfile("10.64.32.229", "J6P", 1000, "/map/ako_bench", shared=False, priority_tier=1),
-    BoardProfile("10.103.122.129", "J6P", 1000, "/map/ako_bench", shared=False, priority_tier=1),
-    BoardProfile("10.64.32.232", "J6P", 1000, "/map/ako_bench", shared=False, priority_tier=1),
-    BoardProfile("10.64.32.237", "J6P", 1000, "/tmp/ako_bench", shared=False, priority_tier=2),
-    BoardProfile("10.64.32.115", "J6P", 100, "/map/ako_bench", shared=False, priority_tier=2),
-    BoardProfile("10.64.61.25", "J6P", 1000, "/map/ako_bench", shared=True, priority_tier=3),
-    BoardProfile("10.103.43.130", "J6H", 1000, "/map/oe-skill-test", shared=False, priority_tier=1, name="j6h-43-130", ion_gb=2.0, priority=52),
-    BoardProfile("10.64.32.133", "J6H", 1000, "/map/oe-skill-test", shared=False, priority_tier=1, name="j6h-32-133", ion_gb=2.0, priority=54),
-    BoardProfile("10.103.43.129", "J6H", 1000, "/map/oe-skill-test", shared=False, priority_tier=1, name="j6h-43-129", ion_gb=2.0, priority=56),
-    BoardProfile("10.64.32.91", "J6M", 1000, "/map/oe-skill-test", shared=False, priority_tier=1, name="j6m-32-91", ion_gb=1.62, priority=60),
-    BoardProfile("10.64.32.86", "J6M", 1000, "/map/oe-skill-test", shared=False, priority_tier=1, name="j6m-32-86", ion_gb=1.62, priority=65),
-    BoardProfile("10.64.32.90", "J6M", 1000, "/map/oe-skill-test", shared=False, priority_tier=1, name="j6m-32-90", ion_gb=1.62, priority=70),
-    BoardProfile("10.103.122.120", "S6P", 1000, "/map/ako_bench", shared=True, priority_tier=1),
-]
+def _derive_board_profiles_from_chip_specs() -> Tuple[List[BoardProfile], Dict[str, Tuple[str, ...]]]:
+    """Derive board inventory and safe workdirs from canonical `chip_specs.py` + `board_lock.py`."""
+    safe_roots: Dict[str, str] = {}
+    try:
+        bl_mod = importlib.import_module("board_lock")
+        safe_roots = dict(getattr(bl_mod, "BOARD_SAFE_REMOTE_ROOT", {}) or {})
+    except Exception:
+        safe_roots = {}
+
+    raw_boards: List[Dict[str, Any]] = []
+    try:
+        cs_mod = importlib.import_module("chip_specs")
+        raw_boards = list(getattr(cs_mod, "DEFAULT_BOARDS", {}).values())
+    except Exception:
+        raw_boards = []
+
+    if not raw_boards:
+        # Fallback aligned 1:1 with `chip_specs.DEFAULT_BOARDS` for isolated execution
+        raw_boards = [
+            {"board_ip": "10.64.32.229", "name": "j6p-32-229", "chip_key": "j6p", "nic_speed_mbps": 1000, "workdir": "/map/oe-skill-test", "is_shared": False, "ion_carveout_gb": 2.0, "priority": 10},
+            {"board_ip": "10.64.32.237", "name": "j6p-32-237", "chip_key": "j6p", "nic_speed_mbps": 1000, "workdir": "/tmp", "is_shared": False, "ion_carveout_gb": 10.0, "priority": 15},
+            {"board_ip": "10.64.32.115", "name": "j6p-32-115", "chip_key": "j6p", "nic_speed_mbps": 100, "workdir": "/map/oe-skill-test", "is_shared": False, "ion_carveout_gb": 16.0, "priority": 20},
+            {"board_ip": "10.103.122.129", "name": "j6p-122-129", "chip_key": "j6p", "nic_speed_mbps": 1000, "workdir": "/map/oe-skill-test", "is_shared": False, "ion_carveout_gb": 2.0, "priority": 25},
+            {"board_ip": "10.64.32.232", "name": "j6p-32-232", "chip_key": "j6p", "nic_speed_mbps": 100, "workdir": "/map/oe-skill-test", "is_shared": False, "ion_carveout_gb": 2.0, "priority": 30},
+            {"board_ip": "10.68.6.101", "name": "j6p-6-101", "chip_key": "j6p", "nic_speed_mbps": 5000, "workdir": "/userdata/oe-skill-test", "is_shared": False, "ion_carveout_gb": 5.79, "priority": 40},
+            {"board_ip": "10.64.61.147", "name": "j6p-61-147", "chip_key": "j6p", "nic_speed_mbps": 1000, "workdir": "/map/oe-skill-test", "is_shared": False, "ion_carveout_gb": 2.0, "priority": 50},
+            {"board_ip": "10.64.61.25", "name": "j6p-61-25", "chip_key": "j6p", "nic_speed_mbps": 1000, "workdir": "/tmp", "is_shared": True, "ion_carveout_gb": 8.0, "priority": 80},
+            {"board_ip": "10.103.43.130", "name": "j6h-43-130", "chip_key": "j6h", "nic_speed_mbps": 1000, "workdir": "/map/oe-skill-test", "is_shared": False, "ion_carveout_gb": 2.0, "priority": 52},
+            {"board_ip": "10.64.32.133", "name": "j6h-32-133", "chip_key": "j6h", "nic_speed_mbps": 1000, "workdir": "/map/oe-skill-test", "is_shared": False, "ion_carveout_gb": 2.0, "priority": 54},
+            {"board_ip": "10.103.43.129", "name": "j6h-43-129", "chip_key": "j6h", "nic_speed_mbps": 1000, "workdir": "/map/oe-skill-test", "is_shared": False, "ion_carveout_gb": 2.0, "priority": 56},
+            {"board_ip": "10.64.32.91", "name": "j6m-32-91", "chip_key": "j6m", "nic_speed_mbps": 1000, "workdir": "/map/oe-skill-test", "is_shared": False, "ion_carveout_gb": 1.62, "priority": 60},
+            {"board_ip": "10.64.32.86", "name": "j6m-32-86", "chip_key": "j6m", "nic_speed_mbps": 1000, "workdir": "/map/oe-skill-test", "is_shared": False, "ion_carveout_gb": 1.62, "priority": 65},
+            {"board_ip": "10.64.32.90", "name": "j6m-32-90", "chip_key": "j6m", "nic_speed_mbps": 1000, "workdir": "/map/oe-skill-test", "is_shared": False, "ion_carveout_gb": 1.62, "priority": 70},
+            {"board_ip": "10.103.122.120", "name": "s6p-122-120", "chip_key": "s6p", "nic_speed_mbps": 2500, "workdir": "/tmp", "is_shared": True, "ion_carveout_gb": 45.0, "priority": 80},
+        ]
+
+    profiles: List[BoardProfile] = []
+    safe_workdirs: Dict[str, Tuple[str, ...]] = {}
+    for b in sorted(raw_boards, key=lambda x: (int(x.get("priority") or 100), str(x.get("board_ip") or ""))):
+        ip = str(b.get("board_ip") or "").strip()
+        if not ip:
+            continue
+        chip = _norm_chip(str(b.get("chip_key") or "j6p"))
+        shared = bool(b.get("is_shared"))
+        nic = int(b.get("nic_speed_mbps") or 1000)
+        prio = int(b.get("priority") or 100)
+        ion_gb = float(b.get("ion_carveout_gb") or 0.0)
+        name = str(b.get("name") or "")
+        # Respect canonical board_lock safe root when specified (e.g. .237/.25/.120 -> /tmp, .101 -> /userdata/oe-skill-test)
+        base_wd = str(safe_roots.get(ip) or b.get("workdir") or "/tmp").rstrip("/") or "/tmp"
+        if chip in ("J6H", "J6M"):
+            remote_wd = base_wd
+        else:
+            remote_wd = f"{base_wd}/ako_bench" if not base_wd.endswith("/ako_bench") else base_wd
+        tier = 3 if (shared and chip == "J6P") else (2 if nic <= 100 else 1)
+        profiles.append(
+            BoardProfile(
+                ip=ip,
+                chip=chip,
+                nic_mbps=nic,
+                remote_workdir=remote_wd,
+                shared=shared,
+                priority_tier=tier,
+                name=name,
+                ion_gb=ion_gb,
+                priority=prio,
+            )
+        )
+        # Strict non-/map allowlist for boards forbidding /map writes (.237, .101, .25, .120)
+        if ip == "10.64.32.237":
+            safe_workdirs[ip] = ("/tmp/ako_bench", "/userdata/oe-skill-test/ako_bench")
+        elif ip == "10.68.6.101":
+            safe_workdirs[ip] = ("/userdata/oe-skill-test/ako_bench",)
+        elif base_wd == "/tmp" or shared:
+            safe_workdirs[ip] = ("/tmp/ako_bench",)
+        else:
+            safe_workdirs[ip] = (f"{base_wd}/ako_bench", "/tmp/ako_bench")
+    return profiles, safe_workdirs
+
 
 FATAL_HARDWARE_HANG_SIGNATURES = (
-    "557",
     "cmd_sync",
     "smmu",
     "bpu core hang",
     "device or resource busy",
     "d-state",
+)
+_FATAL_BPU_557_RE = re.compile(
+    r"(?:\bbpu\b[^.\n]{0,32}\b557\b|\bexception\s*(?:code\s*)?[:=#]?\s*557\b|\berror(?:\s+code)?\s*[:=#]?\s*557\b)",
+    re.IGNORECASE,
 )
 
 
@@ -95,9 +161,13 @@ def _norm_chip(chip: str) -> str:
     return "J6P"
 
 
+DEFAULT_BOARD_PROFILES, _BOARD_SAFE_WORKDIRS = _derive_board_profiles_from_chip_specs()
+
+
 def is_fatal_board_hang_error(error_msg: str) -> bool:
-    low = (error_msg or "").lower()
-    return any(sig in low for sig in FATAL_HARDWARE_HANG_SIGNATURES)
+    txt = error_msg or ""
+    low = txt.lower()
+    return bool(_FATAL_BPU_557_RE.search(txt)) or any(sig in low for sig in FATAL_HARDWARE_HANG_SIGNATURES)
 
 
 class BoardFabric:
@@ -309,10 +379,12 @@ E1_BORDERLINE_RESHUFFLE_HIGH = 0.9993
 E1_NEAR_MISS_FORENSICS_LOW = 0.9970
 CONSTRUCTIVE_DRIFT_COS_THRESHOLD = 0.20
 
-_BOARD_SAFE_WORKDIRS: Dict[str, Tuple[str, ...]] = {
-    "10.64.32.237": ("/tmp/ako_bench", "/userdata/oe-skill-test/ako_bench"),
-    "10.68.6.101": ("/userdata/oe-skill-test/ako_bench",),
-}
+def _lookup_free_mb(free_mb_by_mount: Mapping[str, float], path: str) -> float:
+    mount = "/" + path.strip("/").split("/", 1)[0]
+    raw = free_mb_by_mount.get(path)
+    if raw is None:
+        raw = free_mb_by_mount.get(mount)
+    return float(raw) if raw is not None else 0.0
 
 
 def resolve_safe_board_workdir_and_eval_plan(
@@ -324,30 +396,25 @@ def resolve_safe_board_workdir_and_eval_plan(
 ) -> Dict[str, Any]:
     """Select a safe board workdir + disk-safe sequential eval plan (upstream `.237` R3 fix).
 
-    Never writes `/map` on `10.64.32.237` or `10.68.6.101`; enforces sequential `base -> delete -> cand`
-    upload and content-hash input deduplication (`inputs_same_schema=True`) to cap peak board disk.
+    Never writes `/map` on `10.64.32.237`, `10.68.6.101`, `10.64.61.25`, or `10.103.122.120`;
+    enforces sequential `base -> delete -> cand` upload and content-hash input deduplication
+    (`inputs_same_schema=True`) to cap peak board disk.
     """
     candidates = _BOARD_SAFE_WORKDIRS.get(board_ip) or ("/map/oe-skill-test/ako_bench", "/tmp/ako_bench")
     min_needed_mb = max(BOARD_MIN_FREE_DISK_MB, 2.2 * float(hbm_size_mb))
     chosen: Optional[str] = None
     chosen_free_mb = 0.0
     for path in candidates:
-        mount = "/" + path.strip("/").split("/", 1)[0]
-        free_mb = float(free_mb_by_mount.get(path) or free_mb_by_mount.get(mount) or 0.0)
+        free_mb = _lookup_free_mb(free_mb_by_mount, path)
         if free_mb >= min_needed_mb:
             chosen = path
             chosen_free_mb = free_mb
             break
     if chosen is None:
         # Pick the highest-free whitelisted path and flag pre-cleanup required
-        best_p = max(
-            candidates,
-            key=lambda p: float(free_mb_by_mount.get(p) or free_mb_by_mount.get("/" + p.strip("/").split("/", 1)[0]) or 0.0),
-        )
+        best_p = max(candidates, key=lambda p: _lookup_free_mb(free_mb_by_mount, p))
         chosen = best_p
-        chosen_free_mb = float(
-            free_mb_by_mount.get(best_p) or free_mb_by_mount.get("/" + best_p.strip("/").split("/", 1)[0]) or 0.0
-        )
+        chosen_free_mb = _lookup_free_mb(free_mb_by_mount, best_p)
 
     return {
         "board_ip": board_ip,

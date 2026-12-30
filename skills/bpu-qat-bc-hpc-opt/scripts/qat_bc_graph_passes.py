@@ -72,6 +72,52 @@ class PortContract:
     shape: Tuple[int, ...]
 
 
+_BACKEND_OP_PREFIXES = ("hbdk.", "b25.", "b30", "hbtl.")
+
+
+def _iter_all_ops_recursive(root_op: Any):
+    """Yield every MLIR operation across all nested regions and blocks (no truncation)."""
+    stack = [root_op]
+    while stack:
+        cur = stack.pop()
+        for reg in getattr(cur, "regions", ()) or ():
+            for blk in getattr(reg, "blocks", ()) or ():
+                for child in getattr(blk, "operations", ()) or ():
+                    yield child
+                    if getattr(child, "regions", None):
+                        stack.append(child)
+
+
+def assert_pre_convert_qat_bc(module: Any) -> None:
+    """Reject post-convert or hybrid backend `.bc` IR (`hbdk.*`, `b25.*`, `b30*`, `hbtl.*`) across all functions & regions."""
+    backend_ops: List[str] = []
+    funcs = list(getattr(module, "functions", ()) or ())
+    if funcs:
+        for fn in funcs:
+            fn_op = getattr(fn, "op", fn)
+            for op in _iter_all_ops_recursive(fn_op):
+                nm = str(getattr(op, "name", "") or "")
+                if nm.startswith(_BACKEND_OP_PREFIXES):
+                    backend_ops.append(nm)
+                    if len(backend_ops) >= 4:
+                        break
+            if len(backend_ops) >= 4:
+                break
+    else:
+        top_op = getattr(getattr(module, "module", module), "operation", module)
+        for op in _iter_all_ops_recursive(top_op):
+            nm = str(getattr(op, "name", "") or "")
+            if nm.startswith(_BACKEND_OP_PREFIXES):
+                backend_ops.append(nm)
+                if len(backend_ops) >= 4:
+                    break
+    if backend_ops:
+        raise ValueError(
+            f"Refusing post-convert/hybrid backend BC (found {backend_ops[:4]}); "
+            "bpu-qat-bc-hpc-opt strictly transforms pre-convert QAT HBIR (.bc) only."
+        )
+
+
 def _parse_mod_from_loc(op: Operation) -> str:
     import re
 
@@ -1141,6 +1187,7 @@ def fuse_sibling_1x1_convs_and_linears(
       - Greedily chunks large sibling sets to `max_total_out_channels` / `max_linear_out_channels`
         instead of dropping the whole bucket.
     """
+    assert_pre_convert_qat_bc(module)
     fn = module.functions[0]
     block = fn.op.regions[0].blocks[0]
     ops = list(block.operations)
@@ -1341,6 +1388,7 @@ def eliminate_redundant_transposes_and_fq(module) -> Dict[str, int]:
     """Bypass inverse `hbir.transpose` pairs, duplicate `qnt.const_fake_quant` ops,
     and no-op `hbir.reshape` ops without calling `op.erase()` on live overlay ops.
     """
+    assert_pre_convert_qat_bc(module)
     block = module.functions[0].op.regions[0].blocks[0]
     bypassed_transposes = 0
     bypassed_fqs = 0
@@ -1386,6 +1434,72 @@ def eliminate_redundant_transposes_and_fq(module) -> Dict[str, int]:
     }
 
 
+_ALLOWED_HBTL_CAST_SIGNATURES = frozenset({
+    "cast",
+    "cast_type",
+    "hbir::cast",
+    "hbir::cast_type",
+    "native::cast",
+    "native::cast_type",
+    "hbdk::cast",
+    "hbdk::cast_type",
+    "quant::cast",
+    "quant::cast_type",
+    "tensor::cast",
+})
+
+
+def _is_strict_hbtl_cast_call(call_op: Any) -> bool:
+    """Strict allowlist check for `hbtl.call` pure dtype-cast ops (never bare `'to'` substring — F-02)."""
+    attr_map: Dict[str, str] = {}
+    for na in getattr(call_op, "attributes", ()) or ():
+        name = str(getattr(na, "name", "") or "").strip()
+        raw_val = str(getattr(na, "attr", "") or "").strip()
+        cleaned = raw_val.strip().strip('"').strip("'").lstrip("@").strip()
+        if '"' in raw_val:
+            parts = raw_val.split('"')
+            if len(parts) >= 2:
+                cleaned = parts[1].strip().lstrip("@")
+        attr_map[name.lower()] = cleaned.lower()
+
+    for key in ("signature", "op_name", "opname", "callee", "kernel", "name", "func"):
+        val = attr_map.get(key)
+        if not val:
+            continue
+        base = val.split("(")[0].split("<")[0].strip()
+        if base in _ALLOWED_HBTL_CAST_SIGNATURES:
+            return True
+        if "::" in base and base.split("::")[-1] in ("cast", "cast_type"):
+            return True
+    return False
+
+
+def _create_vpu_cast_like(
+    template: Any,
+    template_attrs: Dict[str, Any],
+    operand: Any,
+    out_ty: Any,
+    loc: Any,
+    insert_before: Any,
+) -> Any:
+    """Instantiate a `b30vpu.unary_eltwise` CAST_TYPE op preserving template region structure (F-02)."""
+    tmpl_regions = list(getattr(template, "regions", ()) or ())
+    n_regions = len(tmpl_regions)
+    for reg in tmpl_regions:
+        if list(getattr(reg, "blocks", ()) or ()):
+            raise ValueError(
+                "Template b30vpu.unary_eltwise has a non-empty region; refusing unsafe post-convert cast synthesis."
+            )
+    with loc, InsertionPoint(insert_before):
+        return Operation.create(
+            "b30vpu.unary_eltwise",
+            results=[out_ty],
+            operands=[operand],
+            attributes=dict(template_attrs),
+            regions=n_regions,
+        )
+
+
 # ---------------------------------------------------------------------------
 # 6. Pass G3 (E0 Bit-Exact): Replace Converted CPU `hbtl.call` Casts with VPU
 # ---------------------------------------------------------------------------
@@ -1410,10 +1524,6 @@ def eliminate_converted_hbtl_casts(conv_m) -> Dict[str, int]:
     replaced_chains = 0
     replaced_single = 0
 
-    def _is_hbtl_cast_call(call_op: Operation) -> bool:
-        attrs_s = " ".join(str(na.attr) for na in call_op.attributes).lower()
-        return "cast" in attrs_s or "to" in attrs_s
-
     with conv_m.module.context:
         # First fold 2-hop CPU cast chains (e.g. si16 -> si64 -> f32)
         while True:
@@ -1421,7 +1531,7 @@ def eliminate_converted_hbtl_casts(conv_m) -> Dict[str, int]:
             for op in list(body.operations):
                 if str(op.name) != "hbtl.call" or len(op.operands) != 1 or len(op.results) != 1:
                     continue
-                if not _is_hbtl_cast_call(op):
+                if not _is_strict_hbtl_cast_call(op):
                     continue
                 in_ty = op.operands[0].type
                 mid_ty = op.results[0].type
@@ -1435,22 +1545,17 @@ def eliminate_converted_hbtl_casts(conv_m) -> Dict[str, int]:
                 op2 = uses[0]
                 if len(op2.operands) != 1 or len(op2.results) != 1:
                     continue
-                if not _is_hbtl_cast_call(op2):
+                if not _is_strict_hbtl_cast_call(op2):
                     continue
                 out_ty = op2.results[0].type
                 if not isinstance(out_ty, RankedTensorType) or list(out_ty.shape) != list(in_ty.shape):
                     continue
                 src_el = str(in_ty.element_type)
                 dst_el = str(out_ty.element_type)
-                if src_el in supported_scalars and dst_el in supported_scalars:
-                    with op2.location, InsertionPoint(op2):
-                        vpu_cast = Operation.create(
-                            "b30vpu.unary_eltwise",
-                            results=[out_ty],
-                            operands=[op.operands[0]],
-                            attributes=dict(template_attrs),
-                            regions=1,
-                        )
+                if src_el in supported_scalars and dst_el in supported_scalars and src_el != dst_el:
+                    vpu_cast = _create_vpu_cast_like(
+                        template, template_attrs, op.operands[0], out_ty, op2.location, op2
+                    )
                     for u in list(op2.results[0].uses):
                         u.owner.operands[u.operand_number] = vpu_cast.results[0]
                     op2.erase()
@@ -1467,8 +1572,7 @@ def eliminate_converted_hbtl_casts(conv_m) -> Dict[str, int]:
             for op in list(body.operations):
                 if str(op.name) != "hbtl.call" or len(op.operands) != 1 or len(op.results) != 1:
                     continue
-                attrs_s = " ".join(str(na.attr) for na in op.attributes).lower()
-                if "cast" not in attrs_s and "to" not in attrs_s:
+                if not _is_strict_hbtl_cast_call(op):
                     continue
                 in_ty = op.operands[0].type
                 out_ty = op.results[0].type
@@ -1479,14 +1583,9 @@ def eliminate_converted_hbtl_casts(conv_m) -> Dict[str, int]:
                 src_el = str(in_ty.element_type)
                 dst_el = str(out_ty.element_type)
                 if src_el in supported_scalars and dst_el in supported_scalars and src_el != dst_el:
-                    with op.location, InsertionPoint(op):
-                        vpu_cast = Operation.create(
-                            "b30vpu.unary_eltwise",
-                            results=[out_ty],
-                            operands=[op.operands[0]],
-                            attributes=dict(template_attrs),
-                            regions=1,
-                        )
+                    vpu_cast = _create_vpu_cast_like(
+                        template, template_attrs, op.operands[0], out_ty, op.location, op
+                    )
                     for u in list(op.results[0].uses):
                         u.owner.operands[u.operand_number] = vpu_cast.results[0]
                     op.erase()
@@ -1518,6 +1617,7 @@ def commute_resize2d_and_1x1_conv(module, max_sites: Optional[int] = None) -> Di
       rounding order changes slightly (`cos >= 0.9999`), so this pass is gated behind
       explicit `--allow-e1`.
     """
+    assert_pre_convert_qat_bc(module)
     fn = module.functions[0]
     block = fn.op.regions[0].blocks[0]
     ops = list(block.operations)

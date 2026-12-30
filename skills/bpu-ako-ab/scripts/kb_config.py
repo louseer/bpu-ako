@@ -28,6 +28,7 @@ import os
 import shlex
 import shutil
 import subprocess
+import tarfile
 import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -153,6 +154,43 @@ def _is_large_sidecar(rel_path: str) -> bool:
     return base.startswith("kb_portal_r") and base.endswith(".html")
 
 
+def _safe_extract_tar_gz(archive_path: str, stage_dir: str) -> None:
+    """Safely extract a `.tar.gz` archive into `stage_dir`, blocking symlinks, hardlinks, and traversal."""
+    stage_real = os.path.realpath(stage_dir)
+    with tarfile.open(archive_path, mode="r:gz") as tf:
+        for member in tf.getmembers():
+            name = member.name
+            if not name or name in (".", "./"):
+                continue
+            if os.path.isabs(name) or "\x00" in name:
+                raise RuntimeError(f"Unsafe tar member absolute/NUL path rejected: {name!r}")
+            parts = name.replace("\\", "/").split("/")
+            if ".." in parts:
+                raise RuntimeError(f"Unsafe tar member path traversal rejected: {name!r}")
+            if member.issym() or member.islnk() or member.isdev() or member.isfifo():
+                raise RuntimeError(f"Unsafe tar member non-regular entry rejected: {name!r}")
+            if not (member.isdir() or member.isfile()):
+                raise RuntimeError(f"Unsupported tar member type rejected: {name!r}")
+            target_path = os.path.join(stage_real, name)
+            target_real = os.path.realpath(target_path)
+            if os.path.commonpath([stage_real, target_real]) != stage_real:
+                raise RuntimeError(f"Tar member escapes stage dir: {name!r}")
+            if member.isdir():
+                os.makedirs(target_real, exist_ok=True)
+            else:
+                os.makedirs(os.path.dirname(target_real), exist_ok=True)
+                src_fh = tf.extractfile(member)
+                if src_fh is None:
+                    continue
+                with src_fh, open(target_real, "wb") as dst_fh:
+                    shutil.copyfileobj(src_fh, dst_fh)
+                if member.mode:
+                    try:
+                        os.chmod(target_real, member.mode & 0o777)
+                    except OSError:
+                        pass
+
+
 def sync_local_mirror(
     src_dir: str,
     dst_dir: str,
@@ -164,6 +202,7 @@ def sync_local_mirror(
 
     By default skips large binary sidecars (`.bc` / `.hbm`) so mirrors stay lightweight (<1 MB)
     while copying `index.json`, `*.yaml`, `*.sh`, and all `assets/` text/config/runtime files.
+    Rejects symlinks and path escapes on both source and destination.
     """
     src_abs = _abs(src_dir)
     dst_abs = _abs(dst_dir)
@@ -173,24 +212,37 @@ def sync_local_mirror(
         raise FileNotFoundError(f"Source KB directory does not exist: {src_abs}")
 
     os.makedirs(dst_abs, exist_ok=True)
+    src_real = os.path.realpath(src_abs)
+    dst_real = os.path.realpath(dst_abs)
     copied = 0
     skipped_same = 0
     skipped_heavy = 0
     src_rels = set()
 
-    for dirpath, dirnames, filenames in os.walk(src_abs):
-        dirnames[:] = sorted(d for d in dirnames if d != "__pycache__")
+    for dirpath, dirnames, filenames in os.walk(src_abs, followlinks=False):
+        dirnames[:] = sorted(
+            d for d in dirnames if d != "__pycache__" and not os.path.islink(os.path.join(dirpath, d))
+        )
         for fn in sorted(filenames):
-            if fn.endswith(".pyc") or fn == ".DS_Store" or ".tmp." in fn:
+            if fn.endswith(".pyc") or fn == ".DS_Store" or fn.startswith("._") or ".tmp." in fn:
                 continue
             full_src = os.path.join(dirpath, fn)
+            if os.path.islink(full_src):
+                continue
+            if os.path.commonpath([src_real, os.path.realpath(full_src)]) != src_real:
+                continue
             rel = os.path.relpath(full_src, src_abs).replace(os.sep, "/")
             if not include_heavy_sidecars and _is_large_sidecar(rel):
                 skipped_heavy += 1
                 continue
             src_rels.add(rel)
             full_dst = os.path.join(dst_abs, rel)
-            os.makedirs(os.path.dirname(full_dst), exist_ok=True)
+            if os.path.islink(full_dst):
+                raise RuntimeError(f"Refusing to write through destination symlink: {full_dst}")
+            parent_dst = os.path.dirname(full_dst)
+            os.makedirs(parent_dst, exist_ok=True)
+            if os.path.commonpath([dst_real, os.path.realpath(parent_dst)]) != dst_real:
+                raise RuntimeError(f"Destination path escapes mirror root: {full_dst}")
             if os.path.isfile(full_dst) and sha256_file(full_dst) == sha256_file(full_src):
                 skipped_same += 1
                 continue
@@ -199,10 +251,14 @@ def sync_local_mirror(
 
     deleted = 0
     if delete_stale:
-        for dirpath, dirnames, filenames in os.walk(dst_abs):
-            dirnames[:] = sorted(d for d in dirnames if d != "__pycache__")
+        for dirpath, dirnames, filenames in os.walk(dst_abs, followlinks=False):
+            dirnames[:] = sorted(
+                d for d in dirnames if d != "__pycache__" and not os.path.islink(os.path.join(dirpath, d))
+            )
             for fn in sorted(filenames):
                 full_dst = os.path.join(dirpath, fn)
+                if os.path.islink(full_dst):
+                    continue
                 rel = os.path.relpath(full_dst, dst_abs).replace(os.sep, "/")
                 if rel not in src_rels:
                     if not include_heavy_sidecars and _is_large_sidecar(rel):
@@ -236,10 +292,13 @@ def sync_via_ssh_tar(
 ) -> Dict[str, Any]:
     """Synchronize KB between a local endpoint (e.g. Mac) and remote OE-bucket host via `tar | ssh` (no rsync required)."""
     local_abs = _abs(local_dir)
+    if not remote_host or remote_host.startswith("-"):
+        raise ValueError(f"Invalid SSH remote_host: {remote_host!r}")
     excludes: List[str] = [
         "--exclude=__pycache__",
         "--exclude=*.pyc",
         "--exclude=.DS_Store",
+        "--exclude=._*",
         "--exclude=*.tmp.*",
     ]
     if not include_heavy_sidecars:
@@ -250,7 +309,7 @@ def sync_via_ssh_tar(
         rsync_bin = shutil.which("rsync")
         if rsync_bin:
             proc_rs = subprocess.run(
-                [rsync_bin, "-az", "--delete", *excludes, f"{remote_host}:{remote_dir.rstrip('/')}/", f"{local_abs.rstrip('/')}/"],
+                [rsync_bin, "-az", "--delete", "--no-links", *excludes, "--", f"{remote_host}:{remote_dir.rstrip('/')}/", f"{local_abs.rstrip('/')}/"],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 check=False,
@@ -271,7 +330,7 @@ def sync_via_ssh_tar(
             archive_p = os.path.join(stage, "_pull_bundle.tar.gz")
             with open(archive_p, "wb") as out_fh:
                 proc_ssh = subprocess.run(
-                    ["ssh", "-n", "-o", "ControlPath=none", remote_host, remote_cmd],
+                    ["ssh", "-n", "-o", "ControlPath=none", "--", remote_host, remote_cmd],
                     stdout=out_fh,
                     stderr=subprocess.PIPE,
                     check=False,
@@ -281,21 +340,13 @@ def sync_via_ssh_tar(
                     f"SSH pull failed (ssh_rc={proc_ssh.returncode}): "
                     f"{proc_ssh.stderr.decode(errors='replace').strip()}"
                 )
-            proc_tar = subprocess.run(
-                ["tar", "-C", stage, "-xzf", archive_p],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                check=False,
-            )
             try:
-                os.unlink(archive_p)
-            except OSError:
-                pass
-            if proc_tar.returncode != 0:
-                raise RuntimeError(
-                    f"SSH pull tar extract failed (tar_rc={proc_tar.returncode}): "
-                    f"{proc_tar.stderr.decode(errors='replace').strip()}"
-                )
+                _safe_extract_tar_gz(archive_p, stage)
+            finally:
+                try:
+                    os.unlink(archive_p)
+                except OSError:
+                    pass
             res = sync_local_mirror(stage, local_abs, include_heavy_sidecars=include_heavy_sidecars, delete_stale=True)
             res["mode"] = "ssh_pull"
             res["remote_host"] = remote_host
@@ -305,35 +356,101 @@ def sync_via_ssh_tar(
     if direction == "push":
         if not os.path.isdir(local_abs):
             raise FileNotFoundError(f"Local KB directory does not exist: {local_abs}")
-        # CAS/flock-safe push: extract to an isolated staging directory first, then merge
-        # `index.json` entries under a host advisory lock so concurrent writers are never lost.
+        # CAS/flock-safe push: safely extract tarball via Python `tarfile` (rejecting symlinks/traversal),
+        # merge `index.json` entries under a 0o600 user-scoped advisory lock preserving remote metadata
+        # and supersede status, and clean up stage/lock in `finally`.
         remote_py = (
-            "import fcntl, json, os, shutil, sys, tempfile; "
-            "rdir = sys.argv[1]; os.makedirs(rdir, exist_ok=True); "
-            "stage = tempfile.mkdtemp(prefix='ako_kb_push_stage_'); "
-            "import subprocess; subprocess.run(['tar', '-C', stage, '-xzf', '-'], check=True); "
-            "lk_fd = os.open('/tmp/.ako_kb_cas_merge.lock', os.O_CREAT | os.O_RDWR, 0o666); "
-            "fcntl.flock(lk_fd, fcntl.LOCK_EX); "
-            "s_idx = os.path.join(stage, 'index.json'); r_idx = os.path.join(rdir, 'index.json'); "
-            "r_doc = json.load(open(r_idx)) if os.path.isfile(r_idx) else {'recipes': []}; "
-            "s_doc = json.load(open(s_idx)) if os.path.isfile(s_idx) else {'recipes': []}; "
-            "by_k = {(e.get('model_id'), e.get('tier')): e for e in (r_doc.get('recipes') or [])}; "
-            "by_k.update({(e.get('model_id'), e.get('tier')): e for e in (s_doc.get('recipes') or [])}); "
-            "s_doc['recipes'] = list(by_k.values()); s_doc['total_recipes'] = len(s_doc['recipes']); "
-            "open(s_idx, 'w').write(json.dumps(s_doc, indent=2, ensure_ascii=False)); "
-            "[os.makedirs(os.path.dirname(os.path.join(rdir, os.path.relpath(os.path.join(dp, f), stage))), exist_ok=True) or "
-            "shutil.copyfile(os.path.join(dp, f), os.path.join(rdir, os.path.relpath(os.path.join(dp, f), stage))) "
-            "for dp, _, fs in os.walk(stage) for f in fs]; "
-            "shutil.rmtree(stage, ignore_errors=True); fcntl.flock(lk_fd, fcntl.LOCK_UN); os.close(lk_fd)"
+            "import fcntl, io, json, os, shutil, sys, tarfile, tempfile\n"
+            "rdir = os.path.abspath(os.path.expanduser(sys.argv[1]))\n"
+            "os.makedirs(rdir, exist_ok=True)\n"
+            "rdir_real = os.path.realpath(rdir)\n"
+            "stage = tempfile.mkdtemp(prefix='ako_kb_push_stage_')\n"
+            "lk_dir = os.path.join(tempfile.gettempdir(), f'ako_kb_lock_{os.getuid()}')\n"
+            "os.makedirs(lk_dir, mode=0o700, exist_ok=True)\n"
+            "lk_fd = None\n"
+            "try:\n"
+            "    raw = sys.stdin.buffer.read()\n"
+            "    stage_real = os.path.realpath(stage)\n"
+            "    with tarfile.open(fileobj=io.BytesIO(raw), mode='r:gz') as tf:\n"
+            "        for m in tf.getmembers():\n"
+            "            nm = m.name\n"
+            "            if not nm or nm in ('.', './'): continue\n"
+            "            if os.path.isabs(nm) or '\\x00' in nm or '..' in nm.replace('\\\\', '/').split('/'):\n"
+            "                raise RuntimeError(f'unsafe tar path: {nm}')\n"
+            "            if m.issym() or m.islnk() or m.isdev() or m.isfifo() or not (m.isdir() or m.isfile()):\n"
+            "                raise RuntimeError(f'unsafe tar member type: {nm}')\n"
+            "            tp = os.path.realpath(os.path.join(stage_real, nm))\n"
+            "            if os.path.commonpath([stage_real, tp]) != stage_real:\n"
+            "                raise RuntimeError(f'tar escape: {nm}')\n"
+            "            if m.isdir(): os.makedirs(tp, exist_ok=True)\n"
+            "            else:\n"
+            "                os.makedirs(os.path.dirname(tp), exist_ok=True)\n"
+            "                sf = tf.extractfile(m)\n"
+            "                if sf is not None:\n"
+            "                    with sf, open(tp, 'wb') as df: shutil.copyfileobj(sf, df)\n"
+            "    lk_fd = os.open(os.path.join(lk_dir, 'cas_merge.lock'), os.O_CREAT | os.O_RDWR, 0o600)\n"
+            "    fcntl.flock(lk_fd, fcntl.LOCK_EX)\n"
+            "    s_idx = os.path.join(stage, 'index.json')\n"
+            "    r_idx = os.path.join(rdir, 'index.json')\n"
+            "    r_doc = {}\n"
+            "    if os.path.isfile(r_idx):\n"
+            "        with open(r_idx, encoding='utf-8') as fh: r_doc = json.load(fh)\n"
+            "    s_doc = {}\n"
+            "    if os.path.isfile(s_idx):\n"
+            "        with open(s_idx, encoding='utf-8') as fh: s_doc = json.load(fh)\n"
+            "    merged_doc = dict(r_doc)\n"
+            "    for k, v in s_doc.items():\n"
+            "        if k != 'recipes': merged_doc[k] = v\n"
+            "    by_k = {}\n"
+            "    for e in (r_doc.get('recipes') or []):\n"
+            "        if isinstance(e, dict): by_k[(e.get('model_id'), e.get('tier'))] = e\n"
+            "    for e in (s_doc.get('recipes') or []):\n"
+            "        if not isinstance(e, dict): continue\n"
+            "        k = (e.get('model_id'), e.get('tier'))\n"
+            "        prev = by_k.get(k)\n"
+            "        if prev and prev.get('status') in ('superseded', 'deprecated', 'archived') and e.get('status', 'active') == 'active' and prev.get('exported_at_utc', '') > e.get('exported_at_utc', ''):\n"
+            "            continue\n"
+            "        by_k[k] = e\n"
+            "    merged_doc['recipes'] = sorted(by_k.values(), key=lambda x: (str(x.get('model_id') or ''), str(x.get('tier') or '')))\n"
+            "    merged_doc['total_recipes'] = len(merged_doc['recipes'])\n"
+            "    for dp, dns, fs in os.walk(stage, followlinks=False):\n"
+            "        dns[:] = [d for d in dns if not os.path.islink(os.path.join(dp, d))]\n"
+            "        for f in fs:\n"
+            "            sp = os.path.join(dp, f)\n"
+            "            rel = os.path.relpath(sp, stage)\n"
+            "            if rel == 'index.json' or os.path.islink(sp): continue\n"
+            "            dst = os.path.join(rdir, rel)\n"
+            "            if os.path.islink(dst): raise RuntimeError(f'refuse symlink write: {dst}')\n"
+            "            os.makedirs(os.path.dirname(dst), exist_ok=True)\n"
+            "            if os.path.commonpath([rdir_real, os.path.realpath(os.path.dirname(dst))]) != rdir_real:\n"
+            "                raise RuntimeError(f'dst escape: {dst}')\n"
+            "            shutil.copyfile(sp, dst)\n"
+            "    idx_txt = json.dumps(merged_doc, indent=2, ensure_ascii=False)\n"
+            "    if rdir.startswith('/horizon-bucket/'):\n"
+            "        with open(r_idx, 'w', encoding='utf-8') as fh: fh.write(idx_txt)\n"
+            "    else:\n"
+            "        tmp_idx = f'{r_idx}.tmp.{os.getpid()}'\n"
+            "        try:\n"
+            "            with open(tmp_idx, 'w', encoding='utf-8') as fh:\n"
+            "                fh.write(idx_txt); fh.flush(); os.fsync(fh.fileno())\n"
+            "            os.replace(tmp_idx, r_idx)\n"
+            "        except Exception:\n"
+            "            if os.path.exists(tmp_idx): os.unlink(tmp_idx)\n"
+            "            raise\n"
+            "finally:\n"
+            "    shutil.rmtree(stage, ignore_errors=True)\n"
+            "    if lk_fd is not None:\n"
+            "        try: fcntl.flock(lk_fd, fcntl.LOCK_UN)\n"
+            "        finally: os.close(lk_fd)\n"
         )
-        remote_cmd = f"python3 -c {json.dumps(remote_py)} {json.dumps(remote_dir)}"
+        remote_cmd = f"python3 -c {shlex.quote(remote_py)} {shlex.quote(remote_dir)}"
         p_tar = subprocess.Popen(
             ["tar", "-C", local_abs, *excludes, "-czf", "-", "."],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
         p_ssh = subprocess.Popen(
-            ["ssh", remote_host, remote_cmd],
+            ["ssh", "--", remote_host, remote_cmd],
             stdin=p_tar.stdout,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

@@ -245,11 +245,11 @@ def parse_hwperf_log_calibrated(
                 t0 = r24
                 prev_raw24 = r24
             backward = (prev_raw24 - r24) & 0xFFFFFF
-            # Minor async writeback jitter is a few ticks (<= 65536 ticks); any larger wrap where
-            # r24 < prev_raw24 is a genuine forward 24-bit counter rollover.
-            is_minor_jitter = 0 < backward <= 65536
+            # Async writeback jitter is bounded (<= 262144 ticks, ~145-175 us), while sparse traces
+            # can legitimately leap > 2^23 ticks forward (e.g. a 6 ms idle gap @ 1.8 GHz = 10.8M ticks).
+            is_minor_jitter = 0 < backward <= (1 << 18)
             if is_minor_jitter:
-                if r24 > prev_raw24:
+                if r24 > prev_raw24 and epoch > 0:
                     t_abs = (epoch - 1) * (1 << 24) + r24
                 else:
                     t_abs = epoch * (1 << 24) + r24
@@ -258,7 +258,7 @@ def parse_hwperf_log_calibrated(
                     epoch += 1
                 t_abs = epoch * (1 << 24) + r24
                 prev_raw24 = r24
-            rel_ticks = t_abs - t0
+            rel_ticks = max(0, t_abs - t0)
             if rel_ticks > max_ticks:
                 max_ticks = rel_ticks
             if ev.endswith("Start"):
@@ -266,7 +266,8 @@ def parse_hwperf_log_calibrated(
             elif ev.endswith("End"):
                 u = ev[:-3]
                 if u in raw_intervals:
-                    raw_intervals[u].append((open_start.pop(u, rel_ticks), rel_ticks))
+                    s_tick = open_start.pop(u, rel_ticks)
+                    raw_intervals[u].append((s_tick, max(s_tick, rel_ticks)))
 
     ticks_per_us = default_ticks_per_us
     if target_latency_us and target_latency_us > 0 and max_ticks > 0:

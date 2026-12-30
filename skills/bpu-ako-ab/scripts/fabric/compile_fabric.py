@@ -23,6 +23,7 @@ import hashlib
 import json
 import math
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -32,6 +33,7 @@ _SCRIPTS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
+import ako_contracts as _ac  # noqa: E402
 from fabric.state_store import DualModeStateStore, exclusive_file_lock  # noqa: E402
 from substrate.agentic_hbdk_bridge import enforce_locked_compile_contract  # noqa: E402
 
@@ -216,12 +218,15 @@ def plan_aidi_dual_queue_wave(
         est_36c_eff = (float(job.est_36c_p90_min) * env_mult) if job.est_36c_p90_min is not None else None
         walltime_promoted = bool(est_36c_eff is not None and est_36c_eff > wall_promote_floor)
 
+        capacity_overflow = False
         if walltime_promoted:
             tier_cpu = AIDI_GIANT_TIER_CORES  # canonical Tier-3 = 110C
             q_type = "elastic"                # avoid `project` 360m hard kill -> elastic (480m cap)
             cores = min(tier_cpu, AIDI_ELASTIC_MAX_WORKER_CORES)  # elastic max_cpu_per_worker=96
             clamped_by_cap = cores < tier_cpu
             mem_gb = AIDI_DEFAULT_MEM_PER_96C_GB if cores == 96 else AIDI_DEFAULT_MEM_PER_110C_GB
+            if rem_elastic < cores:
+                capacity_overflow = True
             rem_elastic = max(0, rem_elastic - cores)
         else:
             use_55 = bool(job.heavy_graph and heavy_used < max_heavy)
@@ -239,6 +244,7 @@ def plan_aidi_dual_queue_wave(
                 q_type = "project"
                 rem_project -= cores
             else:
+                capacity_overflow = True
                 q_type = "elastic" if idx % 2 == 0 else "project"
 
         assert (mem_gb / float(cores)) <= AIDI_CPU_MEM_RATIO_MAX
@@ -249,6 +255,7 @@ def plan_aidi_dual_queue_wave(
             "tier_cpu": tier_cpu,
             "cpu_cores": cores,
             "clamped_by_queue_cap": clamped_by_cap,
+            "capacity_overflow": capacity_overflow,
             "compile_jobs": max(1, cores - 4),
             "memory_gb": mem_gb,
             "stack_ulimit_kb": DEFAULT_STACK_ULIMIT_KB,
@@ -380,18 +387,60 @@ class CompileFabric:
             return [results_by_id[s.job_id] for s in specs]
 
         aidi_plan_map: Dict[str, Dict[str, Any]] = {}
-        if self.mode == "aidi":
-            with exclusive_file_lock(self.quota_lock_path):
+        dispatch_specs: List[CompileJobSpec] = []
+        with exclusive_file_lock(self.quota_lock_path):
+            existing_ledger = self.store.list_namespace("compile_ledger")
+            active_elastic_used = 0
+            active_project_used = 0
+            for rec in existing_ledger.values():
+                if rec.get("status") == "SUBMITTED":
+                    c_used = int(rec.get("cpu_cores") or 0)
+                    if rec.get("queue_pool") == "elastic":
+                        active_elastic_used += c_used
+                    elif rec.get("queue_pool") == "project":
+                        active_project_used += c_used
+
+            for sp in valid_specs:
+                prev = existing_ledger.get(sp.job_id)
+                if prev and prev.get("status") == "OK":
+                    hbm_p = str(prev.get("hbm_path") or "")
+                    if not hbm_p or os.path.isfile(hbm_p):
+                        results_by_id[sp.job_id] = CompileJobResult(
+                            job_id=sp.job_id,
+                            executor=str(prev.get("executor") or self.mode),
+                            ok=True,
+                            hbm_path=hbm_p,
+                            hbm_sha256=str(prev.get("hbm_sha256") or ""),
+                            compile_sec=float(prev.get("compile_sec") or 0.0),
+                            queue_name=str(prev.get("queue_name") or ""),
+                            allocated_cores=int(prev.get("cpu_cores") or 0),
+                        )
+                        continue
+                if prev and prev.get("status") == "SUBMITTED":
+                    results_by_id[sp.job_id] = CompileJobResult(
+                        job_id=sp.job_id,
+                        executor=self.mode,
+                        ok=False,
+                        queue_name=str(prev.get("queue_pool") or self.mode),
+                        allocated_cores=int(prev.get("cpu_cores") or 0),
+                        error_msg="duplicate_job_already_submitted_in_ledger",
+                    )
+                    continue
+                dispatch_specs.append(sp)
+
+            if self.mode == "aidi" and dispatch_specs:
+                eff_elastic = max(0, int(elastic_free_cores) - active_elastic_used)
+                eff_project = max(0, int(project_free_cores) - active_project_used)
                 packed = plan_aidi_dual_queue_wave(
-                    valid_specs,
-                    elastic_free_cores=elastic_free_cores,
-                    project_free_cores=project_free_cores,
+                    dispatch_specs,
+                    elastic_free_cores=eff_elastic,
+                    project_free_cores=eff_project,
                 )
                 for p in packed:
                     aidi_plan_map[str(p["job_id"])] = p
                     self.store.put("compile_ledger", str(p["job_id"]), {"status": "SUBMITTED", **p})
 
-        for sp in valid_specs:
+        for sp in dispatch_specs:
             plan_meta = aidi_plan_map.get(sp.job_id) or {
                 "queue_pool": self.mode,
                 "cpu_cores": 16 if self.mode == "local" else 32,
@@ -408,6 +457,9 @@ class CompileFabric:
                     "status": "OK" if res.ok else "FAILED",
                     "executor": res.executor,
                     "queue_name": res.queue_name,
+                    "queue_pool": plan_meta.get("queue_pool", self.mode),
+                    "cpu_cores": res.allocated_cores or int(plan_meta.get("cpu_cores") or 0),
+                    "hbm_path": res.hbm_path,
                     "hbm_sha256": res.hbm_sha256,
                     "compile_sec": res.compile_sec,
                     "error_msg": res.error_msg,
@@ -419,6 +471,38 @@ class CompileFabric:
             cleanup_aidi_temp_archives()
 
         return [results_by_id[s.job_id] for s in specs]
+
+    @staticmethod
+    def _build_lsf_shell_cmd(spec: CompileJobSpec, plan_meta: Mapping[str, Any], hbm_out: str) -> str:
+        """Build safely quoted LSF compile command forwarding validated `explicit_env` and `compile_opts`."""
+        opts = dict(spec.compile_opts or {})
+        raw_env = opts.get("explicit_env") or opts.get("envs") or {}
+        env_exports: List[str] = [f"export OMP_STACKSIZE={shlex.quote(DEFAULT_OMP_STACKSIZE)}"]
+        if isinstance(raw_env, Mapping):
+            clean_env, _ = _ac.strip_hard_forbidden_envs(raw_env, allow_forbidden_env=False)
+            for ek, ev in sorted(clean_env.items()):
+                if _ac.is_valid_env_key_identifier(ek):
+                    env_exports.append(f"export {ek}={shlex.quote(str(ev))}")
+        cc_args: List[str] = [
+            "hbdk-cc",
+            shlex.quote(spec.input_path),
+            "-m",
+            shlex.quote(spec.march),
+            "-o",
+            shlex.quote(hbm_out),
+        ]
+        if opts.get("opt") is not None:
+            cc_args.append(f"-O{int(opts['opt'])}")
+        if opts.get("jobs") is not None or plan_meta.get("compile_jobs"):
+            cc_args.extend(["-j", str(int(opts.get("jobs") or plan_meta.get("compile_jobs") or 16))])
+        if opts.get("balance") is not None:
+            cc_args.extend(["--balance", str(int(opts["balance"]))])
+        if opts.get("max_layer_group_size") is not None:
+            cc_args.extend(["--max-layer-group-size", str(int(opts["max_layer_group_size"]))])
+        if opts.get("max_l2m_size") is not None:
+            cc_args.extend(["--max-l2m-size", str(int(opts["max_l2m_size"]))])
+        prefix = " && ".join([f"ulimit -s {int(DEFAULT_STACK_ULIMIT_KB)}", *env_exports])
+        return f"{prefix} && timeout {int(spec.timeout_sec)} {' '.join(cc_args)}"
 
     def _execute_builtin(
         self,
@@ -433,17 +517,34 @@ class CompileFabric:
 
         if self.mode == "lsf":
             hbm_out = os.path.join(spec.out_dir, "model.hbm")
+            shell_cmd = self._build_lsf_shell_cmd(spec, plan_meta, hbm_out)
             cmd = [
                 "bsub",
                 "-K",
                 "-n",
-                str(plan_meta.get("cpu_cores", 32)),
+                str(int(plan_meta.get("cpu_cores", 32))),
                 "bash",
                 "-lc",
-                f"ulimit -s 65536 && timeout {int(spec.timeout_sec)} "
-                f"hbdk-cc {spec.input_path} -m {spec.march} -o {hbm_out}",
+                shell_cmd,
             ]
-            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=max(60, int(spec.timeout_sec) + 120),
+                )
+            except subprocess.TimeoutExpired:
+                return CompileJobResult(
+                    job_id=spec.job_id,
+                    executor="lsf",
+                    ok=False,
+                    compile_sec=time.monotonic() - t0,
+                    queue_name="bsub",
+                    allocated_cores=int(plan_meta.get("cpu_cores", 32)),
+                    error_msg="lsf_subprocess_timeout",
+                )
             dt = time.monotonic() - t0
             if proc.returncode != 0 or not os.path.isfile(hbm_out):
                 err = "lsf_timeout_rc124" if proc.returncode == 124 else (proc.stderr or proc.stdout)[-400:]

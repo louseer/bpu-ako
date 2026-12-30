@@ -95,13 +95,13 @@ def _has_pinned_ddr_range(val: Any) -> bool:
     return bool(DDR_ADDR_RE.search(str(getattr(val, "type", ""))))
 
 
-def _value_alloc_blocks(val: Any) -> List[Tuple[int, int]]:
+def _value_alloc_blocks(val: Any, *, chip_or_march: str = "j6p") -> List[Tuple[int, int]]:
     try:
         enc = val.type.encoding
         if enc is None:
             return []
         ai = [int(x.value) for x in enc["allocated_info"]]
-        return u.allocated_info_block_ranges(ai)
+        return u.allocated_info_block_ranges(ai, chip_or_march=chip_or_march)
     except Exception:
         return []
 
@@ -418,13 +418,20 @@ def _lg_matches_prefixes(ops: Sequence[Any], s: int, e: int, prefixes: Sequence[
     return False
 
 
-def _estimate_lg_peak_l1m(ops: Sequence[Any], s: int, e: int, idx_map: Mapping[Any, int]) -> int:
+def _estimate_lg_peak_l1m(
+    ops: Sequence[Any],
+    s: int,
+    e: int,
+    idx_map: Mapping[Any, int],
+    *,
+    chip_or_march: str = "j6p",
+) -> int:
     lifetimes: List[Tuple[int, int, List[Tuple[int, int]]]] = []
     for i in range(s, e + 1):
         for r in ops[i].results:
             if _value_space(r) != u.MEM_L1M:
                 continue
-            blks = _value_alloc_blocks(r)
+            blks = _value_alloc_blocks(r, chip_or_march=chip_or_march)
             if not blks:
                 continue
             uses = [idx_map.get(_raw_owner(use), i) for use in r.uses]
@@ -450,15 +457,24 @@ def _has_intervening_l1m_write(
     start_idx: int,
     end_idx: int,
     target_blocks: Sequence[Tuple[int, int]],
+    *,
+    erased: Optional[Set[Any]] = None,
+    chip_or_march: str = "j6p",
 ) -> bool:
+    # Fail closed if target L1M allocation blocks are missing/unparseable.
     if not target_blocks:
-        return False
+        return True
     for idx in range(start_idx + 1, end_idx):
-        if ops[idx].name in NON_WRITER_OPS:
+        op = ops[idx]
+        if erased and op in erased:
             continue
-        for r in ops[idx].results:
-            if _value_space(r) == u.MEM_L1M and u.block_ranges_overlap(target_blocks, _value_alloc_blocks(r)):
-                return True
+        if op.name in NON_WRITER_OPS:
+            continue
+        for r in op.results:
+            if _value_space(r) == u.MEM_L1M:
+                r_blocks = _value_alloc_blocks(r, chip_or_march=chip_or_march)
+                if not r_blocks or u.block_ranges_overlap(target_blocks, r_blocks):
+                    return True
     return False
 
 
@@ -467,6 +483,8 @@ def run_pf_p7a_intra_lg_cse_bypass(
     allow_mod_prefixes: Sequence[str],
     max_lg_l1m_bytes: int,
     dry_run: bool = False,
+    *,
+    chip_or_march: str = "j6p",
 ) -> Dict[str, Any]:
     """Execute or scan `PF-P7A`: module-scoped intra-LG load CSE & store->load bypass."""
     cse_merged = 0
@@ -479,12 +497,13 @@ def run_pf_p7a_intra_lg_cse_bypass(
         for s, e in _partition_lgs(ops):
             if not _lg_matches_prefixes(ops, s, e, allow_mod_prefixes):
                 continue
-            if _estimate_lg_peak_l1m(ops, s, e, idx_map) >= max_lg_l1m_bytes:
+            if _estimate_lg_peak_l1m(ops, s, e, idx_map, chip_or_march=chip_or_march) >= max_lg_l1m_bytes:
                 continue
             eligible_lgs += 1
-            seen_loads: Dict[Tuple[Any, Tuple[int, ...], Tuple[int, ...], str], Tuple[int, Any]] = {}
+            seen_loads: Dict[Tuple[Any, Tuple[int, ...], Tuple[int, ...], Tuple[int, ...], str], Tuple[int, Any]] = {}
             seen_stores: Dict[Any, Tuple[int, Any, Any]] = {}
             erased: Set[Any] = set()
+            to_erase: List[Any] = []
             for i in range(s, e + 1):
                 op = ops[i]
                 if op in erased:
@@ -501,35 +520,58 @@ def run_pf_p7a_intra_lg_cse_bypass(
                     src = op.operands[0]
                     offs = tuple(_op_attr_ints(op, "offsets") or ())
                     szs = tuple(_op_attr_ints(op, "sizes") or ())
-                    if src in seen_stores and offs == (0,) * len(offs):
+                    strs_raw = _op_attr_ints(op, "strides")
+                    strs = tuple(strs_raw) if strs_raw is not None else ()
+                    unit_strides = (strs_raw is None) or (len(strs) == len(offs) and all(x == 1 for x in strs))
+                    if src in seen_stores and offs == (0,) * len(offs) and unit_strides:
                         st_i, st_op, chk_s = seen_stores[src]
-                        x_val = st_op.operands[0]
-                        if str(x_val.type) == str(chk_l.results[0].type) and not _has_intervening_l1m_write(
-                            ops, st_i, i, _value_alloc_blocks(x_val)
-                        ):
-                            store_load_bypassed += 1
-                            if not dry_run:
-                                chk_l.results[0].replace_all_uses_with(x_val)
-                                erased.update({chk_l, op})
-                                chk_l.erase()
-                                op.erase()
-                                if len(list(chk_s.results[0].uses)) == 0 and not _has_pinned_ddr_range(src):
-                                    erased.update({chk_s, st_op})
-                                    chk_s.erase()
-                                    st_op.erase()
-                            continue
-                    lkey = (src, offs, szs, str(chk_l.results[0].type))
+                        if st_op not in erased and chk_s not in erased:
+                            x_val = st_op.operands[0]
+                            if str(x_val.type) == str(chk_l.results[0].type) and not _has_intervening_l1m_write(
+                                ops,
+                                st_i,
+                                i,
+                                _value_alloc_blocks(x_val, chip_or_march=chip_or_march),
+                                erased=erased,
+                                chip_or_march=chip_or_march,
+                            ):
+                                store_load_bypassed += 1
+                                if not dry_run:
+                                    chk_l.results[0].replace_all_uses_with(x_val)
+                                    erased.update({chk_l, op})
+                                    to_erase.extend([chk_l, op])
+                                    rem_store_uses = [
+                                        u_item for u_item in chk_s.results[0].uses
+                                        if _raw_owner(u_item) not in erased
+                                    ]
+                                    if not rem_store_uses and not _has_pinned_ddr_range(src):
+                                        erased.update({chk_s, st_op})
+                                        to_erase.extend([chk_s, st_op])
+                                        seen_stores.pop(st_op.results[0], None)
+                                        seen_stores.pop(chk_s.results[0], None)
+                                continue
+                    lkey = (src, offs, szs, strs, str(chk_l.results[0].type))
                     if lkey in seen_loads:
                         prev_i, prev_chk = seen_loads[lkey]
-                        if not _has_intervening_l1m_write(ops, prev_i, i, _value_alloc_blocks(prev_chk.results[0])):
+                        if prev_chk not in erased and not _has_intervening_l1m_write(
+                            ops,
+                            prev_i,
+                            i,
+                            _value_alloc_blocks(prev_chk.results[0], chip_or_march=chip_or_march),
+                            erased=erased,
+                            chip_or_march=chip_or_march,
+                        ):
                             cse_merged += 1
                             if not dry_run:
                                 chk_l.results[0].replace_all_uses_with(prev_chk.results[0])
                                 erased.update({chk_l, op})
-                                chk_l.erase()
-                                op.erase()
+                                to_erase.extend([chk_l, op])
                             continue
                     seen_loads[lkey] = (i, chk_l)
+            # Defer actual MLIR `.erase()` calls until after scanning the LG so no `ops[idx]` is freed mid-pass.
+            if not dry_run:
+                for dead_op in to_erase:
+                    dead_op.erase()
 
     return {
         "eligible_lgs": eligible_lgs,
@@ -551,7 +593,12 @@ def _check_ssa_dominance(ops: Sequence[Any]) -> bool:
     return True
 
 
-def run_pf_h1_disjoint_cluster_interleave(module_op: Any, dry_run: bool = False) -> Dict[str, Any]:
+def run_pf_h1_disjoint_cluster_interleave(
+    module_op: Any,
+    dry_run: bool = False,
+    *,
+    chip_or_march: str = "j6p",
+) -> Dict[str, Any]:
     """Execute or scan `PF-H1`: conservative L1M-disjoint `conv=0` / pure-TAE LG swap."""
     swaps = 0
     for _, blk in _iter_dag_blocks(module_op):
@@ -559,6 +606,7 @@ def run_pf_h1_disjoint_cluster_interleave(module_op: Any, dry_run: bool = False)
         lgs = _partition_lgs(ops)
         if len(lgs) < 3:
             continue
+        idx_map = {op: i for i, op in enumerate(ops)}
         def_lg: Dict[Any, int] = {}
         lg_meta: List[Dict[str, Any]] = []
         for k, (s, e) in enumerate(lgs):
@@ -566,14 +614,20 @@ def run_pf_h1_disjoint_cluster_interleave(module_op: Any, dry_run: bool = False)
             vpu = sum(1 for i in range(s, e + 1) if ops[i].name.startswith("b30vpu."))
             is_ret = any("return" in ops[i].name for i in range(s, e + 1))
             blks: List[Tuple[int, int]] = []
+            has_unalloc_l1m = False
             for i in range(s, e + 1):
                 for r in ops[i].results:
                     def_lg[r] = k
                     if _value_space(r) == u.MEM_L1M:
-                        blks.extend(_value_alloc_blocks(r))
+                        r_blks = _value_alloc_blocks(r, chip_or_march=chip_or_march)
+                        if not r_blks:
+                            has_unalloc_l1m = True
+                        else:
+                            blks.extend(r_blks)
             lg_meta.append({
                 "s": s, "e": e, "conv": conv, "vpu": vpu, "is_ret": is_ret,
                 "blocks": u.merge_block_ranges(blks),
+                "has_unalloc_l1m": has_unalloc_l1m,
             })
 
         k = 0
@@ -588,15 +642,27 @@ def run_pf_h1_disjoint_cluster_interleave(module_op: Any, dry_run: bool = False)
             has_dep = any(
                 def_lg.get(v) == k for i in range(nxt["s"], nxt["e"] + 1) for v in ops[i].operands
             )
-            cross_l1m = any(
-                _value_space(r) == u.MEM_L1M and _raw_owner(use) is not None
-                and not (cur["s"] <= ops.index(_raw_owner(use)) <= cur["e"])
-                for i in range(cur["s"], cur["e"] + 1)
-                for r in ops[i].results
-                for use in r.uses
-                if _raw_owner(use) in ops
-            )
-            if has_dep or cross_l1m or u.block_ranges_overlap(cur["blocks"], nxt["blocks"]):
+            cross_l1m = False
+            for i in range(cur["s"], cur["e"] + 1):
+                for r in ops[i].results:
+                    if _value_space(r) != u.MEM_L1M:
+                        continue
+                    for use in r.uses:
+                        oidx = idx_map.get(_raw_owner(use))
+                        if oidx is not None and not (cur["s"] <= oidx <= cur["e"]):
+                            cross_l1m = True
+                            break
+                    if cross_l1m:
+                        break
+                if cross_l1m:
+                    break
+            if (
+                has_dep
+                or cross_l1m
+                or cur["has_unalloc_l1m"]
+                or nxt["has_unalloc_l1m"]
+                or u.block_ranges_overlap(cur["blocks"], nxt["blocks"])
+            ):
                 k += 1
                 continue
             swaps += 1
@@ -631,7 +697,12 @@ def _verify_post_sched_subprocess(bc_path: str, march: str) -> Tuple[bool, str]:
     return proc.returncode == 0, (proc.stderr or proc.stdout).strip()[:400]
 
 
-def scan_post_fold_bc(bc_path: str, allow_mod_prefixes: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+def scan_post_fold_bc(
+    bc_path: str,
+    allow_mod_prefixes: Optional[Sequence[str]] = None,
+    *,
+    march: str = "nash-p",
+) -> Dict[str, Any]:
     import hbdk4.compiler as hc  # type: ignore
 
     m = hc.load(bc_path)
@@ -646,10 +717,18 @@ def scan_post_fold_bc(bc_path: str, allow_mod_prefixes: Optional[Sequence[str]] 
             if md:
                 mods.add(".".join(md.split(".")[:3]))
     eff_prefixes = list(allow_mod_prefixes) if allow_mod_prefixes is not None else sorted(mods)
-    p7a = run_pf_p7a_intra_lg_cse_bypass(m.module, eff_prefixes, u.DEFAULT_MAX_LG_L1M_BYTES, dry_run=True)
-    h1 = run_pf_h1_disjoint_cluster_interleave(m.module, dry_run=True)
+    geom = u.get_l1m_geometry(march)
+    p7a = run_pf_p7a_intra_lg_cse_bypass(
+        m.module,
+        eff_prefixes,
+        geom["max_lg_l1m_bytes"],
+        dry_run=True,
+        chip_or_march=march,
+    )
+    h1 = run_pf_h1_disjoint_cluster_interleave(m.module, dry_run=True, chip_or_march=march)
     return {
         "bc_sha256": pfd.sha256_file(bc_path),
+        "march": march,
         "total_lgs": total_lgs,
         "discovered_mod_prefixes": sorted(mods),
         "pf_m1": m1,
@@ -679,7 +758,11 @@ def apply_post_fold_passes(
         rep["pf_m1"] = run_pf_m1_recursive_compose_dce(m.module, dry_run=False)
     if spec["enable_intra_lg_safe_cse_bypass"]:
         rep["pf_p7a"] = run_pf_p7a_intra_lg_cse_bypass(
-            m.module, spec["allow_mod_prefixes"], int(spec["max_lg_l1m_bytes"]), dry_run=False
+            m.module,
+            spec["allow_mod_prefixes"],
+            int(spec["max_lg_l1m_bytes"]),
+            dry_run=False,
+            chip_or_march=march,
         )
 
     pre_h1_tmp: Optional[str] = None
@@ -689,7 +772,7 @@ def apply_post_fold_passes(
             os.close(fd)
             with open(pre_h1_tmp, "wb") as tf:
                 m.module.write_bytecode(tf)
-        rep["pf_h1"] = run_pf_h1_disjoint_cluster_interleave(m.module, dry_run=False)
+        rep["pf_h1"] = run_pf_h1_disjoint_cluster_interleave(m.module, dry_run=False, chip_or_march=march)
 
     m.module.operation.verify()
     with open(out_bc, "wb") as fh:
@@ -722,6 +805,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     sp_sc = sub.add_parser("scan")
     sp_sc.add_argument("--bc", "--in-bc", dest="bc", required=True)
+    sp_sc.add_argument("--march", default="nash-p")
     sp_sc.add_argument("--out-json", default="")
 
     sp_ap = sub.add_parser("apply")
@@ -733,7 +817,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     args = ap.parse_args(argv)
     if args.cmd == "scan":
-        res = scan_post_fold_bc(args.bc)
+        res = scan_post_fold_bc(args.bc, march=args.march)
         txt = json.dumps(res, indent=2, ensure_ascii=False)
         if args.out_json:
             with open(args.out_json, "w", encoding="utf-8") as fh:

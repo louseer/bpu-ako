@@ -31,11 +31,19 @@ tree_sha() {
   python3 - "$dir" <<'PY'
 import hashlib, os, sys
 root = os.path.abspath(sys.argv[1])
+def is_junk(fn: str) -> bool:
+    return (
+        fn.endswith(".pyc")
+        or fn == ".DS_Store"
+        or fn.startswith("._")
+        or fn.endswith(".bak")
+        or ".bak." in fn
+    )
 h = hashlib.sha256()
 for dp, dns, fns in os.walk(root):
     dns[:] = sorted(d for d in dns if d != "__pycache__")
     for fn in sorted(fns):
-        if fn.endswith(".pyc") or fn == ".DS_Store" or ".bak" in fn:
+        if is_junk(fn):
             continue
         fp = os.path.join(dp, fn)
         rel = os.path.relpath(fp, root).replace(os.sep, "/")
@@ -50,7 +58,38 @@ PY
 
 clean_junk() {
   local dir="$1"
-  find "$dir" \( -name '__pycache__' -o -name '*.pyc' -o -name '.DS_Store' -o -name '*.bak*' \) -exec rm -rf {} + 2>/dev/null || true
+  find "$dir" \( -name '__pycache__' -o -name '*.pyc' -o -name '.DS_Store' -o -name '._*' -o -name '*.bak' -o -name '*.bak.*' \) -exec rm -rf {} + 2>/dev/null || true
+}
+
+atomic_copy_dir() {
+  local src="$1"
+  local dst="$2"
+  local parent base stage prev src_sha stage_sha
+  parent="$(dirname "$dst")"
+  base="$(basename "$dst")"
+  mkdir -p "$parent"
+  stage="${parent}/.${base}.tmp.$$"
+  prev="${parent}/.${base}.prev.$$"
+  rm -rf "$stage" "$prev"
+  cp -R "$src" "$stage"
+  clean_junk "$stage"
+  src_sha="$(tree_sha "$src")"
+  stage_sha="$(tree_sha "$stage")"
+  if [ "$src_sha" != "$stage_sha" ]; then
+    rm -rf "$stage"
+    echo "ERROR: staged SHA mismatch for $dst ($src_sha vs $stage_sha)" >&2
+    return 1
+  fi
+  if [ -e "$dst" ]; then
+    mv "$dst" "$prev"
+  fi
+  if ! mv "$stage" "$dst"; then
+    [ -e "$prev" ] && mv "$prev" "$dst"
+    rm -rf "$stage"
+    return 1
+  fi
+  rm -rf "$prev"
+  echo "$stage_sha"
 }
 
 cmd_status() {
@@ -79,10 +118,9 @@ cmd_pull() {
       echo "ERROR: local skill directory not found: $src" >&2
       exit 1
     fi
-    rm -rf "$dst"
-    cp -R "$src" "$dst"
-    clean_junk "$dst"
-    echo "Pulled $s -> skills/$s ($(tree_sha "$dst" | cut -c1-12))"
+    local sha
+    sha="$(atomic_copy_dir "$src" "$dst")"
+    echo "Pulled $s -> skills/$s (${sha:0:12})"
   done
 }
 
@@ -95,10 +133,9 @@ cmd_deploy_local() {
       echo "ERROR: repo skill directory not found: $src" >&2
       exit 1
     fi
-    rm -rf "$dst"
-    cp -R "$src" "$dst"
-    clean_junk "$dst"
-    echo "Deployed $s -> $dst ($(tree_sha "$dst" | cut -c1-12))"
+    local sha
+    sha="$(atomic_copy_dir "$src" "$dst")"
+    echo "Deployed $s -> $dst (${sha:0:12})"
   done
 }
 
@@ -116,15 +153,14 @@ cmd_deploy_remote() {
       local remote_sha=""
       local attempt
       # Use pure base64+tarfile via `python3 -c` over `ssh -T` (no `&&` or `>` in remote cmd)
-      # so Jumpserver/bastion gateways like blj.horizon.cc never drop binary streams or chained commands.
-      # Retry up to 3 times with short backoff to absorb transient bastion handshake throttling.
+      # with atomic sibling staging + SHA verification before swap (HWPERF-08).
       for attempt in 1 2 3; do
         if remote_sha="$(
           COPYFILE_DISABLE=1 tar -C "$REPO_ROOT/skills" \
-            --exclude='__pycache__' --exclude='*.pyc' --exclude='.DS_Store' --exclude='*.bak*' --exclude='._*' \
+            --exclude='__pycache__' --exclude='*.pyc' --exclude='.DS_Store' --exclude='*.bak' --exclude='*.bak.*' --exclude='._*' \
             -czf - "$s" \
           | base64 \
-          | ssh -T "$host" "python3 -W ignore -c 'import base64, hashlib, io, os, shutil, sys, tarfile; raw = base64.b64decode(sys.stdin.read()); base = os.path.expanduser(\"~/.claude/skills\"); target = os.path.join(base, \"$s\"); os.makedirs(base, exist_ok=True); shutil.rmtree(target, ignore_errors=True); tf = tarfile.open(fileobj=io.BytesIO(raw), mode=\"r:gz\"); tf.extractall(base, **({\"filter\": \"data\"} if hasattr(tarfile, \"data_filter\") else {})); h = hashlib.sha256(); [h.update(f\"{os.path.relpath(os.path.join(dp, fn), target).replace(os.sep, chr(47))}:{hashlib.sha256(open(os.path.join(dp, fn), chr(114)+chr(98)).read()).hexdigest()}\\n\".encode()) for dp, dns, fns in os.walk(target) for _ in [dns.__setitem__(slice(None), sorted(d for d in dns if d != \"__pycache__\"))] for fn in sorted(fns) if not (fn.endswith(\".pyc\") or fn == \".DS_Store\" or \".bak\" in fn or fn.startswith(\"._\"))]; print(\"AKO_TREE_SHA=\" + h.hexdigest())'"
+          | ssh -T -- "$host" "python3 -W ignore -c 'import base64, hashlib, io, os, shutil, sys, tarfile; raw = base64.b64decode(sys.stdin.read()); base = os.path.expanduser(\"~/.claude/skills\"); s = \"$s\"; exp = \"$expected_sha\"; os.makedirs(base, exist_ok=True); stage_root = os.path.join(base, f\".{s}.stage.{os.getpid()}\"); target = os.path.join(base, s); prev = os.path.join(base, f\".{s}.prev.{os.getpid()}\"); shutil.rmtree(stage_root, ignore_errors=True); os.makedirs(stage_root, exist_ok=True); tf = tarfile.open(fileobj=io.BytesIO(raw), mode=\"r:gz\"); tf.extractall(stage_root, **({\"filter\": \"data\"} if hasattr(tarfile, \"data_filter\") else {})); staged = os.path.join(stage_root, s); is_j = lambda fn: fn.endswith(\".pyc\") or fn == \".DS_Store\" or fn.startswith(\"._\") or fn.endswith(\".bak\") or \".bak.\" in fn; h = hashlib.sha256(); [h.update(f\"{os.path.relpath(os.path.join(dp, fn), staged).replace(os.sep, chr(47))}:{hashlib.sha256(open(os.path.join(dp, fn), chr(114)+chr(98)).read()).hexdigest()}\\n\".encode()) for dp, dns, fns in os.walk(staged) for _ in [dns.__setitem__(slice(None), sorted(d for d in dns if d != \"__pycache__\"))] for fn in sorted(fns) if not is_j(fn)]; got = h.hexdigest(); (shutil.rmtree(stage_root, ignore_errors=True), print(\"AKO_TREE_SHA=\" + got), sys.exit(1)) if got != exp else None; os.path.exists(target) and os.replace(target, prev); os.replace(staged, target); shutil.rmtree(stage_root, ignore_errors=True); shutil.rmtree(prev, ignore_errors=True); print(\"AKO_TREE_SHA=\" + got)'"
         )"; then
           remote_sha="$(printf '%s\n' "$remote_sha" | tr -d '\r' | sed -n 's/.*AKO_TREE_SHA=\([0-9a-f]\{64\}\).*/\1/p' | tail -n 1)"
           if [ "$expected_sha" = "$remote_sha" ]; then
@@ -149,6 +185,21 @@ cmd_test() {
   python3 -m unittest discover -s "$REPO_ROOT/skills/bpu-ako-ab/tests" -p 'test_*.py' -v
   echo "=== Running bpu-qat-bc-equiv-opt tests ==="
   python3 -m unittest discover -s "$REPO_ROOT/skills/bpu-qat-bc-equiv-opt/tests" -p 'test_*.py' -v
+  echo "=== Running bpu-qat-bc-hpc-opt tests ==="
+  local hpc_tests=()
+  for f in "$REPO_ROOT"/skills/bpu-qat-bc-hpc-opt/scripts/test_*.py; do
+    [ -f "$f" ] || continue
+    [ "$(basename "$f")" = "test_editor.py" ] && continue
+    hpc_tests+=("$f")
+  done
+  if [ -d "$REPO_ROOT/skills/bpu-qat-bc-hpc-opt/tests" ]; then
+    for f in "$REPO_ROOT"/skills/bpu-qat-bc-hpc-opt/tests/test_*.py; do
+      [ -f "$f" ] && hpc_tests+=("$f")
+    done
+  fi
+  if [ "${#hpc_tests[@]}" -gt 0 ]; then
+    python3 -m pytest "${hpc_tests[@]}" -v
+  fi
   echo "=== Running bpu-hwperf-analyzer tests ==="
   python3 -m unittest discover -s "$REPO_ROOT/skills/bpu-hwperf-analyzer/tests" -p 'test_*.py' -v
 }

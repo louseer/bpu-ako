@@ -26,6 +26,16 @@ import os
 import sys
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
+_SCRIPTS_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _SCRIPTS_ROOT not in sys.path:
+    sys.path.insert(0, _SCRIPTS_ROOT)
+
+from ako_contracts import (  # noqa: E402
+    FORBIDDEN_MULTICORE_ENV_KEYS,
+    LOCKED_CONTRACT_KEYS,
+    LOCKED_CONTRACT_KEY_SET,
+)
+
 AGENTIC_MIN_VERSION = "0.3.1"
 
 DEFAULT_AGENTIC_SEARCH_PATHS: Tuple[str, ...] = (
@@ -36,24 +46,7 @@ DEFAULT_AGENTIC_SEARCH_PATHS: Tuple[str, ...] = (
 )
 
 # Compile keys strictly excluded from AKO candidate search / warm-start overrides
-LOCKED_CONTRACT_KEYS: Tuple[str, ...] = (
-    "max_l2m_size",
-    "l2m_size",
-    "l2m_mb",
-    "core_num",
-    "cores",
-    "num_cores",
-)
-FORBIDDEN_SEARCH_OPT_KEYS: frozenset[str] = frozenset(LOCKED_CONTRACT_KEYS)
-FORBIDDEN_MULTICORE_ENV_KEYS: frozenset[str] = frozenset(
-    {
-        "DEV_SPLITINFO_PATH",
-        "HBDK_POST_SCG_SYNC_ELIDE",
-        "HBDK_SYNC_POST_ELIDE_OPT",
-        "HBDK_SCG_INTERNAL_OUTPUT_COMPOSE",
-        "MAX_SYNC_LAYERS",
-    }
-)
+FORBIDDEN_SEARCH_OPT_KEYS: frozenset[str] = LOCKED_CONTRACT_KEY_SET
 
 PHYSICAL_TRAFFIC_ELIM_PCT = -5.0
 TIER_MIGRATION_TOTAL_TOL_PCT = 2.0

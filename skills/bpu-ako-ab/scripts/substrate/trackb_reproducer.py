@@ -14,7 +14,14 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+_SCRIPTS_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _SCRIPTS_ROOT not in sys.path:
+    sys.path.insert(0, _SCRIPTS_ROOT)
+
+from ako_contracts import safe_under as _safe_under  # noqa: E402
 
 _ANCHOR_RE = re.compile(r"^([^:]+?)(?::(\d+)(?:-(\d+))?)?$")
 
@@ -70,7 +77,11 @@ def verify_hbdk_cpp_anchors(
     all_ok = True
     for raw in anchors:
         rel_p, start_ln, end_ln = parse_cpp_anchor(raw)
-        full_p = os.path.join(root, rel_p)
+        full_p = _safe_under(root, rel_p)
+        if not full_p:
+            all_ok = False
+            results.append({"anchor": raw, "valid": False, "reason": "path_outside_hbdk_src_root", "resolved_path": None})
+            continue
         if not os.path.isfile(full_p):
             all_ok = False
             results.append({"anchor": raw, "valid": False, "reason": "file_not_found", "resolved_path": full_p})

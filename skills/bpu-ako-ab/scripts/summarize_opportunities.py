@@ -477,8 +477,8 @@ def identify_opportunities(
             "evidence": ", ".join(f"{k}={v}" for k, v in ev.items() if v) or "mac_waterfall.json",
             "hypothesis": (
                 "Multi-core barrier synchronization and tail skew stall non-bottleneck cores; "
-                "apply B2_MULTICORE_SYNC_FA (HBDK_GENERAL_SYNC_ELIDE=1, HBDK_SYNC_ALLTOALL_NARROW=2, "
-                "MAX_SYNC_LAYERS=120) while keeping HBDK_POST_SPLIT_GENERIC_FUSION off."
+                "apply B2_MULTICORE_SYNC_FA (HBDK_GENERAL_SYNC_ELIDE=1, HBDK_SYNC_ALLTOALL_NARROW=2) "
+                "while keeping HBDK_POST_SPLIT_GENERIC_FUSION off."
             ),
             "candidate_layers": [
                 "b (Compiler Preset B2_MULTICORE_SYNC_FA + lg/balance)",

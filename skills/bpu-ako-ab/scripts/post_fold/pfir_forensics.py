@@ -30,7 +30,8 @@ def synthesize_stage3p5_candidate_specs(
     window_scan: Mapping[str, Any],
     ir_scan: Mapping[str, Any],
     anchor_pass: str = u.DEFAULT_ANCHOR_PASS,
-    max_lg_l1m_bytes: int = u.DEFAULT_MAX_LG_L1M_BYTES,
+    max_lg_l1m_bytes: Optional[int] = None,
+    chip_or_march: str = "j6p",
 ) -> List[Dict[str, Any]]:
     """Generate up to 4 orthogonal, guard-validated Stage 3.5 Post-Fold arms."""
     m1_info = ir_scan.get("pf_m1") or {}
@@ -48,11 +49,13 @@ def synthesize_stage3p5_candidate_specs(
     has_cliffs = len(window_scan.get("zero_tops_cliffs") or []) > 0
     has_h1 = int(h1_info.get("interleaved_pairs") or 0) > 0 and (has_cliffs or int(window_scan.get("flagged_window_count") or 0) > 0)
 
+    geom = u.get_l1m_geometry(chip_or_march)
+    eff_max_l1m = int(max_lg_l1m_bytes) if max_lg_l1m_bytes is not None else geom["max_lg_l1m_bytes"]
     base = {
-        **u.default_pfir_spec(),
+        **u.default_pfir_spec(chip_or_march),
         "anchor_pass": anchor_pass,
         "allow_mod_prefixes": allow_prefixes,
-        "max_lg_l1m_bytes": int(max_lg_l1m_bytes),
+        "max_lg_l1m_bytes": eff_max_l1m,
     }
 
     arms: List[Dict[str, Any]] = []
@@ -61,21 +64,21 @@ def synthesize_stage3p5_candidate_specs(
             "arm_id": "S3P5_PF_M1",
             "family": "pfir_m1_compose_dce",
             "description": "PF-M1 recursive nested DDR compose ROI fold + dead-tile store DCE",
-            "pfir_spec": u.validate_pfir_spec({**base, "enable_recursive_compose_dce": True}),
+            "pfir_spec": u.validate_pfir_spec({**base, "enable_recursive_compose_dce": True}, chip_or_march=chip_or_march),
         })
     if has_p7a:
         arms.append({
             "arm_id": "S3P5_PF_P7A",
             "family": "pfir_p7a_intra_lg",
             "description": f"PF-P7A intra-LG load CSE & store->load bypass on {len(allow_prefixes)} prefix(es)",
-            "pfir_spec": u.validate_pfir_spec({**base, "enable_intra_lg_safe_cse_bypass": True}),
+            "pfir_spec": u.validate_pfir_spec({**base, "enable_intra_lg_safe_cse_bypass": True}, chip_or_march=chip_or_march),
         })
     if has_h1:
         arms.append({
             "arm_id": "S3P5_PF_H1",
             "family": "pfir_h1_interleave",
             "description": "PF-H1 L1M-disjoint conv=0 VPU / pure-TAE cluster interleave",
-            "pfir_spec": u.validate_pfir_spec({**base, "enable_l1m_disjoint_cluster_interleave": True}),
+            "pfir_spec": u.validate_pfir_spec({**base, "enable_l1m_disjoint_cluster_interleave": True}, chip_or_march=chip_or_march),
         })
     if has_m1 and has_p7a:
         arms.append({
@@ -86,7 +89,7 @@ def synthesize_stage3p5_candidate_specs(
                 **base,
                 "enable_recursive_compose_dce": True,
                 "enable_intra_lg_safe_cse_bypass": True,
-            }),
+            }, chip_or_march=chip_or_march),
         })
     return arms
 
@@ -99,24 +102,38 @@ def run_forensics(
     ir_scan_override: Optional[Mapping[str, Any]] = None,
     window_us: float = s2w.DEFAULT_WINDOW_US,
     freq_ghz: float = s2w.DEFAULT_FREQ_GHZ,
+    chip_or_march: str = "j6p",
 ) -> Dict[str, Any]:
-    win_scan = s2w.scan_timeline_windows(
-        decoded_doc=decoded_doc, occ_doc=occ_doc, window_us=window_us, freq_ghz=freq_ghz
-    )
+    import inspect
+
+    win_kw: Dict[str, Any] = {
+        "decoded_doc": decoded_doc,
+        "occ_doc": occ_doc,
+        "window_us": window_us,
+        "freq_ghz": freq_ghz,
+    }
+    if "chip" in inspect.signature(s2w.scan_timeline_windows).parameters:
+        win_kw["chip"] = chip_or_march
+    win_scan = s2w.scan_timeline_windows(**win_kw)
     if ir_scan_override is not None:
         ir_scan = dict(ir_scan_override)
     elif post_fold_bc and os.path.isfile(post_fold_bc):
         import pfir_passes as pfp  # noqa: E402
 
         ir_scan = pfp.scan_post_fold_bc(
-            post_fold_bc, allow_mod_prefixes=(win_scan["allow_mod_prefixes"] or None)
+            post_fold_bc,
+            allow_mod_prefixes=(win_scan["allow_mod_prefixes"] or None),
+            march=chip_or_march,
         )
     else:
         ir_scan = {"pf_m1": {}, "pf_p7a": {}, "pf_h1": {}}
 
-    arms = synthesize_stage3p5_candidate_specs(window_scan=win_scan, ir_scan=ir_scan)
+    arms = synthesize_stage3p5_candidate_specs(
+        window_scan=win_scan, ir_scan=ir_scan, chip_or_march=chip_or_march
+    )
     return {
         "schema_version": SCHEMA_VERSION,
+        "chip_or_march": chip_or_march,
         "window_scan": win_scan,
         "ir_scan": ir_scan,
         "candidate_arms": arms,
@@ -138,6 +155,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--occ-json", default=None)
     ap.add_argument("--window-us", type=float, default=s2w.DEFAULT_WINDOW_US)
     ap.add_argument("--freq-ghz", type=float, default=s2w.DEFAULT_FREQ_GHZ)
+    ap.add_argument("--march", "--chip", dest="chip_or_march", default="j6p")
     ap.add_argument("--out-json", default=None)
     args = ap.parse_args(argv)
 
@@ -147,6 +165,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         occ_doc=_load_json(args.occ_json),
         window_us=args.window_us,
         freq_ghz=args.freq_ghz,
+        chip_or_march=args.chip_or_march,
     )
     txt = json.dumps(rep, indent=2, ensure_ascii=False)
     if args.out_json:

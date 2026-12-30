@@ -33,7 +33,22 @@ REMOTE_LEASE_CLAIMED=0; BOARD_DIR_CREATED=0; D=""
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 need() { [ -n "${!1:-}" ] || die "missing --$2"; }
+need_pos_int() {
+  case "${1:-}" in ''|*[!0-9]*) die "invalid integer for --$2: '${1:-}'";; esac
+  [ "$1" -gt 0 ] || die "--$2 must be > 0 (got '$1')"
+}
+need_nonneg_int() {
+  case "${1:-}" in ''|*[!0-9]*) die "invalid non-negative integer for --$2: '${1:-}'";; esac
+}
+check_safe_path_token() {
+  local val="$1" label="$2"
+  case "$val" in
+    ""|*"'"*|*'"'*|*'$('*|*'`'*|*';'*|*'|'*|*'&'*|*' '*|*$'\t'*|*$'\n'*) die "unsafe characters in $label: $val";;
+    */../*|*/..|../*|..) die "path traversal '..' disallowed in $label: $val";;
+  esac
+}
 
+ORIG_ARGS=("$@")
 while [ $# -gt 0 ]; do
   case "$1" in
     --board) BOARD=$2; shift 2;;
@@ -63,6 +78,16 @@ done
 
 need BOARD board; need HBM hbm; need MODEL model; need CORES cores
 need INPUTS inputs; need RUNNER runner-dir; need OUT out
+need_pos_int "$RUNS" runs
+need_pos_int "$TIMING_N" timing-n
+need_pos_int "$LEASE_TTL" lease-ttl
+need_nonneg_int "$IDLE_WAIT" idle-wait
+need_nonneg_int "$HWPERF" hwperf
+need_nonneg_int "$KEEP_REMOTE" keep-remote
+need_nonneg_int "$FETCH_HWPERF" fetch-hwperf
+[ -z "$IDLE_SPAN" ] || need_nonneg_int "$IDLE_SPAN" idle-span
+[ -z "$SSH_USER" ] || case "$SSH_USER" in *[!A-Za-z0-9_.-]*) die "unsafe --ssh-user: $SSH_USER";; esac
+[ -z "$REMOTE_ROOT" ] || check_safe_path_token "$REMOTE_ROOT" "--remote-root"
 [ -f "$HBM" ] || die "HBM not found: $HBM"
 [ -d "$RUNNER" ] || die "runner dir not found: $RUNNER"
 [ -d "$INPUTS" ] || [ -f "$INPUTS" ] || die "--inputs must be a directory or a list file"
@@ -111,33 +136,73 @@ PY
   echo "auto-selected board=$BOARD (chip=$AUTO_CHIP min_ion_gb=$MIN_ION_GB lease_token=$LEASE_TOKEN ttl=${LEASE_TTL}s)"
 fi
 
-# Resolve board defaults from ~/.horizon/.env.board via chip_specs.py
-CHIP_KEY="j6p"; BOARD_SSH_USER="root"; BOARD_IS_SHARED="1"; BOARD_IDLE_SPAN="120"; BOARD_BASE_WORKDIR="/tmp"; MARCH_PERF="nash-p"; BOARD_NUM_CORES=""
-if EXPORTS=$(python3 -I "$SCRIPT_DIR/chip_specs.py" --board "$BOARD" --shell-exports 2>/dev/null); then
-  eval "$EXPORTS"
-fi
-if [ -n "${BOARD_NUM_CORES:-}" ]; then
-  _core_cnt=0
-  IFS=',' read -r -a _core_arr <<< "$CORES"
-  for _c in "${_core_arr[@]}"; do
-    [ -n "$_c" ] || die "empty core index in --cores '$CORES'"
-    case "$_c" in *[!0-9]*) die "non-numeric core index '$_c' in --cores '$CORES' for board $BOARD (chip=$CHIP_KEY, num_cores=$BOARD_NUM_CORES)";; esac
-    [ "$_c" -lt "$BOARD_NUM_CORES" ] || die "core index '$_c' out of range for board $BOARD (chip=$CHIP_KEY, num_cores=$BOARD_NUM_CORES; valid: 0..$((BOARD_NUM_CORES - 1)))"
-    _core_cnt=$((_core_cnt + 1))
+# Validate explicit BOARD IP format (after --board auto resolution)
+case "$BOARD" in
+  [0-9]*.[0-9]*.[0-9]*.[0-9]*)
+    case "$BOARD" in *[!0-9.]*) die "invalid --board IP: $BOARD";; esac
+    ;;
+  *) die "invalid --board IP: $BOARD";;
+esac
+
+# HWPERF-04: Always serialize execution under host+remote `board_lock.py` unless already locked by parent
+if [ "${_BPU_BOARD_BENCH_LOCKED:-0}" != "1" ]; then
+  _REEXEC_ARGS=()
+  _skip_next=0
+  for _arg in "${ORIG_ARGS[@]}"; do
+    if [ "$_skip_next" = "1" ]; then
+      _skip_next=0
+      continue
+    fi
+    if [ "$_arg" = "--board" ]; then
+      _skip_next=1
+      continue
+    fi
+    _REEXEC_ARGS+=("$_arg")
   done
-  [ "$_core_cnt" -le "$BOARD_NUM_CORES" ] || die "core count $_core_cnt exceeds BOARD_NUM_CORES=$BOARD_NUM_CORES for board $BOARD (chip=$CHIP_KEY)"
-  [ "$_core_cnt" -gt 0 ] || die "no core index specified in --cores '$CORES'"
+  _LOCK_USER="${SSH_USER:-root}"
+  if _U_EX=$(python3 -I "$SCRIPT_DIR/chip_specs.py" --board "$BOARD" --shell-exports 2>/dev/null); then
+    _TMP_USER=$(printf '%s\n' "$_U_EX" | sed -n "s/^BOARD_SSH_USER=//p" | tr -d "'\"")
+    [ -n "${SSH_USER:-}" ] || [ -z "$_TMP_USER" ] || _LOCK_USER="$_TMP_USER"
+  fi
+  exec env _BPU_BOARD_BENCH_LOCKED=1 python3 -I "$SCRIPT_DIR/board_lock.py" run \
+    --board "$BOARD" --campaign "board_bench" --model "$MODEL" --label "$TAG" \
+    --ssh-user "$_LOCK_USER" --remote-lease -- "$0" --board "$BOARD" "${_REEXEC_ARGS[@]}"
 fi
+
+# Resolve board defaults from ~/.horizon/.env.board via chip_specs.py (HWPERF-03: fail closed on unknown board)
+CHIP_KEY=""; BOARD_SSH_USER=""; BOARD_IS_SHARED=""; BOARD_IDLE_SPAN=""; BOARD_BASE_WORKDIR=""; MARCH_PERF=""; BOARD_NUM_CORES=""
+EXPORTS=$(python3 -I "$SCRIPT_DIR/chip_specs.py" --board "$BOARD" --shell-exports) \
+  || die "chip_specs.py failed to resolve board '$BOARD' (unknown board or invalid config)"
+eval "$EXPORTS"
+[ -n "${BOARD_NUM_CORES:-}" ] || die "chip_specs.py did not provide BOARD_NUM_CORES for board $BOARD"
+_core_cnt=0
+IFS=',' read -r -a _core_arr <<< "$CORES"
+for _c in "${_core_arr[@]}"; do
+  [ -n "$_c" ] || die "empty core index in --cores '$CORES'"
+  case "$_c" in *[!0-9]*) die "non-numeric core index '$_c' in --cores '$CORES' for board $BOARD (chip=$CHIP_KEY, num_cores=$BOARD_NUM_CORES)";; esac
+  [ "$_c" -lt "$BOARD_NUM_CORES" ] || die "core index '$_c' out of range for board $BOARD (chip=$CHIP_KEY, num_cores=$BOARD_NUM_CORES; valid: 0..$((BOARD_NUM_CORES - 1)))"
+  _core_cnt=$((_core_cnt + 1))
+done
+[ "$_core_cnt" -le "$BOARD_NUM_CORES" ] || die "core count $_core_cnt exceeds BOARD_NUM_CORES=$BOARD_NUM_CORES for board $BOARD (chip=$CHIP_KEY)"
+[ "$_core_cnt" -gt 0 ] || die "no core index specified in --cores '$CORES'"
 [ -n "$SSH_USER" ] || SSH_USER="$BOARD_SSH_USER"
+case "$SSH_USER" in *[!A-Za-z0-9_.-]*) die "unsafe resolved ssh_user: $SSH_USER";; esac
 [ -n "$IDLE_SPAN" ] || IDLE_SPAN="$BOARD_IDLE_SPAN"
+need_nonneg_int "$IDLE_SPAN" idle-span
 [ -n "$REMOTE_ROOT" ] || REMOTE_ROOT="$BOARD_BASE_WORKDIR"
+# HWPERF-03: Route REMOTE_ROOT through board_lock.resolve_remote_root() to enforce .101/.237/.25/.120 /map guards
+REMOTE_ROOT=$(python3 -I "$SCRIPT_DIR/board_lock.py" resolve-root --board "$BOARD" --requested-root "$REMOTE_ROOT") \
+  || die "failed to resolve safe remote root for board $BOARD"
+check_safe_path_token "$REMOTE_ROOT" "REMOTE_ROOT"
 
 rssh true || die "cannot ssh to $SSH_USER@$BOARD (key auth required)"
 
 RUSER=$(rssh 'id -un')
+case "$RUSER" in ''|*[!A-Za-z0-9_.-]*) die "unexpected remote username: $RUSER";; esac
 TS=$(date +%Y%m%d_%H%M%S)
 SAFE_TAG=$(printf '%s' "$TAG" | tr -c 'A-Za-z0-9_.-' '_')
 D="${REMOTE_ROOT%/}/${RUSER}_bpu_${SAFE_TAG}_${TS}"
+check_safe_path_token "$D" "remote dir D"
 case "$D" in
   /tmp/*_bpu_*_*|/map/*/*_bpu_*_*|/userdata/*/*_bpu_*_*) ;;
   *) die "unsafe remote dir $D (expected under /tmp, /map/*, or /userdata/*)";;
@@ -192,6 +257,14 @@ p=$(ps -eo pid,stat,args 2>/dev/null \
     | grep -v -E 'grep|hobot-log|hrut_remoteproc|unattended-upgrade|fail2ban|networkd-dispatcher|j6p_openai_server|^ *[0-9]+ \[[A-Za-z0-9_./:-]+\]' \
     | head -3 | cut -c1-120 | tr '\n' ';')
 [ -n "$p" ] && busy="$busy procs=[$p]"
+if [ -f "/tmp/.bpu_board_pool.lease" ]; then
+  now_s=$(date +%s 2>/dev/null || echo 0)
+  exp_s=$(awk -F= '$1=="expires_at"{print $2; exit}' /tmp/.bpu_board_pool.lease 2>/dev/null)
+  tok_s=$(awk -F= '$1=="token"{print $2; exit}' /tmp/.bpu_board_pool.lease 2>/dev/null)
+  if [ -n "$exp_s" ] && [ "$exp_s" -gt "$now_s" ] 2>/dev/null && [ "${tok_s:-}" != "${1:-}" ]; then
+    busy="$busy foreign_lease=$tok_s"
+  fi
+fi
 if [ -z "$busy" ]; then echo "IDLE $(date +%T) users=$us"; else echo "BUSY $(date +%T)$busy users=$us"; fi
 EOS
 
@@ -231,18 +304,25 @@ rssh "cat > '$D/run_one.sh'" <<'EOS'
 D=$1; GR=$2; CO=$3; MODE=$4; NT=$5
 case "$D" in /tmp/*_bpu_*_*|/map/*/*_bpu_*_*|/userdata/*/*_bpu_*_*) ;; *) echo "BAD DIR $D"; exit 9;; esac
 case "$GR$CO$MODE" in *[!A-Za-z0-9_,.-]*) echo "BAD ARGS"; exit 9;; esac
+case "$NT" in ''|*[!0-9]*) echo "BAD NT"; exit 9;; esac
 SUB=model
 ph="${SUB}_${MODE}"
 echo "$ph" > "$D/.phase"
 DM0=$(cat "$D/.dm0" 2>/dev/null)
 O="$D/$SUB/out_$MODE"; mkdir -p "$O"
-IN=""
-while IFS= read -r f; do [ -n "$f" ] && IN="$IN -i $D/$SUB/in/$f"; done < "$D/$SUB/in_list.txt"
-if [ "$MODE" = "t" ]; then EX="-t $NT"; else EX="-t 1 --hwperf-buffer-size 8388608 --hpm-cycle-unit 1"; fi
+set -- -f "$D/$SUB/model.hbm" -n "$GR" -c "$CO"
+if [ "$MODE" = "t" ]; then
+  set -- "$@" -t "$NT"
+else
+  set -- "$@" -t 1 --hwperf-buffer-size 8388608 --hpm-cycle-unit 1
+fi
+set -- "$@" --no-consistency-check --numpy -o "$O"
+while IFS= read -r f; do
+  [ -n "$f" ] && set -- "$@" -i "$D/$SUB/in/$f"
+done < "$D/$SUB/in_list.txt"
 t0=$(awk '{print int($1*1000)}' /proc/uptime 2>/dev/null || echo $(( $(date +%s) * 1000 )))
 env LD_LIBRARY_PATH="$D/rt:/usr/hobot/lib:${LD_LIBRARY_PATH:-}" timeout 300 \
-  "$D/rt/hbrt4-run-model-nash" -f "$D/$SUB/model.hbm" -n "$GR" -c "$CO" $EX \
-  --no-consistency-check --numpy -o "$O" $IN > "$D/logs/${MODE}.log" 2>&1 &
+  "$D/rt/hbrt4-run-model-nash" "$@" > "$D/logs/${MODE}.log" 2>&1 &
 pid=$!; echo "$pid" >> "$D/.ourpids"; wait $pid; rc=$?
 t1=$(awk '{print int($1*1000)}' /proc/uptime 2>/dev/null || echo $(( $(date +%s) * 1000 )))
 wall=$(( t1 - t0 ))
@@ -292,7 +372,7 @@ ok=0; start=$(date +%s); last=""
 while :; do
   now=$(date +%s); el=$((now - start))
   [ "$el" -ge "$IDLE_WAIT" ] && die "board did not become idle within ${IDLE_WAIT}s; last: $last"
-  line=$(rssh "sh '$D/idle_once.sh'" || echo "BUSY ssh_error")
+  line=$(rssh "sh '$D/idle_once.sh' '$LEASE_TOKEN'" || echo "BUSY ssh_error")
   echo "$(date +%T) $line" >> "$IDLE_LOG"; last="$line"
   case "$line" in
     IDLE*) ok=$((ok + 1));;
@@ -304,7 +384,7 @@ done
 
 # ---------------------------------------------------------------- claim cross-host board soft-lease after idle confirmed
 [ -n "$LEASE_TOKEN" ] || LEASE_TOKEN="bench_$$_$(date +%s)"
-LEASE_HOLDER="${USER:-user}@$(hostname -s 2>/dev/null || echo host):$$"
+LEASE_HOLDER=$(printf '%s@%s:%s' "${USER:-user}" "$(hostname -s 2>/dev/null || echo host)" "$$" | tr -c 'A-Za-z0-9_.:@-' '_')
 rssh "now=\$(date +%s); exp=\$((now + ${LEASE_TTL})); printf 'token=%s\nholder=%s\ncreated_at=%s\nexpires_at=%s\nworkdir=%s\n' '$LEASE_TOKEN' '$LEASE_HOLDER' \"\$now\" \"\$exp\" '$D' > '$REMOTE_LEASE_FILE'" >/dev/null 2>&1 && REMOTE_LEASE_CLAIMED=1 || true
 
 # ---------------------------------------------------------------- capture live board_meta.json (dynamic BPU clock)
@@ -374,7 +454,12 @@ run_mode() {
     fi
     printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$mode" "$rc" "$wall" "$verdict" "$fa" "$fp" "$kw" >> "$SUMMARY"
     echo "  $mode: rc=$rc wall=${wall}ms $verdict foreign=$fa kw4=$kw"
-    [ "$verdict" = "RC_FAIL" ] && die "runner failed on $mode; see $OUT/logs/${mode}.log"
+    if [ "$verdict" = "RC_FAIL" ]; then
+      mkdir -p "$OUT/logs"
+      rscp "$SSH_USER@$BOARD:$D/logs/${mode}.log" "$OUT/logs/" 2>/dev/null || true
+      rscp "$SSH_USER@$BOARD:$D/logs/dmesg_${mode}.txt" "$OUT/logs/" 2>/dev/null || true
+      die "runner failed on $mode; see $OUT/logs/${mode}.log"
+    fi
     return 0
   done
   printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$mode" "$rc" "$wall" "VOID_TWICE" "$fa" "$fp" "$kw" >> "$SUMMARY"

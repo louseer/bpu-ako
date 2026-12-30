@@ -26,7 +26,7 @@ except ImportError:
 def exclusive_file_lock(lock_path: str) -> Iterator[None]:
     """Acquire an advisory `fcntl.flock(LOCK_EX)` on `lock_path`."""
     os.makedirs(os.path.dirname(os.path.abspath(lock_path)), exist_ok=True)
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o666)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
@@ -53,32 +53,53 @@ class DualModeStateStore:
         else:
             self._ensure_json_initialized()
 
+    def _connect_sqlite(self, *, autocommit: bool = False) -> Any:
+        assert _sqlite3 is not None
+        if autocommit:
+            conn = _sqlite3.connect(self.db_path, timeout=30.0, isolation_level=None)
+        else:
+            conn = _sqlite3.connect(self.db_path, timeout=30.0)
+        conn.execute("PRAGMA busy_timeout=30000;")
+        return conn
+
     def _init_sqlite(self) -> None:
         assert _sqlite3 is not None
-        conn = _sqlite3.connect(self.db_path, timeout=30.0)
-        try:
-            conn.execute("PRAGMA journal_mode=WAL;")
-            conn.execute("PRAGMA synchronous=NORMAL;")
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS kv_store ("
-                "  namespace TEXT NOT NULL,"
-                "  item_key TEXT NOT NULL,"
-                "  payload_json TEXT NOT NULL,"
-                "  updated_ts REAL NOT NULL,"
-                "  PRIMARY KEY (namespace, item_key)"
-                ");"
-            )
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS event_ledger ("
-                "  seq INTEGER PRIMARY KEY AUTOINCREMENT,"
-                "  event_type TEXT NOT NULL,"
-                "  payload_json TEXT NOT NULL,"
-                "  recorded_ts REAL NOT NULL"
-                ");"
-            )
-            conn.commit()
-        finally:
-            conn.close()
+        with exclusive_file_lock(self.lock_path):
+            last_err: Optional[Exception] = None
+            for attempt in range(5):
+                conn = self._connect_sqlite()
+                try:
+                    conn.execute("PRAGMA journal_mode=WAL;")
+                    conn.execute("PRAGMA synchronous=NORMAL;")
+                    conn.execute(
+                        "CREATE TABLE IF NOT EXISTS kv_store ("
+                        "  namespace TEXT NOT NULL,"
+                        "  item_key TEXT NOT NULL,"
+                        "  payload_json TEXT NOT NULL,"
+                        "  updated_ts REAL NOT NULL,"
+                        "  PRIMARY KEY (namespace, item_key)"
+                        ");"
+                    )
+                    conn.execute(
+                        "CREATE TABLE IF NOT EXISTS event_ledger ("
+                        "  seq INTEGER PRIMARY KEY AUTOINCREMENT,"
+                        "  event_type TEXT NOT NULL,"
+                        "  payload_json TEXT NOT NULL,"
+                        "  recorded_ts REAL NOT NULL"
+                        ");"
+                    )
+                    conn.commit()
+                    return
+                except _sqlite3.OperationalError as exc:
+                    last_err = exc
+                    if "locked" in str(exc).lower() and attempt < 4:
+                        time.sleep(0.05 * (attempt + 1))
+                        continue
+                    raise
+                finally:
+                    conn.close()
+            if last_err is not None:
+                raise last_err
 
     def _ensure_json_initialized(self) -> None:
         with exclusive_file_lock(self.lock_path):
@@ -87,11 +108,19 @@ class DualModeStateStore:
 
     def _atomic_write_json(self, doc: Mapping[str, Any]) -> None:
         tmp_p = f"{self.json_path}.tmp.{os.getpid()}"
-        with open(tmp_p, "w", encoding="utf-8") as fh:
-            json.dump(doc, fh, indent=2, ensure_ascii=False)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_p, self.json_path)
+        try:
+            with open(tmp_p, "w", encoding="utf-8") as fh:
+                json.dump(doc, fh, indent=2, ensure_ascii=False)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_p, self.json_path)
+        except Exception:
+            try:
+                if os.path.exists(tmp_p):
+                    os.unlink(tmp_p)
+            except OSError:
+                pass
+            raise
 
     def _append_ledger_unlocked(self, event_type: str, payload: Mapping[str, Any]) -> None:
         entry = {
@@ -115,8 +144,10 @@ class DualModeStateStore:
                 doc = loaded
         ns_map = doc.setdefault("namespaces", {}).setdefault(namespace, {})
         ns_map[key] = dict(value)
-        self._append_ledger_unlocked(f"put:{namespace}:{key}", value)
+        # Commit snapshot atomically BEFORE appending audit ledger so a snapshot write failure
+        # never leaves an orphan ledger entry ahead of the snapshot.
         self._atomic_write_json(doc)
+        self._append_ledger_unlocked(f"put:{namespace}:{key}", value)
 
     def _get_flock_unlocked(self, namespace: str, key: str) -> Optional[Dict[str, Any]]:
         if not os.path.isfile(self.json_path):
@@ -130,9 +161,9 @@ class DualModeStateStore:
         now = time.time()
         payload_txt = json.dumps(dict(value), ensure_ascii=False)
         if self.backend == "sqlite_wal":
-            assert _sqlite3 is not None
-            conn = _sqlite3.connect(self.db_path, timeout=30.0)
+            conn = self._connect_sqlite(autocommit=True)
             try:
+                conn.execute("BEGIN IMMEDIATE;")
                 conn.execute(
                     "INSERT INTO kv_store (namespace, item_key, payload_json, updated_ts) "
                     "VALUES (?, ?, ?, ?) "
@@ -144,7 +175,13 @@ class DualModeStateStore:
                     "INSERT INTO event_ledger (event_type, payload_json, recorded_ts) VALUES (?, ?, ?);",
                     (f"put:{namespace}:{key}", payload_txt, now),
                 )
-                conn.commit()
+                conn.execute("COMMIT;")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+                raise
             finally:
                 conn.close()
             return
@@ -154,8 +191,7 @@ class DualModeStateStore:
 
     def get(self, namespace: str, key: str) -> Optional[Dict[str, Any]]:
         if self.backend == "sqlite_wal":
-            assert _sqlite3 is not None
-            conn = _sqlite3.connect(self.db_path, timeout=30.0)
+            conn = self._connect_sqlite()
             try:
                 row = conn.execute(
                     "SELECT payload_json FROM kv_store WHERE namespace=? AND item_key=?;",
@@ -170,8 +206,7 @@ class DualModeStateStore:
 
     def list_namespace(self, namespace: str) -> Dict[str, Dict[str, Any]]:
         if self.backend == "sqlite_wal":
-            assert _sqlite3 is not None
-            conn = _sqlite3.connect(self.db_path, timeout=30.0)
+            conn = self._connect_sqlite()
             try:
                 rows = conn.execute(
                     "SELECT item_key, payload_json FROM kv_store WHERE namespace=? ORDER BY item_key;",
@@ -195,13 +230,42 @@ class DualModeStateStore:
         key: str,
         mutator: Callable[[Optional[Dict[str, Any]]], Dict[str, Any]],
     ) -> Dict[str, Any]:
-        """Atomic Read-Modify-Write under cross-process lock (non-reentrant safe)."""
-        with exclusive_file_lock(self.lock_path):
-            if self.backend == "sqlite_wal":
-                current = self.get(namespace, key)
+        """Atomic Read-Modify-Write under single BEGIN IMMEDIATE tx (sqlite_wal) or flock (flock_ndjson)."""
+        if self.backend == "sqlite_wal":
+            conn = self._connect_sqlite(autocommit=True)
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                row = conn.execute(
+                    "SELECT payload_json FROM kv_store WHERE namespace=? AND item_key=?;",
+                    (namespace, key),
+                ).fetchone()
+                current = json.loads(row[0]) if row else None
                 updated = dict(mutator(current))
-                self.put(namespace, key, updated)
+                now = time.time()
+                payload_txt = json.dumps(updated, ensure_ascii=False)
+                conn.execute(
+                    "INSERT INTO kv_store (namespace, item_key, payload_json, updated_ts) "
+                    "VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(namespace, item_key) DO UPDATE SET "
+                    "payload_json=excluded.payload_json, updated_ts=excluded.updated_ts;",
+                    (namespace, key, payload_txt, now),
+                )
+                conn.execute(
+                    "INSERT INTO event_ledger (event_type, payload_json, recorded_ts) VALUES (?, ?, ?);",
+                    (f"put:{namespace}:{key}", payload_txt, now),
+                )
+                conn.execute("COMMIT;")
                 return updated
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
+
+        with exclusive_file_lock(self.lock_path):
             current = self._get_flock_unlocked(namespace, key)
             updated = dict(mutator(current))
             self._put_flock_unlocked(namespace, key, updated)
@@ -209,8 +273,7 @@ class DualModeStateStore:
 
     def read_ledger_events(self) -> List[Dict[str, Any]]:
         if self.backend == "sqlite_wal":
-            assert _sqlite3 is not None
-            conn = _sqlite3.connect(self.db_path, timeout=30.0)
+            conn = self._connect_sqlite()
             try:
                 rows = conn.execute(
                     "SELECT event_type, payload_json, recorded_ts FROM event_ledger ORDER BY seq;"

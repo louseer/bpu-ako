@@ -46,12 +46,14 @@ BROADCAST_VAE_ENG = 29
 
 
 def _normalize_l2m_event(ev: Any) -> Dict[str, Any]:
-    """Accept either dict events or tuple events from `extract_mem_occupancy.py`."""
+    """Accept dict events, legacy 9-tuple events, or full 3D-DMA 11-tuple events from `extract_mem_occupancy.py` (F-10)."""
     if isinstance(ev, dict):
         inner = int(ev["inner"])
-        outer = int(ev.get("outer", 1))
-        mid = int(ev.get("mid", 1))
-        tot_b = float(ev.get("tot_b", inner * mid * outer))
+        outer = int(ev.get("outer", ev.get("sz0", 1)))
+        sz1 = int(ev.get("sz1", ev.get("mid", 1)))
+        stride = int(ev.get("stride", ev.get("s0", inner)))
+        s1 = int(ev.get("s1", 0))
+        tot_b = float(ev.get("tot_b", inner * outer * sz1))
         return {
             "t_s": float(ev["t_s"]),
             "t_e": float(ev["t_e"]),
@@ -59,12 +61,16 @@ def _normalize_l2m_event(ev: Any) -> Dict[str, Any]:
             "addr": int(ev["addr"]),
             "inner": inner,
             "outer": outer,
-            "stride": int(ev.get("stride", inner)),
+            "stride": stride,
+            "sz1": max(1, sz1),
+            "s1": s1,
             "tot_b": tot_b,
             "layer": str(ev.get("layer", "")),
         }
     t_s, t_e, is_w, addr_b, inner_b, outer_n, stride_b = ev[:7]
-    tot_b = float(ev[7]) if len(ev) > 7 else float(inner_b * outer_n)
+    sz1 = int(ev[9]) if len(ev) > 9 else 1
+    s1 = int(ev[10]) if len(ev) > 10 else 0
+    tot_b = float(ev[7]) if len(ev) > 7 else float(inner_b * outer_n * max(1, sz1))
     layer = str(ev[8]) if len(ev) > 8 else ""
     return {
         "t_s": float(t_s),
@@ -74,24 +80,25 @@ def _normalize_l2m_event(ev: Any) -> Dict[str, Any]:
         "inner": int(inner_b),
         "outer": int(outer_n),
         "stride": int(stride_b),
+        "sz1": max(1, sz1),
+        "s1": s1,
         "tot_b": tot_b,
         "layer": layer,
     }
 
 
-def expand_l2m_slot_ranges(
+def _expand_2d_slot_ranges(
     addr: int,
     inner: int,
     outer: int,
     stride: int,
     n_slots: int,
-    bytes_per_slot: int = L2M_SLOT_BYTES,
+    bytes_per_slot: int,
 ) -> List[Tuple[int, int]]:
-    """Convert strided byte regions into clipped `[slot_lo, slot_hi)` intervals."""
-    if n_slots <= 0 or inner <= 0:
+    if n_slots <= 0 or inner <= 0 or outer <= 0:
         return []
-    if outer <= 1 or stride <= inner:
-        span = (outer - 1) * stride + inner if outer > 1 else inner
+    if outer == 1 or stride == 0 or (0 < stride <= inner):
+        span = (outer - 1) * max(0, stride) + inner if outer > 1 else inner
         lo = max(0, addr // bytes_per_slot)
         hi = min(n_slots, (addr + span + bytes_per_slot - 1) // bytes_per_slot)
         return [(lo, hi)] if hi > lo else []
@@ -103,6 +110,39 @@ def expand_l2m_slot_ranges(
         if hi > lo:
             ranges.append((lo, hi))
     return ranges
+
+
+def expand_l2m_slot_ranges(
+    addr: int,
+    inner: int,
+    outer: int,
+    stride: int,
+    n_slots: int,
+    bytes_per_slot: int = L2M_SLOT_BYTES,
+    sz1: int = 1,
+    s1: int = 0,
+) -> List[Tuple[int, int]]:
+    """Convert 2D/3D strided byte regions `(inner, sz0=outer, s0=stride, sz1, s1)` into merged `[slot_lo, slot_hi)` intervals (F-10)."""
+    if n_slots <= 0 or inner <= 0 or outer <= 0 or sz1 <= 0:
+        return []
+    if sz1 <= 1 or s1 == 0:
+        return _expand_2d_slot_ranges(addr, inner, outer, stride, n_slots, bytes_per_slot)
+    raw: List[Tuple[int, int]] = []
+    for j in range(sz1):
+        base_j = addr + j * s1
+        raw.extend(_expand_2d_slot_ranges(base_j, inner, outer, stride, n_slots, bytes_per_slot))
+    if len(raw) <= 1:
+        return raw
+    raw.sort()
+    merged: List[Tuple[int, int]] = [raw[0]]
+    for lo, hi in raw[1:]:
+        p_lo, p_hi = merged[-1]
+        if lo <= p_hi:
+            if hi > p_hi:
+                merged[-1] = (p_lo, hi)
+        else:
+            merged.append((lo, hi))
+    return merged
 
 
 def reconstruct_l2m_buffer_lifetimes(
@@ -121,7 +161,14 @@ def reconstruct_l2m_buffer_lifetimes(
 
     for ev in ordered:
         ranges = expand_l2m_slot_ranges(
-            ev["addr"], ev["inner"], ev["outer"], ev["stride"], n_slots, bytes_per_slot
+            ev["addr"],
+            ev["inner"],
+            ev["outer"],
+            ev["stride"],
+            n_slots,
+            bytes_per_slot,
+            sz1=ev.get("sz1", 1),
+            s1=ev.get("s1", 0),
         )
         if not ranges:
             continue
@@ -539,24 +586,36 @@ def extract_l2m_events_from_hbm_hwperf(
                 continue
 
             r = regs[eng]
-            gpr = r.get(0x18, 0) >> 32
+            # F-10: Exact 1:1 ACU 3D DMA register decoding matching `extract_mem_occupancy.py:327-343`
+            r18 = r.get(0x18, 0)
+            gpr = ((r18 >> 32) & 0x1F) | (((r18 >> 37) & 1) << 5)
             _, _, loc = gmap.get(gpr, ("?", "?", "?"))
             if loc != "L2m":
                 continue
 
             r12 = r.get(0x12, 0)
-            inner_b = (((r12 >> 32) & 0xFFFFF) + 1) * 32
-            mid_n = ((r12 >> 16) & 0xFFFF) + 1
-            outer_n = (r12 & 0xFFFF) + 1
-            tot_b = inner_b * mid_n * outer_n
-            stride_b = (r.get(0x13, 0) & 0xFFFFFFFF) * 32
+            inner_b = (((r12 >> 32) & 0x7FFFF) + 1) * 32
+            sz0 = (r12 & 0x1FFF) + 1
+            sz1 = ((r12 >> 16) & 0x1FFF) + 1
+            tot_b = inner_b * sz0 * sz1
+            r13 = r.get(0x13, 0)
+            s0 = (r13 & 0x3FFFFFF) * 32
+            s1 = ((r13 >> 26) & 0x3FFFFFF) * 32
+            off27 = w & 0x7FFFFFF
+            if off27 & (1 << 26):
+                off27 -= 1 << 27
+            ext5 = (w >> 27) & 0x1F
+            if ext5 & 16:
+                ext5 -= 32
+            addr_b = (ext5 << 32) + off27 * 32
             layer_str = emo.lookup_dbg_layer(dbg_bytes, iv_off, wi) if iv_off >= 0 else ""
             is_w = uname.startswith("Store")
             if is_w:
                 l2m_st_bytes += tot_b
             else:
                 l2m_ld_bytes += tot_b
-            l2m_events.append((t_s, t_e, is_w, (w & 0xFFFFFFFF) * 32, inner_b, outer_n, stride_b, tot_b, layer_str))
+            # Emit exact 11-tuple consumed by both `emo.exact_live_occupancy` and `reconstruct_l2m_buffer_lifetimes`
+            l2m_events.append((t_s, t_e, is_w, addr_b, inner_b, sz0, s0, tot_b, layer_str, sz1, s1))
 
     l2m_slots = l2m_cap_bytes // L2M_SLOT_BYTES if l2m_cap_bytes > 0 else 0
     l2m_1us = (

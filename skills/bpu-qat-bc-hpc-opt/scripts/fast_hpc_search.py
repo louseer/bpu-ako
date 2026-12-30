@@ -286,7 +286,6 @@ def _build_variant_bc(
 ) -> Tuple[str, str, Dict[str, Any]]:
     """Build one QAT .bc + converted .bc candidate according to its declarative recipe."""
     from hbdk4.compiler import save
-    from hbdk4.compiler.hpc import Layout, MemorySpace
     from qat_bc_hpc_editor import (
         HpcRegionSpec,
         QatBcHpcEditor,
@@ -511,23 +510,23 @@ def _compile_one_worker(task: Dict[str, Any]) -> Dict[str, Any]:
             compile_kwargs["print_l2m_search_report"] = True
 
         if task.get("cache_dir"):
-            base_cache = os.path.abspath(task["cache_dir"])
-            if base_cache.startswith("/horizon-bucket/"):
-                h_tag = hashlib.sha256(base_cache.encode()).hexdigest()[:10]
-                base_cache = os.path.join(tempfile.gettempdir(), f"hbdk_cache_{os.getuid()}_{h_tag}")
-            lg_tag = f"lg{cand_lg}" if cand_lg is not None else "lgdef"
-            l2m_tag = (
-                "l2mNone"
-                if task["variant"].get("max_l2m_size_none")
-                else (f"l2m{task['max_l2m_bytes']}" if task["max_l2m_bytes"] is not None else "l2mdef")
+            from apply_full_recipe import compute_compile_cache_bucket_name, resolve_compile_cache_dir
+
+            bucket_name = compute_compile_cache_bucket_name(
+                march=str(task["march"]),
+                opt=int(task["opt"]),
+                debug=bool(task.get("debug", True)),
+                enable_hpc=bool(cand_enable_hpc),
+                balance=int(cand_balance),
+                max_layer_group_size=cand_lg,
+                max_l2m_bytes=task["max_l2m_bytes"],
+                max_l2m_size_none=bool(task["variant"].get("max_l2m_size_none")),
+                alloc_l2m_only_for_specified=bool(cand_spec_only),
+                enable_merge_layer=bool(cand_merge_layer),
+                disable_broadcast_const_fold=bool(task.get("disable_broadcast_const_fold", False)),
+                max_time_per_fc=cand_max_time_fc,
             )
-            if cand_spec_only:
-                l2m_tag += "_specOnly"
-            ml_tag = f"_ml{int(cand_merge_layer)}" if cand_merge_layer else ""
-            cand_cache = os.path.join(
-                base_cache, f"ehpc_{int(bool(cand_enable_hpc))}_b{cand_balance}_{lg_tag}_{l2m_tag}{ml_tag}"
-            )
-            os.makedirs(cand_cache, exist_ok=True)
+            cand_cache = resolve_compile_cache_dir(task["cache_dir"], bucket_name)
             compile_kwargs["cache_mode"] = "enable"
             compile_kwargs["cache_path"] = cand_cache
 
@@ -1021,7 +1020,11 @@ def build_pruned_candidates(args: argparse.Namespace) -> List[Dict[str, Any]]:
             if not prefixes:
                 continue
             if "NO_HALO" in cat or "BYPASS" in cat:
-                n_new = int(rx.get("recommended_tiling_n", rx.get("tiling_n_new", 1)))
+                hint = rx.get("recipe_hint") if isinstance(rx.get("recipe_hint"), dict) else {}
+                raw_n_new = hint.get("tiling_n_new")
+                if raw_n_new is None:
+                    raw_n_new = rx.get("recommended_tiling_n", rx.get("tiling_n_new", 1))
+                n_new = int(raw_n_new if raw_n_new is not None else 1)
                 tiling_rx = [(1, max(1, n_new))]
                 rx_regions.append({
                     "name": f"l1m_rx_{idx_rx}",
@@ -1064,7 +1067,10 @@ def build_pruned_candidates(args: argparse.Namespace) -> List[Dict[str, Any]]:
             ml_cand["name"] = f"06m_merge_layer_lg{lg_values[0]}"
         candidates.append(ml_cand)
 
-    if getattr(args, "include_l2m_spec_only", False):
+    from apply_full_recipe import _is_j6m_march
+
+    is_j6m = _is_j6m_march(args.march)
+    if getattr(args, "include_l2m_spec_only", False) and not is_j6m:
         spec_only_cand: Dict[str, Any] = {
             "name": "07a_l2m_spec_only",
             "kind": "graph_passes_only" if (args.enable_graph_passes and has_e0_graph_hits) else "base",
@@ -1076,7 +1082,7 @@ def build_pruned_candidates(args: argparse.Namespace) -> List[Dict[str, Any]]:
             spec_only_cand["name"] = f"07a_l2m_spec_only_lg{lg_values[0]}"
         candidates.append(spec_only_cand)
 
-    if args.include_l2m_none:
+    if args.include_l2m_none and not is_j6m:
         candidates.append({"name": "07_base_l2mNone", "kind": "base", "max_l2m_size_none": True})
         if conv_cnt > 0:
             candidates.append({
@@ -1089,21 +1095,33 @@ def build_pruned_candidates(args: argparse.Namespace) -> List[Dict[str, Any]]:
     return candidates
 
 
-def _task_cache_bucket(task: Dict[str, Any]) -> Tuple[bool, int, Optional[int], Any, bool, bool]:
-    """Return the HBDK compile-cache bucket key for a candidate task.
+def _task_cache_bucket(task: Dict[str, Any]) -> str:
+    """Return the shared R-04 HBDK compile-cache bucket key for a candidate task (F-09)."""
+    from apply_full_recipe import compute_compile_cache_bucket_name
 
-    Candidates sharing the exact same `(enable_hpc, balance, max_layer_group_size,
-    effective_l2m, alloc_l2m_only_for_specified, enable_merge_layer)` share unmodified
-    Layer Group cache entries (empirical 1204T1: 4.9x compile speedup — 38 min warm vs 185+ min cold).
-    """
     var = task["variant"]
     cand_ehpc = bool(var.get("enable_hpc", task["enable_hpc"]))
     cand_bal = int(var.get("balance", task["balance"]))
     cand_lg = var.get("max_layer_group_size", task.get("base_max_layer_group_size"))
-    cand_l2m = None if var.get("max_l2m_size_none") else task["max_l2m_bytes"]
+    cand_l2m_none = bool(var.get("max_l2m_size_none"))
+    cand_l2m = None if cand_l2m_none else task.get("max_l2m_bytes")
     cand_spec_only = bool(var.get("alloc_l2m_only_for_specified", False))
     cand_ml = bool(var.get("enable_merge_layer", task.get("enable_merge_layer", False)))
-    return (cand_ehpc, cand_bal, cand_lg, cand_l2m, cand_spec_only, cand_ml)
+    cand_mt = var.get("max_time_per_fc", task.get("max_time_per_fc"))
+    return compute_compile_cache_bucket_name(
+        march=str(task.get("march", "nash-p")),
+        opt=int(task.get("opt", 2)),
+        debug=bool(task.get("debug", True)),
+        enable_hpc=cand_ehpc,
+        balance=cand_bal,
+        max_layer_group_size=cand_lg,
+        max_l2m_bytes=cand_l2m,
+        max_l2m_size_none=cand_l2m_none,
+        alloc_l2m_only_for_specified=cand_spec_only,
+        enable_merge_layer=cand_ml,
+        disable_broadcast_const_fold=bool(task.get("disable_broadcast_const_fold", False)),
+        max_time_per_fc=cand_mt,
+    )
 
 
 def split_warm_cache_primers(
@@ -1117,7 +1135,7 @@ def split_warm_cache_primers(
     cache cleanly without cold-cache race contention, so all remaining candidates
     in that bucket compile on a warm cache.
     """
-    by_bucket: Dict[Tuple[bool, int, Optional[int], Any, bool, bool], List[Dict[str, Any]]] = collections.defaultdict(list)
+    by_bucket: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
     for t in tasks:
         by_bucket[_task_cache_bucket(t)].append(t)
 
@@ -1218,14 +1236,23 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     args = ap.parse_args(argv)
 
     os.makedirs(args.out_dir, exist_ok=True)
+    from apply_full_recipe import _is_j6m_march, _resolve_j6m_l2m_guard
+
     if args.max_l2m_mb is None and args.ref_hbm and os.path.isfile(args.ref_hbm):
         from qat_bc_graph_passes import inspect_reference_hbm
 
         ref_info = inspect_reference_hbm(args.ref_hbm)
         args.max_l2m_mb = float(ref_info.get("l2m_mib", 0.0))
         print(f"[l2m-lock] Auto-locked --max-l2m-mb={args.max_l2m_mb:g} MiB from --ref-hbm ({args.ref_hbm})")
-    elif args.max_l2m_mb is None and str(args.march or "").strip().lower() in ("j6m", "nash-m", "nash_m", "b30g2", "b30ga"):
+
+    # F-09: Apply J6M guard unconditionally (even when --max-l2m-mb or --ref-hbm was passed)
+    args.max_l2m_mb, args.include_l2m_none = _resolve_j6m_l2m_guard(
+        args.march, args.max_l2m_mb, args.ref_hbm, bool(args.include_l2m_none)
+    )
+    if _is_j6m_march(args.march):
         args.max_l2m_mb = 0.0
+        args.include_l2m_none = False
+        args.include_l2m_spec_only = False
         os.environ["DEV_ENABLE_L2M_WEIGHT"] = "0"
         print(f"[j6m-guard] J6M ({args.march}) has no physical L2M; locked --max-l2m-mb=0 and DEV_ENABLE_L2M_WEIGHT=0")
 

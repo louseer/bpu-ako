@@ -103,9 +103,14 @@ def _synthesize_executable_guard_rule(
     platforms: Sequence[str],
     reason: str,
 ) -> Optional[Dict[str, Any]]:
-    active_keys = sorted(k for k, v in env_diff.items() if str(v).lower() in ("1", "true", "on"))
-    if len(active_keys) == 1:
-        ek = active_keys[0]
+    # Include ALL changed keys (including falsy `"0"` overrides like `TRANS_AAE_SHARE_PORT=0` and numeric thresholds)
+    changed_items = sorted(
+        (str(k).strip(), str(v).strip())
+        for k, v in env_diff.items()
+        if str(k).strip() and str(v).strip() != ""
+    )
+    if len(changed_items) == 1:
+        ek, ev = changed_items[0]
         return {
             "rule_id": f"guard_{card_id.replace('-', '_')}",
             "card_id": card_id,
@@ -113,17 +118,18 @@ def _synthesize_executable_guard_rule(
             "kind": "env_forbidden" if severity == "HARD_BLOCK" else "env_warn",
             "platforms": list(platforms),
             "env_key": ek,
-            "bad_values": [str(env_diff[ek])],
+            "bad_values": [ev],
             "message": f"[{card_id}] {reason}",
         }
-    if len(active_keys) >= 2:
+    if len(changed_items) >= 2:
         return {
             "rule_id": f"guard_{card_id.replace('-', '_')}",
             "card_id": card_id,
             "severity": severity,
             "kind": "mutex_pair" if severity == "HARD_BLOCK" else "env_combo_warn",
             "platforms": list(platforms),
-            "env_keys": active_keys[:4],
+            "env_keys": [k for k, _ in changed_items],
+            "env_values": {k: v for k, v in changed_items},
             "message": f"[{card_id}] {reason}",
         }
     return None

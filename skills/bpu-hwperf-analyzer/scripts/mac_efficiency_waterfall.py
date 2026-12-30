@@ -145,44 +145,65 @@ def exact_concurrency_apportion(
     idle_windows: Sequence[Tuple[float, float]],
     unit_intervals: Mapping[str, Sequence[Tuple[float, float]]],
 ) -> Tuple[Dict[str, float], float]:
-    """Apportion `idle_windows` across concurrent non-TAE units via exact `1/k` sweep-line.
+    """Apportion `idle_windows` across concurrent non-TAE units via true O(N log N) event sweep-line (HWPERF-09).
 
     Returns `(shares_by_unit, pure_bubble_us)` where:
       `sum(shares_by_unit.values()) + pure_bubble_us == union_len(idle_windows)`.
     """
-    clipped: Dict[str, List[Tuple[float, float]]] = {}
-    coords = set()
-    m_idle = merge_intervals(idle_windows)
-    for s, e in m_idle:
-        coords.add(s)
-        coords.add(e)
-    for unit, ivs in unit_intervals.items():
-        c_ivs = intersect_intervals(m_idle, ivs)
-        clipped[unit] = c_ivs
-        for s, e in c_ivs:
-            coords.add(s)
-            coords.add(e)
-
     shares: Dict[str, float] = {u: 0.0 for u in unit_intervals}
-    pure_bubble = 0.0
-    pts = sorted(coords)
-    if len(pts) < 2:
+    m_idle = merge_intervals(idle_windows)
+    if not m_idle:
         return shares, 0.0
 
-    for t0, t1 in zip(pts[:-1], pts[1:]):
-        dt = t1 - t0
-        if dt <= EPS_US:
-            continue
-        mid = 0.5 * (t0 + t1)
-        if not any(s <= mid <= e for s, e in m_idle):
-            continue
-        active = [u for u, ivs in clipped.items() if any(s <= mid <= e for s, e in ivs)]
-        if not active:
-            pure_bubble += dt
-        else:
-            w = dt / float(len(active))
-            for u in active:
-                shares[u] += w
+    # Sweep events: `(timestamp, kind, delta)` where kind == -1 is idle window, kind >= 0 is unit index.
+    unit_names = list(unit_intervals.keys())
+    events: List[Tuple[float, int, int]] = []
+    for s, e in m_idle:
+        events.append((s, -1, 1))
+        events.append((e, -1, -1))
+    for u_idx, unit in enumerate(unit_names):
+        c_ivs = intersect_intervals(m_idle, unit_intervals[unit])
+        for s, e in c_ivs:
+            events.append((s, u_idx, 1))
+            events.append((e, u_idx, -1))
+
+    if not events:
+        return shares, 0.0
+
+    events.sort(key=lambda item: item[0])
+    idle_depth = 0
+    unit_depth = [0] * len(unit_names)
+    active_unit_indices: set[int] = set()
+    pure_bubble = 0.0
+
+    n_ev = len(events)
+    idx = 0
+    prev_t = events[0][0]
+    while idx < n_ev:
+        cur_t = events[idx][0]
+        dt = cur_t - prev_t
+        if dt > EPS_US and idle_depth > 0:
+            n_act = len(active_unit_indices)
+            if n_act == 0:
+                pure_bubble += dt
+            else:
+                w = dt / float(n_act)
+                for u_i in active_unit_indices:
+                    shares[unit_names[u_i]] += w
+        while idx < n_ev and events[idx][0] == cur_t:
+            _, kind, delta = events[idx]
+            if kind == -1:
+                idle_depth += delta
+            else:
+                new_d = unit_depth[kind] + delta
+                unit_depth[kind] = new_d
+                if new_d > 0:
+                    active_unit_indices.add(kind)
+                else:
+                    active_unit_indices.discard(kind)
+            idx += 1
+        prev_t = cur_t
+
     return shares, pure_bubble
 
 
@@ -343,11 +364,12 @@ def _compute_ideal_mac_us(
 
 
 def _extract_spill_ratios(l2_payload: Optional[Mapping[str, Any]]) -> Tuple[float, float, Optional[float]]:
+    """Compute DDR-activation spill share out of total LOAD/STORE traffic (DDR + L2M — HWPERF-07)."""
     if not isinstance(l2_payload, Mapping):
         return 0.0, 0.0, None
     s = l2_payload.get("summary") or {}
-    ld_tot = float(s.get("ddr_ld_total_mb") or 0.0)
-    st_tot = float(s.get("ddr_st_total_mb") or 0.0)
+    ld_tot = float(s.get("ddr_ld_total_mb") or 0.0) + float(s.get("l2m_ld_mb") or 0.0)
+    st_tot = float(s.get("ddr_st_total_mb") or 0.0) + float(s.get("l2m_st_mb") or 0.0)
     ld_act = float(s.get("ddr_ld_act_mb") or 0.0)
     st_act = float(s.get("ddr_st_act_mb") or 0.0)
     ld_wt = s.get("ddr_ld_wt_mb")
@@ -507,11 +529,15 @@ def analyze_mac_waterfall(
                 "end": s2.get("t_end", span_us),
                 "busy_total": [float(s2.get("busy_us") or span_us)],
                 "unit_busy_total": [dict(s2.get("unit_us") or {})],
-                "ops_core": [ops_per_core] if ops_per_core > 0 else [],
+                "ops_core": [ops_per_core] * reported_n_cores if ops_per_core > 0 else [],
                 "ops_wholechip": ops_v,
             })
+    # HWPERF-07: Preserve all reported cores in `_compute_ideal_mac_us` even when L2 ACU fallback
+    # only captured core 0's timeline, and explicitly flag `core0_only=True` with skew caveat.
+    core0_only = bool(reported_n_cores > 1 and n_cores == 1)
+    ops_n_cores = reported_n_cores if core0_only else n_cores
     raw_ideal_us, defined_ops, equiv_int8_ops, tiers_acc, has_tiers = _compute_ideal_mac_us(
-        segments, per_core_peaks, n_cores
+        segments, per_core_peaks, ops_n_cores
     )
 
     # Per-core exact timeline partition -> averaged across cores so identity holds exactly
@@ -573,6 +599,13 @@ def analyze_mac_waterfall(
 
     whole_chip_obj: Dict[str, Any] = {
         "timeline_source": timeline_source,
+        "core0_only": core0_only,
+        "multicore_skew_caveat": (
+            f"L2 ACU fallback captured core 0 only out of {reported_n_cores} reported cores; "
+            "inter-core tail_skew_us may be understated."
+            if core0_only
+            else None
+        ),
         "span_us": round(span_us, 6),
         "tae_busy_us": round(tae_busy_mean, 6),
         "ideal_mac_us": round(raw_ideal_us, 6),

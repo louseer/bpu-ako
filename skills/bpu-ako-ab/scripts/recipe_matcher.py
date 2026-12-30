@@ -47,6 +47,7 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
+import ako_contracts as _ac  # noqa: E402
 import compiler_presets as _presets  # noqa: E402
 import kb_config as _kb_config  # noqa: E402
 import toolchain_probe as _tp  # noqa: E402
@@ -68,23 +69,9 @@ TIER_RANK_ORDER = {
     "COLD_START_AKO": 3,
 }
 
-L2M_COMPILE_OPT_KEYS = frozenset({
-    "max_l2m_size",
-    "max_l2m_mb",
-    "l2m_size",
-    "l2m_mb",
-    "core_num",
-    "cores",
-    "num_cores",
-})
+L2M_COMPILE_OPT_KEYS = _ac.LOCKED_CONTRACT_KEY_SET
 INACTIVE_RECIPE_STATUSES = frozenset({"superseded", "deprecated", "quarantined_test", "archived"})
-MULTICORE_ENV_EXCLUSIONS = frozenset({
-    "DEV_SPLITINFO_PATH",
-    "HBDK_POST_SCG_SYNC_ELIDE",
-    "HBDK_SYNC_POST_ELIDE_OPT",
-    "HBDK_SCG_INTERNAL_OUTPUT_COMPOSE",
-    "MAX_SYNC_LAYERS",
-})
+MULTICORE_ENV_EXCLUSIONS = _ac.FORBIDDEN_MULTICORE_ENV_KEYS
 
 
 def _sha256_file(path: str) -> str:
@@ -435,7 +422,9 @@ def _passes_hard_filters(
         return False, f"backend={entry.get('backend')}!=qat_bc"
     entry_march = _canon_march(entry.get("march"))
     target_march = _canon_march(march)
-    if target_march and entry_march and entry_march != target_march:
+    if target_march and not entry_march:
+        return False, "missing_march"
+    if target_march and entry_march != target_march:
         if not (entry_march in _B30PA_SIBLING_MARCHES and target_march in _B30PA_SIBLING_MARCHES):
             return False, f"march={entry_march}!={target_march}"
     entry_tier = str(entry.get("tier") or "e0").lower()
@@ -744,8 +733,8 @@ def load_and_prune_seed_recipe(
     def _load_asset_json(rel: Optional[str], default: Dict[str, Any]) -> Dict[str, Any]:
         if not rel:
             return copy.deepcopy(default)
-        abs_p = rel if os.path.isabs(rel) else os.path.join(recipes_root, rel)
-        if not os.path.isfile(abs_p):
+        abs_p = _ac.safe_under(recipes_root, rel)
+        if not abs_p or not os.path.isfile(abs_p):
             return copy.deepcopy(default)
         return _read_json(abs_p)
 
@@ -756,24 +745,19 @@ def load_and_prune_seed_recipe(
     )
     raw_opts = _load_asset_json(stage2.get("compile_opts_file"), {})
 
-    # Optional bc_patch.py path
+    # Optional bc_patch.py path (contained strictly inside recipes_root)
     bc_patch_rel = stage1.get("patch_py") or stage1.get("bc_patch_file")
     bc_patch_abs = None
     if bc_patch_rel:
-        cand_patch = bc_patch_rel if os.path.isabs(bc_patch_rel) else os.path.join(recipes_root, bc_patch_rel)
-        if os.path.isfile(cand_patch):
+        cand_patch = _ac.safe_under(recipes_root, bc_patch_rel)
+        if cand_patch and os.path.isfile(cand_patch):
             bc_patch_abs = cand_patch
 
     # 1. Sanitize equiv_spec (protect E0 trunk purity unless --allow-e1-seed)
     pruned_equiv = copy.deepcopy(raw_equiv)
     stripped_e1_flags: List[str] = []
     if not allow_e1_seed:
-        for k in (
-            "allow_e1_commute",
-            "allow_e1_rmsnorm_fusion",
-            "allow_e1_mixed_out_fq",
-            "allow_e1_linear_shaping",
-        ):
+        for k in _ac.E1_ONLY_EQUIV_SPEC_KEYS:
             if pruned_equiv.get(k):
                 stripped_e1_flags.append(k)
             if k in pruned_equiv:

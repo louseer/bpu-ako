@@ -378,12 +378,29 @@ def generate_all_in_one_html(
             for tw in vr.get("tile_windows", []):
                 for ev in tw.get("events", []):
                     ev["seg"] = remap.get(ev["seg"], len(canonical_segs) - 1)
+    import re as _re
+
     report_obj = {"title": title, "variants": normalized}
-    safe_json = json.dumps(report_obj, separators=(",", ":"), ensure_ascii=False).replace("</", "<\\/")
-    safe_title = (
-        title.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+    raw_json = json.dumps(report_obj, separators=(",", ":"), ensure_ascii=False)
+    # HWPERF-02: Escape `</`, `<!--`, and `<script` inside inline <script> JSON payload
+    safe_json = (
+        _re.sub(r"(?i)<(/?script|!--)", lambda m: "<\\" + m.group(1), raw_json)
+        .replace("</", "<\\/")
     )
-    html_str = HTML_TEMPLATE.replace("__PAGE_TITLE__", safe_title).replace("__REPORT_JSON__", safe_json)
+    safe_title = (
+        title.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+        .replace("'", "&#39;")
+    )
+    # Single-pass placeholder substitution prevents `--title` containing `__REPORT_JSON__` from expanding JSON in `<title>`
+    _repl = {"__PAGE_TITLE__": safe_title, "__REPORT_JSON__": safe_json}
+    html_str = _re.sub(
+        r"__PAGE_TITLE__|__REPORT_JSON__",
+        lambda m: _repl[m.group(0)],
+        HTML_TEMPLATE,
+    )
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     with open(out_path, "w", encoding="utf-8") as fh:
         fh.write(html_str)

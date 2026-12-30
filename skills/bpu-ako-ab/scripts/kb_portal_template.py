@@ -1383,6 +1383,20 @@ PORTAL_JS = r"""
       .replace(/'/g, "&#39;");
   }
 
+  function safeHttpUrl(u) {
+    try {
+      const parsed = new URL(String(u || "").trim(), window.location.href);
+      if (parsed.protocol === "https:" || parsed.protocol === "http:") return parsed.href;
+    } catch (_) {}
+    return "";
+  }
+
+  const COPY_REGISTRY = new Map();
+  function registerCopyPayload(key, txt) {
+    COPY_REGISTRY.set(String(key), String(txt == null ? "" : txt));
+    return String(key);
+  }
+
   function fmtUs(v) {
     if (typeof v !== "number" || !isFinite(v)) return "-";
     return v >= 10000 ? (v / 1000).toFixed(2) + " ms (" + v.toFixed(1) + " μs)" : v.toFixed(1) + " μs";
@@ -1487,7 +1501,8 @@ PORTAL_JS = r"""
         recipes: (DATA.recipes || []).filter(r => recipeQueryHit(r, q)).length,
         cards: (DATA.cards || []).filter(c => cardQueryHit(c, q)).length,
         models: (DATA.models || []).filter(m => modelQueryHit(m, q)).length,
-        exps: (DATA.experiments || []).filter(e => expQueryHit(e, q)).length
+        exps: (DATA.experiments || []).filter(e => expQueryHit(e, q)).length,
+        envs: (((DATA.compiler_capabilities || {}).env_entries) || []).filter(ev => envQueryHit(ev, q)).length
       });
     }
   };
@@ -1905,13 +1920,16 @@ PORTAL_JS = r"""
           <td class="mono">${(r.signature && r.signature.op_count) || "-"}</td>
           <td><div style="display:flex;gap:4px;flex-wrap:wrap">${badges.join("") || "-"}</div></td>
           <td class="mono" style="font-size:11.5px">${esc((r.exported_at_utc || "").replace("T", " ").replace("Z", ""))}</td>
-          <td onclick="event.stopPropagation()"><button class="btn btn-sm" onclick="openRecipeDrawer('${esc(r.id)}')">详情 / 源码</button></td>
+          <td data-stop-prop="1"><button type="button" class="btn btn-sm" data-open-recipe="${esc(r.id)}">详情 / 源码</button></td>
         </tr>
       `;
     }).join("");
 
     tbody.querySelectorAll("tr[data-rid]").forEach(tr =>
-      tr.addEventListener("click", () => openRecipeDrawer(tr.dataset.rid))
+      tr.addEventListener("click", e => {
+        if (e.target && e.target.closest && e.target.closest("[data-stop-prop]")) return;
+        openRecipeDrawer(tr.dataset.rid);
+      })
     );
     tbody.querySelectorAll(".diff-chk").forEach(chk => {
       chk.addEventListener("change", () => {
@@ -2080,7 +2098,7 @@ PORTAL_JS = r"""
               ${list.map(c => {
                 const km = KIND_META[c.kind] || KIND_META.candidate_cards;
                 const rv = state.workbench.reviews[c.id];
-                return `<tr onclick="openCardDrawer('${esc(c.id)}')">
+                return `<tr data-open-card="${esc(c.id)}">
                   <td><span class="chip"><span class="chip-dot" style="background:${km.color}"></span>${km.icon} ${km.label}</span></td>
                   <td><span class="chip">${esc(c.origin)}</span></td>
                   <td><b>${esc(c.title)}</b><div class="mono panel-sub">${esc(c.id)}</div>${cardScopeBadge(c)}</td>
@@ -2103,7 +2121,7 @@ PORTAL_JS = r"""
       const fams = (c.families || []).filter(f => f !== "generic_bpu");
       const showFams = fams.length ? fams : ["generic_bpu"];
       return `
-        <article class="k-card" onclick="openCardDrawer('${esc(c.id)}')">
+        <article class="k-card" data-open-card="${esc(c.id)}">
           <div class="k-card-top">
             <span class="chip"><span class="chip-dot" style="background:${km.color}"></span>${km.icon} ${km.label}</span>
             <div style="display:flex;gap:5px;flex-wrap:wrap">
@@ -2164,8 +2182,8 @@ PORTAL_JS = r"""
             <span class="chip">修复 ${rep}</span>
           </div>
           <div style="display:flex;gap:6px;margin-top:auto;padding-top:4px;flex-wrap:wrap">
-            <button class="btn btn-sm" onclick="jumpToCardsFilter({family:'${esc(f.key)}',kind:''})">查看家族卡片</button>
-            ${f.digest_md ? `<button class="btn btn-sm" onclick="openFamilyBriefDrawer('${esc(f.key)}')">阅读家族 Digest</button>` : ""}
+            <button type="button" class="btn btn-sm" data-jump-family="${esc(f.key)}">查看家族卡片</button>
+            ${f.digest_md ? `<button type="button" class="btn btn-sm" data-open-family-brief="${esc(f.key)}">阅读家族 Digest</button>` : ""}
           </div>
         </div>
       `;
@@ -2188,10 +2206,10 @@ PORTAL_JS = r"""
     tbody.innerHTML = list.map(m => {
       const hasR = (m.recipes || []).length > 0;
       const recBadge = hasR
-        ? m.recipes.map(r => `<button class="btn btn-sm" onclick="event.stopPropagation();openRecipeDrawer('${esc(r.id)}')">✓ ${esc(r.tier.toUpperCase())} ${typeof r.gain_pct === "number" ? r.gain_pct.toFixed(2) + "%" : ""}</button>`).join(" ")
+        ? m.recipes.map(r => `<button type="button" class="btn btn-sm" data-stop-prop="1" data-open-recipe="${esc(r.id)}">✓ ${esc(r.tier.toUpperCase())} ${typeof r.gain_pct === "number" ? r.gain_pct.toFixed(2) + "%" : ""}</button>`).join(" ")
         : `<span class="st-badge"><span class="chip-dot st-dot-warn"></span>待封板配方</span>`;
       return `
-        <tr onclick="openModelDrawer('${esc(m.model_id)}')">
+        <tr data-open-model="${esc(m.model_id)}">
           <td><b>${esc(m.model_id)}</b></td>
           <td><span class="chip"><span class="chip-dot" style="background:${FAMILY_COLORS[m.family] || 'var(--series-1)'}"></span>${esc(m.family)}</span><div class="panel-sub">${esc(m.group || "")}</div></td>
           <td>${esc(m.platform)}<div class="panel-sub">${esc(m.march)}</div></td>
@@ -2249,25 +2267,26 @@ PORTAL_JS = r"""
 ~/.claude/skills/bpu-ako-ab/scripts/ako explore \\
   --workspace ~/ako/exp_new --chip ${plat.toLowerCase()} --compile-fabric aidi`;
 
+    const simCopyKey = registerCopyPayload("sim_cli_cmd", cliCmd);
     document.getElementById("simResults").innerHTML = `
       <div class="kv-grid">
         <div class="kv-cell"><div class="k">推断结构家族</div><div class="v">${esc(targetFam || "generic_bpu（输入关键字或选择家族细化）")}</div></div>
-        <div class="kv-cell"><div class="k">同族已封板配方</div><div class="v">${famRecipes.length} 个 ${famRecipes.map(r => r.model_id).slice(0, 2).join(", ")}</div></div>
+        <div class="kv-cell"><div class="k">同族已封板配方</div><div class="v">${famRecipes.length} 个 ${esc(famRecipes.map(r => r.model_id).slice(0, 2).join(", "))}</div></div>
         <div class="kv-cell"><div class="k">命中正向候选卡</div><div class="v">${relCards.filter(c => c.kind === "candidate_cards").length} 张</div></div>
         <div class="kv-cell"><div class="k">命中负例护栏</div><div class="v">${relCards.filter(c => c.kind === "negative_patterns").length} 张</div></div>
       </div>
       <div class="charts-2col" style="margin-bottom:8px">
         <div class="kv-cell">
           <div class="k" style="margin-bottom:6px"><b>优先推荐正向卡 (Top 5)</b></div>
-          ${topPos.map(c => `<div style="margin-bottom:5px"><a href="javascript:void(0)" onclick="openCardDrawer('${esc(c.id)}')">▲ ${esc(c.title.slice(0, 88))}</a></div>`).join("") || "<span class='panel-sub'>暂无</span>"}
+          ${topPos.map(c => `<div style="margin-bottom:5px"><a href="#" data-open-card="${esc(c.id)}">▲ ${esc(c.title.slice(0, 88))}</a></div>`).join("") || "<span class='panel-sub'>暂无</span>"}
         </div>
         <div class="kv-cell">
           <div class="k" style="margin-bottom:6px"><b>必看负例护栏 (Top 4)</b></div>
-          ${topNeg.map(c => `<div style="margin-bottom:5px"><a href="javascript:void(0)" onclick="openCardDrawer('${esc(c.id)}')">✕ ${esc(c.title.slice(0, 88))}</a></div>`).join("") || "<span class='panel-sub'>暂无</span>"}
+          ${topNeg.map(c => `<div style="margin-bottom:5px"><a href="#" data-open-card="${esc(c.id)}">✕ ${esc(c.title.slice(0, 88))}</a></div>`).join("") || "<span class='panel-sub'>暂无</span>"}
         </div>
       </div>
       <pre class="code-block">${esc(cliCmd)}</pre>
-      <button class="btn btn-sm" onclick="copyText(${JSON.stringify(cliCmd)},'已复制三联检索与热启动命令')">复制三联 CLI 命令</button>
+      <button type="button" class="btn btn-sm" data-copy-key="${esc(simCopyKey)}" data-copy-msg="已复制三联检索与热启动命令">复制三联 CLI 命令</button>
     `;
   }
 
@@ -2286,9 +2305,11 @@ PORTAL_JS = r"""
         </div>
         <div style="margin-top:6px;display:flex;gap:8px;flex-wrap:wrap">
           ${(s.urls || []).map((u, idx) => {
-            const label = u.includes("hviz.aidi.hobot.cc") ? `hviz 报告 #${idx + 1} ↗` : (u.includes("feishu.cn") ? `飞书文档 #${idx + 1} ↗` : `链接 #${idx + 1} ↗`);
-            return `<a class="btn btn-sm" href="${esc(u)}" target="_blank" rel="noopener">${label}</a>`;
-          }).join("") || "<span class='panel-sub'>无外链</span>"}
+            const safeU = safeHttpUrl(u);
+            if (!safeU) return "";
+            const label = safeU.includes("hviz.aidi.hobot.cc") ? `hviz 报告 #${idx + 1} ↗` : (safeU.includes("feishu.cn") ? `飞书文档 #${idx + 1} ↗` : `链接 #${idx + 1} ↗`);
+            return `<a class="btn btn-sm" href="${esc(safeU)}" target="_blank" rel="noopener">${label}</a>`;
+          }).filter(Boolean).join("") || "<span class='panel-sub'>无外链</span>"}
         </div>
       </div>
     `).join("") || "<div class='panel-sub'>暂无交付契约历史</div>";
@@ -2397,7 +2418,7 @@ PORTAL_JS = r"""
               <div class="mono" style="font-size:12px"><b>${esc(id)}</b> <span class="st-badge">${esc(v.status || "Note")}</span> ${v.persisted ? "<span class='chip'>已落盘</span>" : "<span class='chip'>待回写</span>"}</div>
               ${v.note ? `<div class="panel-sub" style="margin-top:3px">${esc(v.note)}</div>` : ""}
             </div>
-            <button class="btn btn-sm" onclick="removeReview('${esc(id)}')">移除</button>
+            <button type="button" class="btn btn-sm" data-remove-review="${esc(id)}">移除</button>
           </div>
         `).join("");
       }
@@ -2409,7 +2430,7 @@ PORTAL_JS = r"""
               <div><span class="chip">${esc(d.kind)}</span> <b>${esc(d.id)}</b></div>
               <div class="panel-sub">${esc(d.title)}</div>
             </div>
-            <button class="btn btn-sm" onclick="removeDraft(${idx})">删除</button>
+            <button type="button" class="btn btn-sm" data-remove-draft="${idx}">删除</button>
           </div>
         `).join("");
       }
@@ -2504,7 +2525,7 @@ python3 ~/.claude/skills/bpu-ako-ab/scripts/ako_unified_driver.py kb-portal --bu
             ${REVIEW_STATUSES.map(s => `<option value="${s.val}" ${cur.status === s.val ? "selected" : ""}>${s.label}</option>`).join("")}
           </select>
           <input type="text" id="rvNote" value="${esc(cur.note || "")}" placeholder="填写审阅批注（如：建议升为家族默认基线 / 待 4.16.2 复测）" style="flex:1;min-width:220px;background:var(--surface-1);border:1px solid var(--border);color:var(--text-primary);border-radius:6px;padding:5px 9px;font-size:12.5px" />
-          <button class="btn btn-primary btn-sm" onclick="saveItemReview('${esc(targetId)}')">保存标记</button>
+          <button type="button" class="btn btn-primary btn-sm" data-save-review="${esc(targetId)}">保存标记</button>
         </div>
       </div>
     `;
@@ -2534,6 +2555,9 @@ python3 ~/.claude/skills/bpu-ako-ab/scripts/ako_unified_driver.py kb-portal --bu
     const reproRetrain = `MODEL_BC=/path/to/${r.model_id}_retrain_qat.bc REF_HBM=/path/to/ref_retrain.hbm \\\n  "$AKO_RECIPE_KB"/${r.script_path} ./out/${r.model_id}_retrain.hbm`;
     const warmStart = `python3 -I ~/.claude/skills/bpu-ako-ab/scripts/init_workspace.py \\\n  --dir ~/ako/exp_new --name exp_new --backend qat_bc \\\n  --qat-bc /path/to/new_model_qat.bc \\\n  --seed-recipe "$AKO_RECIPE_KB"/${r.yaml_path} --require-e0-bitwise`;
 
+    const kStrict = registerCopyPayload("recipe_repro_strict", reproStrict);
+    const kRetrain = registerCopyPayload("recipe_repro_retrain", reproRetrain);
+    const kWarm = registerCopyPayload("recipe_warm_start", warmStart);
     const envEntries = Object.entries(r.explicit_env || {});
     const statusBanner = (r.status && r.status !== "active")
       ? `<div class="panel" style="border-color:var(--border-strong);background:var(--surface-2);margin-bottom:12px">${recipeStatusBadge(r)} &nbsp;<span>${esc(r.status === "superseded" ? `该配方已被更快的同模型配方 ${r.superseded_by || ""} 取代，默认不参与路由匹配。` : `测试隔离原因：${r.quarantine_reason || "非生产测试条目"}`)}</span></div>`
@@ -2566,9 +2590,9 @@ ${esc(reproRetrain)}
 # 3) 跨模型热启动种子 (Tier 2)
 ${esc(warmStart)}</pre>
         <div style="display:flex;gap:6px;flex-wrap:wrap">
-          <button class="btn btn-sm" onclick="copyText(${JSON.stringify(reproStrict)},'已复制严格复现命令')">复制严格复现</button>
-          <button class="btn btn-sm" onclick="copyText(${JSON.stringify(reproRetrain)},'已复制重训 Replay 命令')">复制重训 Replay</button>
-          <button class="btn btn-sm" onclick="copyText(${JSON.stringify(warmStart)},'已复制热启动命令')">复制热启动命令</button>
+          <button type="button" class="btn btn-sm" data-copy-key="${esc(kStrict)}" data-copy-msg="已复制严格复现命令">复制严格复现</button>
+          <button type="button" class="btn btn-sm" data-copy-key="${esc(kRetrain)}" data-copy-msg="已复制重训 Replay 命令">复制重训 Replay</button>
+          <button type="button" class="btn btn-sm" data-copy-key="${esc(kWarm)}" data-copy-msg="已复制热启动命令">复制热启动命令</button>
         </div>
       </div>
 
@@ -2642,8 +2666,8 @@ ${esc(warmStart)}</pre>
       <div style="display:flex;align-items:center;justify-content:space-between;margin:12px 0 4px">
         <b style="font-size:12.5px">原始 YAML 源码（内嵌预览，无 hviz 452）</b>
         <div style="display:flex;gap:6px">
-          <button class="btn btn-sm" onclick="copyText(${JSON.stringify(c.yaml_text || "")},'已复制卡片 YAML')">复制 YAML</button>
-          <button class="btn btn-sm" onclick="downloadCardYaml('${esc(c.id)}')">下载 .yaml</button>
+          <button type="button" class="btn btn-sm" data-copy-key="${esc(registerCopyPayload("card_yaml", c.yaml_text || ""))}" data-copy-msg="已复制卡片 YAML">复制 YAML</button>
+          <button type="button" class="btn btn-sm" data-download-card-yaml="${esc(c.id)}">下载 .yaml</button>
         </div>
       </div>
       <pre class="code-block">${esc(c.yaml_text || "# YAML text unavailable")}</pre>
@@ -2660,10 +2684,11 @@ ${esc(warmStart)}</pre>
   window.openFamilyBriefDrawer = function(fkey) {
     const f = (DATA.families || []).find(x => x.key === fkey);
     if (!f) return;
+    const kDigest = registerCopyPayload("family_digest_md", f.digest_md || "");
     openDrawer(`家族 Digest：${f.key}`, f.label, `
       <div style="margin-bottom:8px;display:flex;gap:6px">
-        <button class="btn btn-sm" onclick="copyText(${JSON.stringify(f.digest_md || "")},'已复制家族 README.md')">复制 Markdown</button>
-        <button class="btn btn-sm" onclick="closeDrawer();jumpToCardsFilter({family:'${esc(f.key)}',kind:''})">筛选此家族卡片</button>
+        <button type="button" class="btn btn-sm" data-copy-key="${esc(kDigest)}" data-copy-msg="已复制家族 README.md">复制 Markdown</button>
+        <button type="button" class="btn btn-sm" data-close-and-jump-family="${esc(f.key)}">筛选此家族卡片</button>
       </div>
       <pre class="code-block" style="max-height:72vh;white-space:pre-wrap">${esc(f.digest_md || "")}</pre>
     `);
@@ -2681,7 +2706,7 @@ ${esc(warmStart)}</pre>
       </div>
       ${m.notes ? `<div class="kv-cell" style="margin-bottom:10px"><div class="k">项目结论 / 备注</div><div style="margin-top:4px">${esc(m.notes)}</div></div>` : ""}
       ${m.bc_path ? `<div class="kv-cell" style="margin-bottom:10px"><div class="k">参考 QAT BC 路径</div><div class="mono" style="font-size:11.5px;margin-top:3px;word-break:break-all">${esc(m.bc_path)}</div></div>` : ""}
-      ${(m.docs || []).length ? `<div style="margin-bottom:12px;display:flex;gap:6px;flex-wrap:wrap">${m.docs.map((u, i) => `<a class="btn btn-sm" href="${esc(u)}" target="_blank" rel="noopener">关联文档/报告 #${i + 1} ↗</a>`).join("")}</div>` : ""}
+      ${(m.docs || []).length ? `<div style="margin-bottom:12px;display:flex;gap:6px;flex-wrap:wrap">${m.docs.map((u, i) => { const su = safeHttpUrl(u); return su ? `<a class="btn btn-sm" href="${esc(su)}" target="_blank" rel="noopener">关联文档/报告 #${i + 1} ↗</a>` : ""; }).filter(Boolean).join("")}</div>` : ""}
       ${(m.experiments || []).length ? `<div style="margin-bottom:12px"><div class="panel-sub"><b>关联实验 (${m.experiments.length})</b></div><div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:5px">${m.experiments.map(e => `<span class="chip mono">${esc(e)}</span>`).join("")}</div></div>` : ""}
       ${(m.norm_mod_prefixes || []).length ? `<div style="margin-bottom:10px"><div class="panel-sub"><b>归一化模块前缀 (Top ${m.norm_mod_prefixes.length})</b></div><pre class="code-block">${esc(m.norm_mod_prefixes.join("\n"))}</pre></div>` : ""}
     `);
@@ -2769,12 +2794,13 @@ ${esc(warmStart)}</pre>
         } catch (_) {}
       }
       const newerRev = latestRev && latestRev !== (m.revision_filename || "");
+      const safeLatestUrl = safeHttpUrl(latestUrl);
       if (recChanged || cardsChanged || newerRev) {
         txt.innerHTML = esc(
           `检测到 OE-bucket 有更新！Recipe Index: ${liveRec.exported_at_utc} (${liveRec.total_recipes} 配方)` +
           (liveCards ? ` · Cards Index: ${liveCards.generated_at_utc} (${(liveCards.cards || []).length} 卡片)` : "") +
           (latestRev ? ` · 最新版本：${latestRev}` : "")
-        ) + (latestUrl ? ` &nbsp;<a href="${esc(latestUrl)}" style="color:var(--accent);font-weight:600">立即打开最新 Portal ↗</a>` : "");
+        ) + (safeLatestUrl ? ` &nbsp;<a href="${esc(safeLatestUrl)}" style="color:var(--accent);font-weight:600">立即打开最新 Portal ↗</a>` : "");
         banner.classList.add("show");
       } else {
         txt.textContent = `当前 Portal 与 OE-bucket 完全同步（Recipe Index: ${m.recipe_index_exported_at || "-"}，Cards Index: ${m.cards_index_generated_at || "-"}）。`;
@@ -2834,7 +2860,7 @@ ${esc(warmStart)}</pre>
         tabs.innerHTML =
           `<span>搜索 <b>“${esc(document.getElementById("globalSearch").value.trim())}”</b> 共命中 <b>${totalHits}</b> 条：</span>` +
           pills.map(p =>
-            `<button type="button" class="pill-toggle ${state.view === p.view ? "active" : ""}" onclick="switchView('${p.view}');closeSearchDropdown()">${p.label}</button>`
+            `<button type="button" class="pill-toggle ${state.view === p.view ? "active" : ""}" data-switch-view="${esc(p.view)}">${esc(p.label)}</button>`
           ).join("");
         strip.classList.add("show");
       }
@@ -3025,6 +3051,44 @@ ${esc(warmStart)}</pre>
     document.addEventListener("click", e => {
       const wrap = document.getElementById("searchWrap");
       if (wrap && !wrap.contains(e.target)) closeSearchDropdown();
+
+      const target = e.target && e.target.closest ? e.target : null;
+      if (!target) return;
+
+      const copyEl = target.closest("[data-copy-key]");
+      if (copyEl) {
+        e.stopPropagation();
+        const k = copyEl.dataset.copyKey;
+        if (COPY_REGISTRY.has(k)) copyText(COPY_REGISTRY.get(k), copyEl.dataset.copyMsg || "已复制到剪贴板");
+        return;
+      }
+      const dlYamlEl = target.closest("[data-download-card-yaml]");
+      if (dlYamlEl) { e.stopPropagation(); downloadCardYaml(dlYamlEl.dataset.downloadCardYaml); return; }
+      const saveRevEl = target.closest("[data-save-review]");
+      if (saveRevEl) { e.stopPropagation(); saveItemReview(saveRevEl.dataset.saveReview); return; }
+      const remRevEl = target.closest("[data-remove-review]");
+      if (remRevEl) { e.stopPropagation(); removeReview(remRevEl.dataset.removeReview); return; }
+      const remDraftEl = target.closest("[data-remove-draft]");
+      if (remDraftEl) { e.stopPropagation(); removeDraft(Number(remDraftEl.dataset.removeDraft)); return; }
+      const closeJumpFam = target.closest("[data-close-and-jump-family]");
+      if (closeJumpFam) { e.stopPropagation(); closeDrawer(); jumpToCardsFilter({ family: closeJumpFam.dataset.closeAndJumpFamily, kind: "" }); return; }
+      const jumpFam = target.closest("[data-jump-family]");
+      if (jumpFam) { e.stopPropagation(); jumpToCardsFilter({ family: jumpFam.dataset.jumpFamily, kind: "" }); return; }
+      const briefEl = target.closest("[data-open-family-brief]");
+      if (briefEl) { e.stopPropagation(); openFamilyBriefDrawer(briefEl.dataset.openFamilyBrief); return; }
+      const swEl = target.closest("[data-switch-view]");
+      if (swEl) { e.stopPropagation(); switchView(swEl.dataset.switchView); closeSearchDropdown(); return; }
+      const recEl = target.closest("[data-open-recipe]");
+      if (recEl) { e.stopPropagation(); openRecipeDrawer(recEl.dataset.openRecipe); return; }
+      const cardEl = target.closest("[data-open-card]");
+      if (cardEl) {
+        if (cardEl.tagName === "A") e.preventDefault();
+        e.stopPropagation();
+        openCardDrawer(cardEl.dataset.openCard);
+        return;
+      }
+      const modEl = target.closest("[data-open-model]");
+      if (modEl) { openModelDrawer(modEl.dataset.openModel); return; }
     });
     document.getElementById("btnLiveCheck").addEventListener("click", checkLiveFreshness);
     document.getElementById("btnDismissLive").addEventListener("click", () =>
@@ -3083,6 +3147,12 @@ ${esc(warmStart)}</pre>
 def render_portal_html(*, json_blob: str, title: str = "AKO Shared Knowledge Base Portal") -> str:
     """Assemble the complete standalone, zero-dependency HTML string."""
     safe_title = _html.escape(title, quote=True)
+    safe_blob = (
+        json_blob.replace("</", "<\\/")
+        .replace("<!--", "<\\!--")
+        .replace("<script", "<\\u0073cript")
+        .replace("<SCRIPT", "<\\u0053CRIPT")
+    )
     return (
         "<!DOCTYPE html>\n"
         "<html lang=\"zh-CN\">\n"
@@ -3094,7 +3164,7 @@ def render_portal_html(*, json_blob: str, title: str = "AKO Shared Knowledge Bas
         "</head>\n"
         "<body>\n"
         f"{PORTAL_BODY}\n"
-        f"<script>window.PORTAL_DATA = {json_blob};</script>\n"
+        f"<script>window.PORTAL_DATA = {safe_blob};</script>\n"
         f"<script>{PORTAL_JS}</script>\n"
         "</body>\n"
         "</html>\n"

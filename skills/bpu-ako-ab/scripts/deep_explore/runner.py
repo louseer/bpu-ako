@@ -30,6 +30,7 @@ for _p in (SCRIPT_DIR, POST_FOLD_DIR):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import ako_contracts as ac  # noqa: E402
 import compiler_presets as cp  # noqa: E402
 import l2_kb_advisor as l2_adv  # noqa: E402
 import pfir_forensics as pf_for  # noqa: E402
@@ -99,11 +100,20 @@ CANONICAL_EQUIV_SPEC_KEYS: Set[str] = {
 }
 
 
-def validate_equiv_spec_keys(equiv_spec: Mapping[str, Any], allowed_extra: Sequence[str] = ()) -> None:
+def validate_equiv_spec_keys(
+    equiv_spec: Mapping[str, Any],
+    allowed_extra: Sequence[str] = (),
+    *,
+    tier: Optional[str] = None,
+) -> None:
     allowed = CANONICAL_EQUIV_SPEC_KEYS | set(allowed_extra)
     unknown = sorted(set(equiv_spec.keys()) - allowed)
     if unknown:
         raise ValueError(f"Unrecognized non-canonical equiv_spec keys: {unknown}")
+    if tier is not None and ac.normalize_tier_for_env_gate(tier) == "E0":
+        bad_e1 = sorted(k for k in ac.E1_ONLY_EQUIV_SPEC_KEYS if bool(equiv_spec.get(k)))
+        if bad_e1:
+            raise ValueError(f"E1-only equiv_spec keys forbidden under tier={tier}: {bad_e1}")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -120,6 +130,7 @@ class DeepExploreConfig:
     enable_post_fold: bool = False
     compile_jobs: int = 16
     rebaseline_on_board_loss: bool = True
+    allow_tight_retry_2: bool = False
 
 
 def _read_json_if_exists(path: str) -> Dict[str, Any]:
@@ -147,8 +158,18 @@ class DeepExploreRunner:
         os.makedirs(self.state_dir, exist_ok=True)
         self.db_path = os.path.join(self.state_dir, "deep_explore.sqlite")
         self.store = CheckpointStore(self.db_path)
-        self.compile_backend = compile_backend or WorkspaceLocalCompileBackend(self.ws, jobs=config.compile_jobs)
-        self.board_backend = board_backend or WorkspaceBenchBoardBackend(self.ws)
+        self.compile_backend = compile_backend or WorkspaceLocalCompileBackend(
+            self.ws,
+            jobs=config.compile_jobs,
+            core_num=config.core_num,
+            chip=config.chip,
+            allow_tight_retry_2=config.allow_tight_retry_2,
+        )
+        self.board_backend = board_backend or WorkspaceBenchBoardBackend(
+            self.ws,
+            chip=config.chip,
+            allow_tight_retry_2=config.allow_tight_retry_2,
+        )
         self.boards = select_dedicated_boards(chip=config.chip, allow_shared_boards=config.allow_shared_boards)
         if not self.boards:
             self.store.close()
@@ -182,11 +203,26 @@ class DeepExploreRunner:
         except ValueError:
             return []
 
-    def _rebaseline_row_on_board(self, row: Mapping[str, Any], target_ip: str) -> Dict[str, Any]:
+    def _measure_row_on_board(self, row: Mapping[str, Any], target_ip: str) -> Tuple[TrialSpec, Any, Dict[str, Any]]:
+        """Measure `row` on `target_ip` in memory WITHOUT mutating SQLite checkpoint yet."""
         row_spec = self._spec_from_row(row)
         if hasattr(self.board_backend, "register_spec"):
             self.board_backend.register_spec(row_spec)  # type: ignore[attr-defined]
         ev = self.board_backend.measure_single(row_spec.trial_id, target_ip, spec=row_spec)
+        staged = {
+            **dict(row),
+            "board_ip": ev.board_ip,
+            "board_median_us": ev.median_us,
+            "board_noise_us": ev.noise_us,
+            "diff_bytes": ev.diff_bytes,
+            "min_cos": ev.min_cos,
+            "ddr_ratio": ev.ddr_ratio,
+            "mac_util_pct": ev.mac_util_pct,
+            "waterfall_factors": ev.waterfall_factors_us,
+        }
+        return row_spec, ev, staged
+
+    def _commit_rebaselined_row(self, row: Mapping[str, Any], row_spec: TrialSpec, ev: Any) -> Dict[str, Any]:
         self.store.upsert_trial(
             row_spec,
             status="DONE",
@@ -208,6 +244,10 @@ class DeepExploreRunner:
         )
         return self.store.get_trial(row_spec.trial_id) or dict(row)
 
+    def _rebaseline_row_on_board(self, row: Mapping[str, Any], target_ip: str) -> Dict[str, Any]:
+        row_spec, ev, _ = self._measure_row_on_board(row, target_ip)
+        return self._commit_rebaselined_row(row, row_spec, ev)
+
     def _try_failover_eval(
         self,
         *,
@@ -215,26 +255,31 @@ class DeepExploreRunner:
         failed_ip: str,
         primary_err: str,
     ) -> Optional[Tuple[Any, Dict[str, Any]]]:
-        """Fail over to a healthy peer board, re-anchor BASE & Champion on it first, then evaluate `spec`."""
+        """Fail over to a healthy peer board, staging rebaseline in memory until `spec` eval succeeds."""
         alt_ips = [str(b["ip"]) for b in self.boards if str(b["ip"]) != failed_ip]
         for alt_ip in alt_ips:
             try:
                 base_row = self.store.get_trial("BASE")
                 champ_before = self._champion_row()
                 old_champ_us = float(champ_before["board_median_us"])
+                staged_base: Optional[Tuple[Mapping[str, Any], TrialSpec, Any]] = None
                 if base_row and str(base_row["trial_id"]) != str(champ_before["trial_id"]):
-                    self._rebaseline_row_on_board(base_row, alt_ip)
-                champ_reanchored = self._rebaseline_row_on_board(champ_before, alt_ip)
-                champ_spec = self._spec_from_row(champ_reanchored)
+                    b_spec, b_ev, _ = self._measure_row_on_board(base_row, alt_ip)
+                    staged_base = (base_row, b_spec, b_ev)
+                champ_spec, champ_ev, champ_staged = self._measure_row_on_board(champ_before, alt_ip)
                 ev = self.board_backend.evaluate_with_grey_zone_recheck(
                     cand_trial_id=spec.trial_id,
-                    champ_trial_id=str(champ_reanchored["trial_id"]),
-                    champ_median_us=float(champ_reanchored["board_median_us"]),
-                    champ_noise_us=float(champ_reanchored["board_noise_us"] or 1.0),
+                    champ_trial_id=str(champ_staged["trial_id"]),
+                    champ_median_us=float(champ_staged["board_median_us"]),
+                    champ_noise_us=float(champ_staged["board_noise_us"] or 1.0),
                     board_ip=alt_ip,
                     cand_spec=spec,
                     champ_spec=champ_spec,
                 )
+                # Commit staged rebaseline & failover audit ONLY after alt_ip eval succeeds (CO-09).
+                if staged_base is not None:
+                    self._commit_rebaselined_row(*staged_base)
+                champ_reanchored = self._commit_rebaselined_row(champ_before, champ_spec, champ_ev)
                 self._record_board_failover(
                     {
                         "from_board": failed_ip,
@@ -265,6 +310,31 @@ class DeepExploreRunner:
         if not row:
             raise RuntimeError(f"Champion trial '{champ_id}' missing from checkpoint store")
         return row
+
+    def _champion_row_for_tier(self, allowed_tiers: Tuple[str, ...] = ("E0",)) -> Dict[str, Any]:
+        """Return the active champion pinned to `allowed_tiers` so E1/E0_PFIR resume cannot leak into E0 stages."""
+        allowed_u = {str(t).strip().upper() for t in allowed_tiers}
+        cur = self._champion_row()
+        if str(cur.get("tier") or "E0").strip().upper() in allowed_u:
+            return cur
+        for state_key in ("stage3_pre_convert_champion", "stage1a_locked_champion"):
+            tid = str(self.store.get_state(state_key, "") or "")
+            if tid:
+                cand = self.store.get_trial(tid)
+                if cand and str(cand.get("tier") or "E0").strip().upper() in allowed_u:
+                    return cand
+        done_tier = [
+            r for r in self.store.list_trials()
+            if r.get("status") == "DONE"
+            and r.get("board_median_us") is not None
+            and str(r.get("tier") or "E0").strip().upper() in allowed_u
+            and self._passes_accuracy_gate(str(r.get("tier") or "E0"), r.get("diff_bytes"), r.get("min_cos"))
+        ]
+        if done_tier:
+            done_tier.sort(key=lambda r: float(r["board_median_us"]))
+            return done_tier[0]
+        base = self.store.get_trial("BASE")
+        return base if base is not None else cur
 
     def _spec_from_row(self, row: Mapping[str, Any]) -> TrialSpec:
         raw_pf = row.get("pfir_spec")
@@ -321,6 +391,7 @@ class DeepExploreRunner:
             baseline_l2m_mb=l2m_mb,
             core_num=self.cfg.core_num,
         )
+        sigs["chip"] = str(plan_doc.get("chip") or self.cfg.chip or "j6p").strip()
         sigs["family"] = str(plan_doc.get("family") or scan_doc.get("family") or "")
         if sol_opts.get("max_layer_group_size") is not None:
             sigs["max_layer_group_size"] = int(sol_opts["max_layer_group_size"])
@@ -423,16 +494,25 @@ class DeepExploreRunner:
             existing = self.store.get_trial(s.trial_id)
             if existing and existing["status"] in TERMINAL_SKIP_STATUSES:
                 continue
-            validate_equiv_spec_keys(s.equiv_spec, allowed_extra=base_extra_keys)
+            validate_equiv_spec_keys(s.equiv_spec, allowed_extra=base_extra_keys, tier=s.tier)
             _, contract_viols = enforce_locked_compile_contract(s.compile_opts, base_opts)
             if contract_viols:
                 msg = "; ".join(contract_viols)
                 self.store.upsert_trial(s, status="BLOCKED_GUARD", error_msg=msg)
                 continue
+            eff_allow_tr2 = bool(self.cfg.allow_tight_retry_2 or s.allow_tight_retry_2)
             kept_steps, blocked_steps = l2_adv.filter_steps_with_l2_guards(
-                [{"name": s.trial_id, "tier": s.tier, "compile_opts_patch": s.compile_opts}],
+                [
+                    {
+                        "name": s.trial_id,
+                        "tier": s.tier,
+                        "compile_opts_patch": s.compile_opts,
+                        "allow_tight_retry_2": eff_allow_tr2,
+                    }
+                ],
                 l2_advice,
                 signals=signals,
+                allow_tight_retry_2=eff_allow_tr2,
             )
             if blocked_steps and not kept_steps:
                 msg = str(blocked_steps[0].get("blocked_reason") or "blocked_by_l2_guard")
@@ -487,11 +567,22 @@ class DeepExploreRunner:
             "balance": 100, "max_layer_group_size": 36, "explicit_env": {},
         }
         opts_init.setdefault("explicit_env", {})
+        base_viols, clean_base_env = cp.validate_explicit_env(
+            opts_init.get("explicit_env") or {},
+            tier="E0",
+            allow_tight_retry_2=self.cfg.allow_tight_retry_2,
+        )
+        hard_base_viols = [v for v in base_viols if str(v.get("severity") or "").upper() == "HARD_BLOCK"]
+        if hard_base_viols:
+            reasons = "; ".join(f"{v['env']}={v['value']} ({v['reason']})" for v in hard_base_viols)
+            raise ValueError(f"Stage-0 BASE compile_opts.json violates HARD_BLOCK env guards: {reasons}")
+        opts_init = {**opts_init, "explicit_env": clean_base_env}
 
         base_spec = TrialSpec(
             trial_id="BASE", stage="STAGE_0_BASELINE", family="baseline", tier="E0",
             parent_trial_id="ROOT", equiv_spec=eq_init, hpc_recipe=rec_init,
             compile_opts=opts_init, description="Reference E0 baseline",
+            allow_tight_retry_2=self.cfg.allow_tight_retry_2,
         )
         art = self.compile_backend.compile_batch([base_spec])[0]
         if hasattr(self.board_backend, "register_spec"):
@@ -519,7 +610,7 @@ class DeepExploreRunner:
         self.store.set_state("champion_trial_id", "BASE")
 
     def _run_stage1a_equiv_lock(self) -> None:
-        champ = self._champion_row()
+        champ = self._champion_row_for_tier(("E0",))
         base_eq = copy.deepcopy(champ["equiv_spec"])
         s1a_specs = [
             TrialSpec(
@@ -529,6 +620,7 @@ class DeepExploreRunner:
                 hpc_recipe=copy.deepcopy(champ["hpc_recipe"]),
                 compile_opts=copy.deepcopy(champ["compile_opts"]),
                 description="Stage 1A E0 CSE + Redundancy Elim",
+                allow_tight_retry_2=self.cfg.allow_tight_retry_2,
             ),
             TrialSpec(
                 trial_id="S1A_FULL_EQUIV", stage="STAGE_1A_EQUIV", family="d_equiv", tier="E0",
@@ -537,10 +629,11 @@ class DeepExploreRunner:
                 hpc_recipe=copy.deepcopy(champ["hpc_recipe"]),
                 compile_opts=copy.deepcopy(champ["compile_opts"]),
                 description="Stage 1A E0 CSE + Redundancy + Sibling Fusion",
+                allow_tight_retry_2=self.cfg.allow_tight_retry_2,
             ),
         ]
         self._evaluate_wave(s1a_specs)
-        s1a_champ_id = str(self._champion_row()["trial_id"])
+        s1a_champ_id = str(self._champion_row_for_tier(("E0",))["trial_id"])
         self.store.set_state("stage1a_locked_champion", s1a_champ_id)
         # AKO v4.5: retain Top-2 Pareto BC beam (BASE + best passing equiv BC) for downstream Stage-4 crossover
         beam_ids = [s1a_champ_id]
@@ -549,10 +642,16 @@ class DeepExploreRunner:
         self.store.set_state("stage1a_bc_beam", json.dumps(beam_ids[:2]))
 
     def _run_stage1b_preset_grid(self) -> None:
-        champ = self._champion_row()
+        champ = self._champion_row_for_tier(("E0",))
         signals = self._load_workspace_signals()
         probe = cp.probe_supported_compiler_envs(cache_json=self._probe_cache)
-        presets = cp.build_compiler_preset_envs(signals=signals, preset_mode="auto", tier="E0", probe_result=probe)
+        presets = cp.build_compiler_preset_envs(
+            signals=signals,
+            preset_mode="auto",
+            tier="E0",
+            probe_result=probe,
+            chip=self.cfg.chip,
+        )
         base_opts = copy.deepcopy(champ["compile_opts"])
         base_env = dict(base_opts.get("explicit_env") or {})
         grid = [
@@ -564,7 +663,9 @@ class DeepExploreRunner:
         specs: List[TrialSpec] = []
         for tid, fam, lg, bal, env_d in grid:
             merged_env, _ = cp.resolve_pairwise_env_mutexes({**base_env, **env_d}, core_num=self.cfg.core_num)
-            _, clean_env = cp.validate_explicit_env(merged_env, tier="E0")
+            _, clean_env = cp.validate_explicit_env(
+                merged_env, tier="E0", allow_tight_retry_2=self.cfg.allow_tight_retry_2
+            )
             specs.append(
                 TrialSpec(
                     trial_id=tid, stage="STAGE_1B_PRESETS", family=fam, tier="E0",
@@ -573,12 +674,13 @@ class DeepExploreRunner:
                     hpc_recipe=copy.deepcopy(champ["hpc_recipe"]),
                     compile_opts={**base_opts, "max_layer_group_size": lg, "balance": bal, "explicit_env": clean_env},
                     description=f"Stage 1B {fam} lg={lg} bal={bal}",
+                    allow_tight_retry_2=self.cfg.allow_tight_retry_2,
                 )
             )
         self._evaluate_wave(specs)
 
     def _run_stage2_ucb1_microarch(self) -> None:
-        base_us = float((self.store.get_trial("BASE") or self._champion_row())["board_median_us"])
+        base_us = float((self.store.get_trial("BASE") or self._champion_row_for_tier(("E0",)))["board_median_us"])
         signals = self._load_workspace_signals()
         action_queue: Dict[str, List[Tuple[str, Dict[str, str]]]] = {
             "b4_tiling": [
@@ -591,7 +693,7 @@ class DeepExploreRunner:
                 ("S2_REDUCE_SLICE_1", {"DEV_B30_ENABLE_REDUCE_SLICE_LAYOUT": "1"}),
             ],
             "b_large_lg": [
-                ("S2_ADAPTIVE_L1M", cp.build_large_lg_fusion_envs(signals)),
+                ("S2_ADAPTIVE_L1M", cp.build_large_lg_fusion_envs(signals, chip=self.cfg.chip)),
             ],
         }
         bandit = WaterfallUCB1Bandit(list(action_queue.keys()))
@@ -601,7 +703,7 @@ class DeepExploreRunner:
             avail_fams = [f for f, q in action_queue.items() if q]
             if not avail_fams:
                 break
-            champ = self._champion_row()
+            champ = self._champion_row_for_tier(("E0",))
             all_probed = all(bandit.pulls.get(f, 0) > 0 for f in avail_fams)
             if all_probed and float(champ.get("mac_util_pct") or 0.0) >= self.cfg.target_mac_pct and plateau_cnt >= 1:
                 break
@@ -614,7 +716,9 @@ class DeepExploreRunner:
                 {**(champ["compile_opts"].get("explicit_env") or {}), **env_patch},
                 core_num=self.cfg.core_num,
             )
-            violations, clean_env = cp.validate_explicit_env(merged_env, tier="E0")
+            violations, clean_env = cp.validate_explicit_env(
+                merged_env, tier="E0", allow_tight_retry_2=self.cfg.allow_tight_retry_2
+            )
             for mn in mutex_notes:
                 if mn.get("dropped"):
                     print(
@@ -639,6 +743,7 @@ class DeepExploreRunner:
                 hpc_recipe=copy.deepcopy(champ["hpc_recipe"]),
                 compile_opts={**copy.deepcopy(champ["compile_opts"]), "explicit_env": clean_env},
                 description=f"Stage 2 UCB1 ({fam}): {env_patch}",
+                allow_tight_retry_2=self.cfg.allow_tight_retry_2,
             )
             before_us = float(champ["board_median_us"])
             promoted = self._evaluate_wave([spec])
@@ -660,7 +765,7 @@ class DeepExploreRunner:
     def _run_stage3_crossover_and_loo(self) -> None:
         if self._budget_exhausted():
             return
-        champ = self._champion_row()
+        champ = self._champion_row_for_tier(("E0",))
         champ_tier = str(champ["tier"]).strip().upper()
         done_rows = [
             r for r in self.store.list_trials()
@@ -671,7 +776,11 @@ class DeepExploreRunner:
         ]
         done_rows.sort(key=lambda r: float(r["board_median_us"] or 1e12))
         xover = build_orthogonal_crossover_spec(
-            trial_id="S3_CROSSOVER_01", champion=champ, runner_ups=done_rows[:2], core_num=self.cfg.core_num
+            trial_id="S3_CROSSOVER_01",
+            champion=champ,
+            runner_ups=done_rows[:2],
+            core_num=self.cfg.core_num,
+            allow_tight_retry_2=self.cfg.allow_tight_retry_2,
         )
         if xover is not None:
             self._evaluate_wave([xover])
@@ -679,7 +788,7 @@ class DeepExploreRunner:
         tested_knobs: Set[str] = set()
         step_idx = 0
         while not self._budget_exhausted():
-            champ = self._champion_row()
+            champ = self._champion_row_for_tier(("E0",))
             candidates = [
                 (k, sp) for k, sp in build_loo_ablation_specs(champion=champ, prefix=f"S3_LOO_{step_idx + 1:02d}")
                 if k not in tested_knobs
@@ -687,6 +796,8 @@ class DeepExploreRunner:
             if not candidates:
                 break
             knob, loo_spec = candidates[0]
+            if self.cfg.allow_tight_retry_2 and not loo_spec.allow_tight_retry_2:
+                loo_spec = dataclasses.replace(loo_spec, allow_tight_retry_2=True)
             tested_knobs.add(knob)
             step_idx += 1
 
@@ -713,7 +824,7 @@ class DeepExploreRunner:
                 and float(r["board_median_us"]) <= champ_us + 0.5 * champ_noise
             ):
                 self.store.set_state("champion_trial_id", loo_spec.trial_id)
-        self.store.set_state("stage3_pre_convert_champion", str(self._champion_row()["trial_id"]))
+        self.store.set_state("stage3_pre_convert_champion", str(self._champion_row_for_tier(("E0",))["trial_id"]))
 
     def _locate_latest_timeline_docs(self) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
         dec_cands = sorted(glob.glob(os.path.join(self.ws, "build", "*", "decoded", "*", "*.json")))
@@ -738,13 +849,7 @@ class DeepExploreRunner:
         plan_doc = _read_json_if_exists(os.path.join(self.ws, "plan.json"))
         march = str(plan_doc.get("march_perf") or "").strip()
         if not march:
-            chip_norm = str(plan_doc.get("chip") or self.cfg.chip or "j6p").strip().lower()
-            march = {
-                "j6h": "nash-h", "nash-h": "nash-h", "nash_h": "nash-h", "b30h": "nash-h",
-                "j6m": "nash-m", "nash-m": "nash-m", "nash_m": "nash-m", "b30g2": "nash-m",
-                "s6p": "nash-starry-p", "nash-starry-p": "nash-starry-p", "b30gua": "nash-starry-p",
-                "j6e": "nash-e", "nash-e": "nash-e", "b30g": "nash-e",
-            }.get(chip_norm, "nash-p")
+            _, march = ac.normalize_chip_and_march(str(plan_doc.get("chip") or self.cfg.chip or "j6p"))
         proc_sc = pf_drv.run_isolated_subcommand(["self-check", "--march", march])
         if proc_sc.returncode != 0:
             return False, None, f"anchor_self_check_failed(rc={proc_sc.returncode})"
@@ -757,6 +862,7 @@ class DeepExploreRunner:
             "--opt", str(int(opts.get("opt", 2))),
             "--balance", str(int(opts.get("balance", 100))),
             "--jobs", str(int(self.cfg.compile_jobs)),
+            "--core-num", str(int(self.cfg.core_num)),
             "--enable-hpc" if opts.get("enable_hpc") is not False else "--disable-hpc",
             "--no-debug" if opts.get("debug") is False else "--debug",
         ]
@@ -782,8 +888,7 @@ class DeepExploreRunner:
     def _run_stage3p5_post_fold_tail(self) -> None:
         if not self.cfg.enable_post_fold or self._budget_exhausted():
             return
-        pre_champ_id = str(self.store.get_state("stage3_pre_convert_champion", "") or self._champion_row()["trial_id"])
-        pre_champ = self.store.get_trial(pre_champ_id) or self._champion_row()
+        pre_champ = self._champion_row_for_tier(("E0",))
         if str(pre_champ.get("tier") or "E0").strip().upper() != "E0":
             return
 
@@ -796,6 +901,9 @@ class DeepExploreRunner:
         ir_override = _read_json_if_exists(os.path.join(self.state_dir, "pfir_ir_scan.json")) or None
         plan_doc = _read_json_if_exists(os.path.join(self.ws, "plan.json"))
         freq_ghz = float(plan_doc.get("clock_ghz") or 1.375)
+        eff_march = str(plan_doc.get("march_perf") or "").strip()
+        if not eff_march:
+            _, eff_march = ac.normalize_chip_and_march(str(plan_doc.get("chip") or self.cfg.chip or "j6p"))
 
         forensics = pf_for.run_forensics(
             post_fold_bc=snap_bc,
@@ -803,6 +911,7 @@ class DeepExploreRunner:
             occ_doc=occ_doc,
             ir_scan_override=ir_override,
             freq_ghz=freq_ghz,
+            chip_or_march=eff_march,
         )
         with open(os.path.join(self.state_dir, "pfir_forensics_report.json"), "w", encoding="utf-8") as fh:
             json.dump(forensics, fh, indent=2, ensure_ascii=False)
@@ -814,7 +923,7 @@ class DeepExploreRunner:
 
         pf_specs: List[TrialSpec] = []
         for arm in arms:
-            norm_pfir = pfir_u.validate_pfir_spec(arm["pfir_spec"])
+            norm_pfir = pfir_u.validate_pfir_spec(arm["pfir_spec"], chip_or_march=eff_march)
             pf_specs.append(
                 TrialSpec(
                     trial_id=str(arm["arm_id"]),
@@ -827,6 +936,7 @@ class DeepExploreRunner:
                     compile_opts=copy.deepcopy(pre_champ["compile_opts"]),
                     description=str(arm.get("description") or ""),
                     pfir_spec=norm_pfir,
+                    allow_tight_retry_2=self.cfg.allow_tight_retry_2,
                 )
             )
         self._evaluate_wave(pf_specs)
@@ -914,6 +1024,7 @@ class DeepExploreRunner:
                 hpc_recipe=copy.deepcopy(champ["hpc_recipe"]),
                 compile_opts={**copy.deepcopy(champ["compile_opts"]), "explicit_env": clean_e1},
                 description="Stage 4 opt-in E1 safe SDPA + E0 inherited flags + RMSNorm + Token-2D (`min_cos >= 0.999`)",
+                allow_tight_retry_2=True,
             )
         ]
 
@@ -946,6 +1057,7 @@ class DeepExploreRunner:
                     hpc_recipe=copy.deepcopy(champ["hpc_recipe"]),
                     compile_opts={**copy.deepcopy(champ["compile_opts"]), "explicit_env": sk_env},
                     description=f"Stage 4 IR-synthesized E1 Split-K={int(sk_val)} (FP24 <=3-chunk budget)",
+                    allow_tight_retry_2=True,
                 )
             )
         self._evaluate_wave(stage4_specs)
@@ -1055,15 +1167,21 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--max-trials", type=int, default=40)
     ap.add_argument("--target-mac-pct", type=float, default=55.0)
     ap.add_argument("--plateau-waves", type=int, default=3)
-    ap.add_argument("--chip", default="j6p")
-    ap.add_argument("--core-num", type=int, default=1)
+    ap.add_argument("--chip", default=None, help="Target chip override (default: inherit from plan.json, else j6p)")
+    ap.add_argument("--core-num", type=int, default=None, help="Core count override (default: len(plan.json['cores']), else 1)")
     ap.add_argument("--allow-shared-boards", action="store_true", default=False)
     ap.add_argument("--enable-e1-stage", action="store_true", default=False)
     ap.add_argument("--enable-post-fold", action="store_true", default=False, help="Opt-in Stage 3.5 Post-Fold IR tail exploration (isolated e0_pfir track)")
+    ap.add_argument("--allow-tight-retry-2", action="store_true", default=False, help="Explicitly allow HBDK_SCHED_L1M_TIGHT_RETRY=2 across stages")
     ap.add_argument("--no-rebaseline-on-board-loss", action="store_true", default=False)
     ap.add_argument("--jobs", type=int, default=16)
     ap.add_argument("--out-html", default=None, help="Optional output path for interactive Deep-Explore HTML report")
     args = ap.parse_args(argv)
+
+    plan_doc = _read_json_if_exists(os.path.join(os.path.abspath(args.workspace), "plan.json"))
+    eff_chip = str(args.chip or plan_doc.get("chip") or "j6p").strip()
+    locked_cores = list(plan_doc.get("cores") or [0])
+    eff_core_num = int(args.core_num) if args.core_num is not None else max(1, len(locked_cores))
 
     cfg = DeepExploreConfig(
         workspace=args.workspace,
@@ -1071,13 +1189,14 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
         max_trials=args.max_trials,
         target_mac_pct=args.target_mac_pct,
         plateau_waves=args.plateau_waves,
-        chip=args.chip,
-        core_num=args.core_num,
+        chip=eff_chip,
+        core_num=eff_core_num,
         allow_shared_boards=bool(args.allow_shared_boards),
         enable_e1_stage=bool(args.enable_e1_stage),
         enable_post_fold=bool(args.enable_post_fold),
         compile_jobs=args.jobs,
         rebaseline_on_board_loss=not bool(args.no_rebaseline_on_board_loss),
+        allow_tight_retry_2=bool(args.allow_tight_retry_2),
     )
     runner = DeepExploreRunner(config=cfg)
     summary = runner.run()

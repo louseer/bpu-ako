@@ -219,8 +219,40 @@ def _match_homog_1d_sites(block: Any) -> List[Dict[str, Any]]:
         if len(r4_sh) != 4 or r4_sh[0] != b_dim or r4_sh[1] != 2:
             continue
         h_dim, w_dim = r4_sh[2], r4_sh[3]
+        hw_dim = h_dim * w_dim
+
+        # Strict structural validation of reduce_sum (axis=2), slice (rows 0..1), and transpose ([0,2,3,1]) (F-05)
+        mul_sh = _static_shape_of(mul_op.results[0])
+        if mul_sh is None or list(mul_sh) != [b_dim, 3, 3, hw_dim]:
+            continue
+        red_dims_raw = _int_list(red_op, "dims")
+        red_dims_norm = [d + 4 if d < 0 else d for d in red_dims_raw]
+        if red_dims_norm != [2]:
+            continue
+        red_attrs = _attr_map(red_op)
+        kd_attr = red_attrs.get("keepDim") if "keepDim" in red_attrs else red_attrs.get("keep_dim")
+        keep_dim = bool(getattr(kd_attr, "value", str(kd_attr).strip().lower() in ("true", "1"))) if kd_attr is not None else False
+        red_sh = _static_shape_of(red_op.results[0])
+        expected_red_sh = [b_dim, 3, 1, hw_dim] if keep_dim else [b_dim, 3, hw_dim]
+        if red_sh is None or list(red_sh) != expected_red_sh:
+            continue
+        sl_begin = _int_list(sl_op, "begin")
+        sl_end = _int_list(sl_op, "end")
+        sl_step = _int_list(sl_op, "step")
+        expected_begin = [0] * len(expected_red_sh)
+        expected_end = list(expected_red_sh)
+        expected_end[1] = 2
+        expected_step = [1] * len(expected_red_sh)
+        if sl_begin != expected_begin or sl_end != expected_end or sl_step != expected_step:
+            continue
+        sl_sh = _static_shape_of(sl_op.results[0])
+        if sl_sh is None or list(sl_sh) != expected_end:
+            continue
+
         tr_op = _single_consumer(res4_op.results[0], "hbir.transpose")
         if tr_op is None:
+            continue
+        if _int_list(tr_op, "dims") != [0, 2, 3, 1]:
             continue
         if [int(d) for d in tr_op.results[0].type.shape] != [b_dim, h_dim, w_dim, 2]:
             continue
@@ -241,7 +273,16 @@ def _match_homog_1d_sites(block: Any) -> List[Dict[str, Any]]:
 
 
 def _match_sat_clip_ops(block: Any) -> List[Any]:
+    """Match E0-proven redundant `f16` `hbir.clip(-65504, 65504)` ops.
+
+    Because IEEE-754 `f32->f16` casts and unchecked `f16` `add`/`sub`/`mul` can overflow to
+    `+-Inf` (where `clip(-65504, 65504)` changes `+-Inf` -> `+-65504`), E0 bypass is permitted
+    ONLY when static interval analysis proves the input stays strictly within `[-65504, +65504]`.
+    """
+    from equiv_passes_cse_redund import _static_value_bounds
+
     matched: List[Any] = []
+    bounds_memo: Dict[Any, Any] = {}
     for op in list(block.operations):
         if str(op.name) != "hbir.clip" or len(op.operands) != 1 or len(op.results) != 1:
             continue
@@ -257,15 +298,16 @@ def _match_sat_clip_ops(block: Any) -> List[Any]:
             mx = float(FloatAttr(attrs["max"]).value)
         except Exception:
             continue
-        if not (mn <= -F16_MAX_FINITE + 1e-3 and mx >= F16_MAX_FINITE - 1e-3):
+        # Require exact full-f16 bounds without +1e-3 tolerance (F-05)
+        if not (mn <= -F16_MAX_FINITE and mx >= F16_MAX_FINITE):
             continue
         prod = op.operands[0].owner
         pname = str(getattr(prod, "name", ""))
-        # Accept direct f16 add/sub/mul OR cast_type(f32->f16) fed by add/sub/mul
-        if pname == "hbir.cast_type" and len(prod.operands) == 1:
-            prod = prod.operands[0].owner
-            pname = str(getattr(prod, "name", ""))
+        # Never bypass hbir.cast_type(f32->f16) or unproven f16 arithmetic under E0 (could overflow to +-Inf)
         if pname not in ("hbir.add", "hbir.sub", "hbir.mul"):
+            continue
+        in_bounds = _static_value_bounds(op.operands[0], bounds_memo)
+        if in_bounds is None or in_bounds[0] < mn or in_bounds[1] > mx:
             continue
         matched.append(op)
     return matched
@@ -579,11 +621,19 @@ def _match_single_frame_warp_branch(val: Any) -> Optional[Dict[str, Any]]:
     if w_sh[0] != 1 or g_sh[0] != 1 or g_sh[3] != 2 or w_sh[1] != g_sh[1] or w_sh[2] != g_sh[2]:
         return None
 
+    # Verify element-type consistency along feature chain and grid chain separately (F-06)
+    feat_el = str(feat_slice.results[0].type.element_type)
+    grid_el = str(grid_slice.results[0].type.element_type)
+    if any(str(x.results[0].type.element_type) != feat_el for x in (feat_fq, in_tr, warp, out_tr, out_fq)):
+        return None
+    if str(grid_fq.results[0].type.element_type) != grid_el:
+        return None
+
     feat_fq_sig = _canonical_attr_sig(feat_fq)
     out_fq_sig = _canonical_attr_sig(out_fq)
     grid_fq_sig = _canonical_attr_sig(grid_fq)
     warp_sig = _canonical_attr_sig(warp)
-    sig = f"ffq({feat_fq_sig})|gfq({grid_fq_sig})|ofq({out_fq_sig})|w({warp_sig})"
+    sig = f"fel({feat_el})|gel({grid_el})|ffq({feat_fq_sig})|gfq({grid_fq_sig})|ofq({out_fq_sig})|w({warp_sig})"
     return {
         "feat_slice": feat_slice,
         "feat_fq": feat_fq,
@@ -924,13 +974,10 @@ def apply_bev_patterns(
 
             for site in _match_warp_batch_sites(block):
                 cat_op = site["concat_op"]
-                first_warp = site["runs"][0]["branches"][0]["warp"]
-                if not (_mod_permitted(first_warp) or _mod_permitted(cat_op)):
+                all_branches = [b for run in site["runs"] for b in run["branches"]]
+                if not _mod_permitted(cat_op) or not all(_mod_permitted(b["warp"]) for b in all_branches):
                     continue
-                elem_ty = cat_op.results[0].type.element_type
-
-                def _rt(sh: Sequence[int]) -> Any:
-                    return RankedTensorType.get([int(x) for x in sh], elem_ty)
+                cat_elem_ty = cat_op.results[0].type.element_type
 
                 new_cat_operands = list(cat_op.operands)
                 # Replace runs from right to left so operand indices stay valid
@@ -945,13 +992,23 @@ def apply_bev_patterns(
                     br0 = run["branches"][0]
                     feat_val = run["feat_src"]
                     grid_val = run["grid_src"]
+                    feat_elem_ty = feat_val.type.element_type
+                    grid_elem_ty = grid_val.type.element_type
+                    if str(feat_elem_ty) != str(cat_elem_ty):
+                        continue
+
+                    def _rt_feat(sh: Sequence[int]) -> Any:
+                        return RankedTensorType.get([int(x) for x in sh], feat_elem_ty)
+
+                    def _rt_grid(sh: Sequence[int]) -> Any:
+                        return RankedTensorType.get([int(x) for x in sh], grid_elem_ty)
 
                     with InsertionPoint(cat_op):
                         if not meta["feat_full_source"]:
                             cb, ce = int(meta["feat_c_begin"]), int(meta["feat_c_end"])
                             f_sl = Operation.create(
                                 "hbir.slice",
-                                results=[_rt([1, b_dim * c_dim, h_dim, w_dim])],
+                                results=[_rt_feat([1, b_dim * c_dim, h_dim, w_dim])],
                                 operands=[feat_val],
                                 attributes={
                                     "begin": _i64_arr([0, cb, 0, 0]),
@@ -967,7 +1024,7 @@ def apply_bev_patterns(
                             gb, ge = int(meta["grid_b_begin"]), int(meta["grid_b_end"])
                             g_sl = Operation.create(
                                 "hbir.slice",
-                                results=[_rt([b_dim, h_dim, w_dim, 2])],
+                                results=[_rt_grid([b_dim, h_dim, w_dim, 2])],
                                 operands=[grid_val],
                                 attributes={
                                     "begin": _i64_arr([gb, 0, 0, 0]),
@@ -988,7 +1045,7 @@ def apply_bev_patterns(
                         )
                         feat_res = Operation.create(
                             "hbir.reshape",
-                            results=[_rt([b_dim, c_dim, h_dim, w_dim])],
+                            results=[_rt_feat([b_dim, c_dim, h_dim, w_dim])],
                             operands=[feat_qnt.results[0]],
                             attributes={
                                 "shape": _i64_arr([b_dim, c_dim, h_dim, w_dim]),
@@ -998,7 +1055,7 @@ def apply_bev_patterns(
                         )
                         feat_tr = Operation.create(
                             "hbir.transpose",
-                            results=[_rt([b_dim, h_dim, w_dim, c_dim])],
+                            results=[_rt_feat([b_dim, h_dim, w_dim, c_dim])],
                             operands=[feat_res.results[0]],
                             attributes=_attr_map(br0["in_tr"]),
                             loc=br0["in_tr"].location,
@@ -1012,21 +1069,21 @@ def apply_bev_patterns(
                         )
                         warp_batched = Operation.create(
                             "hbir.warp",
-                            results=[_rt([b_dim, h_dim, w_dim, c_dim])],
+                            results=[_rt_feat([b_dim, h_dim, w_dim, c_dim])],
                             operands=[feat_tr.results[0], grid_qnt.results[0]],
                             attributes=_attr_map(br0["warp"]),
                             loc=br0["warp"].location,
                         )
                         out_tr = Operation.create(
                             "hbir.transpose",
-                            results=[_rt([b_dim, c_dim, h_dim, w_dim])],
+                            results=[_rt_feat([b_dim, c_dim, h_dim, w_dim])],
                             operands=[warp_batched.results[0]],
                             attributes=_attr_map(br0["out_tr"]),
                             loc=br0["out_tr"].location,
                         )
                         out_res = Operation.create(
                             "hbir.reshape",
-                            results=[_rt([1, b_dim * c_dim, h_dim, w_dim])],
+                            results=[_rt_feat([1, b_dim * c_dim, h_dim, w_dim])],
                             operands=[out_tr.results[0]],
                             attributes={
                                 "shape": _i64_arr([1, b_dim * c_dim, h_dim, w_dim]),
@@ -1036,7 +1093,7 @@ def apply_bev_patterns(
                         )
                         out_qnt = Operation.create(
                             "qnt.const_fake_quant",
-                            results=[_rt([1, b_dim * c_dim, h_dim, w_dim])],
+                            results=[_rt_feat([1, b_dim * c_dim, h_dim, w_dim])],
                             operands=[out_res.results[0]],
                             attributes=_attr_map(br0["out_fq"]),
                             loc=br0["out_fq"].location,

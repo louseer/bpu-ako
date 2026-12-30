@@ -33,6 +33,7 @@ for _p in (SCRIPT_DIR, HWPERF_SCRIPTS, POST_FOLD_DIR):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import ako_contracts as ac  # noqa: E402
 import chip_specs  # noqa: E402
 import compiler_presets as cp  # noqa: E402
 import pfir_ir_utils as pfir_u  # noqa: E402
@@ -79,9 +80,12 @@ def build_aidi_worker_script(
     explicit_env: Mapping[str, Any],
     jobs: int = 96,
     tier: str = "E0",
+    allow_tight_retry_2: bool = False,
 ) -> str:
     """Render an AIDI worker shell wrapper enforcing R-07 stack ulimit & R-04 clean env."""
-    _, clean_env = cp.validate_explicit_env(explicit_env, tier=tier)
+    _, clean_env = cp.validate_explicit_env(
+        explicit_env, tier=tier, allow_tight_retry_2=allow_tight_retry_2
+    )
     bare_list = " ".join(cp.KNOWN_BARE_COMPILER_ENVS)
     quoted_cmd = " ".join(shlex.quote(str(tok)) for tok in build_cmd)
 
@@ -323,17 +327,26 @@ def _normalize_env_tier(tier: str) -> str:
     return "E0" if t in ("E0", "E0_PFIR") else t
 
 
-def _stage_spec_into_solution(sol_dir: str, spec: TrialSpec, jobs: Optional[int] = None) -> Dict[str, Any]:
+def _stage_spec_into_solution(
+    sol_dir: str,
+    spec: TrialSpec,
+    jobs: Optional[int] = None,
+    *,
+    chip_or_march: str = "j6p",
+    clean_env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
     with open(os.path.join(sol_dir, "qat_bc_equiv_spec.json"), "w", encoding="utf-8") as fh:
         json.dump(spec.equiv_spec, fh, indent=2)
     with open(os.path.join(sol_dir, "qat_bc_recipe.json"), "w", encoding="utf-8") as fh:
         json.dump(spec.hpc_recipe, fh, indent=2)
     opts_payload = {**spec.compile_opts, **({"jobs": int(jobs)} if jobs is not None else {})}
+    if clean_env is not None:
+        opts_payload["explicit_env"] = dict(clean_env)
     with open(os.path.join(sol_dir, "compile_opts.json"), "w", encoding="utf-8") as fh:
         json.dump(opts_payload, fh, indent=2)
     pfir_path = os.path.join(sol_dir, "pfir_spec.json")
     if isinstance(spec.pfir_spec, Mapping) and pfir_u.has_active_pfir_pass(spec.pfir_spec):
-        norm_pfir = pfir_u.validate_pfir_spec(spec.pfir_spec)
+        norm_pfir = pfir_u.validate_pfir_spec(spec.pfir_spec, chip_or_march=chip_or_march)
         with open(pfir_path, "w", encoding="utf-8") as fh:
             json.dump(norm_pfir, fh, indent=2)
     elif os.path.isfile(pfir_path):
@@ -400,20 +413,66 @@ def _parse_static_l1_metrics(build_dir: str) -> Dict[str, Any]:
 class WorkspaceLocalCompileBackend:
     """Real AKO workspace compiler with per-arm fault isolation & clean `solution/*.json` restore."""
 
-    def __init__(self, workspace: str, jobs: int = 16) -> None:
+    def __init__(
+        self,
+        workspace: str,
+        jobs: int = 16,
+        *,
+        core_num: Optional[int] = None,
+        chip: str = "j6p",
+        allow_tight_retry_2: bool = False,
+    ) -> None:
         self.workspace = os.path.abspath(workspace)
         self.jobs = int(jobs)
+        self.core_num = int(core_num) if core_num is not None else None
+        self.chip = str(chip or "j6p").strip()
+        self.allow_tight_retry_2 = bool(allow_tight_retry_2)
+
+    def _load_plan_doc(self) -> Dict[str, Any]:
+        plan_p = os.path.join(self.workspace, "plan.json")
+        if os.path.isfile(plan_p):
+            with open(plan_p, encoding="utf-8") as fh:
+                doc = json.load(fh)
+            if isinstance(doc, dict):
+                return doc
+        return {}
 
     def _compile_one(self, sol_dir: str, spec: TrialSpec) -> CompileArtifact:
-        opts_payload = _stage_spec_into_solution(sol_dir, spec, jobs=self.jobs)
+        plan_doc = self._load_plan_doc()
+        eff_chip = str(plan_doc.get("chip") or self.chip or "j6p").strip()
+        _, default_march = ac.normalize_chip_and_march(eff_chip)
+        march_s = str(plan_doc.get("march_perf") or default_march).strip() or default_march
+        eff_core_num = (
+            self.core_num
+            if self.core_num is not None
+            else max(1, len(plan_doc.get("cores") or [0]))
+        )
+        eff_allow_tr2 = bool(self.allow_tight_retry_2 or spec.allow_tight_retry_2)
+        child_env, _, clean_env = cp.scrub_and_apply_explicit_env(
+            os.environ,
+            spec.compile_opts.get("explicit_env"),
+            tier=_normalize_env_tier(spec.tier),
+            strict=True,
+            allow_tight_retry_2=eff_allow_tr2,
+        )
+        opts_payload = _stage_spec_into_solution(
+            sol_dir, spec, jobs=self.jobs, chip_or_march=march_s, clean_env=clean_env
+        )
         bdir = os.path.join(self.workspace, "build", f"deep_{spec.trial_id}")
         build_py = os.path.join(sol_dir, "build.py")
         cmd = [sys.executable, build_py, "--out", bdir, "--label", spec.trial_id]
-        child_env, _, _ = cp.scrub_and_apply_explicit_env(
-            os.environ, opts_payload.get("explicit_env"), tier=_normalize_env_tier(spec.tier)
-        )
         subprocess.run(cmd, cwd=self.workspace, env=child_env, check=True)
         hbm_p = os.path.join(bdir, "model.hbm")
+
+        # Persist sanitized effective_env into build.json for strict provenance parity
+        bjson_p = os.path.join(bdir, "build.json")
+        if os.path.isfile(bjson_p):
+            with open(bjson_p, encoding="utf-8") as bfh:
+                bdoc_eff = json.load(bfh)
+            if isinstance(bdoc_eff, dict):
+                bdoc_eff["effective_env"] = dict(clean_env)
+                with open(bjson_p, "w", encoding="utf-8") as wfh:
+                    json.dump(bdoc_eff, wfh, indent=2)
 
         # Legacy workspace compatibility: if `build.py` predates `pfir_spec.json`, run Stage 3.5 post-fold tail here
         if isinstance(spec.pfir_spec, Mapping) and pfir_u.has_active_pfir_pass(spec.pfir_spec):
@@ -426,16 +485,17 @@ class WorkspaceLocalCompileBackend:
                 pf_driver = os.path.join(POST_FOLD_DIR, "post_fold_driver.py")
                 pf_passes = os.path.join(POST_FOLD_DIR, "pfir_passes.py")
                 pf_spec_p = os.path.join(sol_dir, "pfir_spec.json")
-                plan_doc = json.load(open(os.path.join(self.workspace, "plan.json"), encoding="utf-8"))
-                march_s = str(plan_doc.get("march_perf") or "nash-p")
                 anchor_s = str(spec.pfir_spec.get("anchor_pass") or pfir_u.DEFAULT_ANCHOR_PASS)
                 snap_bc = os.path.join(bdir, "post_fold_snapshot.bc")
                 mut_bc = os.path.join(bdir, "post_fold_mutated.bc")
+                id_hbm = os.path.join(bdir, "post_fold_identity_check.hbm")
+                tmp_hbm = os.path.join(bdir, "model_post_fold.tmp.hbm")
                 common_flags = [
                     "--march", march_s,
                     "--opt", str(int(opts_payload.get("opt", 2))),
                     "--balance", str(int(opts_payload.get("balance", 100))),
                     "--jobs", str(int(self.jobs)),
+                    "--core-num", str(int(eff_core_num)),
                     "--anchor-pass", anchor_s,
                     "--enable-hpc" if opts_payload.get("enable_hpc") is not False else "--disable-hpc",
                     "--no-debug" if opts_payload.get("debug") is False else "--debug",
@@ -450,19 +510,36 @@ class WorkspaceLocalCompileBackend:
                     [sys.executable, pf_driver, "snapshot", "--in-bc", conv_bc, "--out-bc", snap_bc, *common_flags],
                     cwd=self.workspace, env=child_env, check=True,
                 )
+                # Gate G3.8 identity-verify BEFORE replacing model.hbm so core_num / L2M contract cannot drift silently
+                subprocess.run(
+                    [sys.executable, pf_driver, "resume", "--in-bc", snap_bc, "--out-hbm", id_hbm, *common_flags],
+                    cwd=self.workspace, env=child_env, check=True,
+                )
+                id_proc = subprocess.run(
+                    [sys.executable, pf_driver, "identity-verify", "--ref-hbm", hbm_p, "--cand-hbm", id_hbm],
+                    cwd=self.workspace, env=child_env, capture_output=True, text=True, check=False,
+                )
+                id_rep = json.loads(id_proc.stdout) if id_proc.stdout.strip().startswith("{") else {}
+                if id_proc.returncode != 0 or not id_rep.get("ok"):
+                    raise RuntimeError(
+                        f"Legacy Stage 3.5 identity-verify failed for {spec.trial_id} "
+                        f"(rc={id_proc.returncode}): {id_proc.stderr.strip() or id_rep}"
+                    )
                 subprocess.run(
                     [sys.executable, pf_passes, "apply", "--in-bc", snap_bc, "--out-bc", mut_bc, "--spec", pf_spec_p, "--march", march_s],
                     cwd=self.workspace, env=child_env, check=True,
                 )
                 subprocess.run(
-                    [sys.executable, pf_driver, "resume", "--in-bc", mut_bc, "--out-hbm", hbm_p, *common_flags],
+                    [sys.executable, pf_driver, "resume", "--in-bc", mut_bc, "--out-hbm", tmp_hbm, *common_flags],
                     cwd=self.workspace, env=child_env, check=True,
                 )
-                bjson_p = os.path.join(bdir, "build.json")
+                os.replace(tmp_hbm, hbm_p)
                 if os.path.isfile(bjson_p):
-                    bdoc = json.load(open(bjson_p, encoding="utf-8"))
+                    with open(bjson_p, encoding="utf-8") as bfh:
+                        bdoc = json.load(bfh)
                     bdoc["hbm_sha256"] = _sha256_file(hbm_p)
                     bdoc["post_fold_stage3p5"] = True
+                    bdoc["effective_env"] = dict(clean_env)
                     with open(bjson_p, "w", encoding="utf-8") as wfh:
                         json.dump(bdoc, wfh, indent=2)
 
@@ -493,6 +570,66 @@ class WorkspaceLocalCompileBackend:
             return [self._compile_one(sol_dir, s) for s in specs]
 
 
+class CompileFabricWorkspaceBackend:
+    """`CompileFabric`-backed adapter for `DeepExploreRunner` (enforces mode & local size guards)."""
+
+    def __init__(
+        self,
+        workspace: str,
+        *,
+        mode: str = "local",
+        jobs: int = 16,
+        core_num: Optional[int] = None,
+        chip: str = "j6p",
+        allow_tight_retry_2: bool = False,
+        allow_cold_local_full_model: bool = False,
+    ) -> None:
+        from fabric.compile_fabric import CompileFabric, LOCAL_COLD_BC_SIZE_LIMIT_BYTES
+
+        self.workspace = os.path.abspath(workspace)
+        self._size_limit_bytes = LOCAL_COLD_BC_SIZE_LIMIT_BYTES
+        self.fabric = CompileFabric(
+            mode=mode,
+            state_dir=os.path.join(self.workspace, "state", "fabric_state"),
+            allow_cold_local_full_model=allow_cold_local_full_model,
+        )
+        self.mode = self.fabric.mode
+        if self.mode != "local":
+            raise RuntimeError(
+                f"CompileFabric mode={self.mode!r} remote dispatch is not yet wired into DeepExploreRunner; "
+                "use --compile-fabric local for local execution or run `ako_unified_driver.py plan-qat-bc --compile-mode aidi` "
+                "to dispatch remote AIDI waves."
+            )
+        self._local = WorkspaceLocalCompileBackend(
+            self.workspace,
+            jobs=jobs,
+            core_num=core_num,
+            chip=chip,
+            allow_tight_retry_2=allow_tight_retry_2,
+        )
+
+    def _enforce_local_bc_guard(self) -> None:
+        if self.fabric.allow_cold_local_full_model:
+            return
+        plan_doc = self._local._load_plan_doc()
+        bc_path = str(plan_doc.get("qat_bc") or plan_doc.get("input_bc") or "").strip()
+        if bc_path and os.path.isfile(bc_path):
+            size_b = os.path.getsize(bc_path)
+            if size_b > self._size_limit_bytes:
+                raise RuntimeError(
+                    f"Local compile blocked by CompileFabric size guard: {bc_path} is {size_b} B > "
+                    f"limit {self._size_limit_bytes} B; route to CompileFabric(mode='aidi')."
+                )
+
+    def compile_batch_safe(self, specs: Sequence[TrialSpec]) -> Tuple[List[CompileArtifact], Dict[str, str]]:
+        self._enforce_local_bc_guard()
+        return self._local.compile_batch_safe(specs)
+
+    def compile_batch(self, specs: Sequence[TrialSpec]) -> List[CompileArtifact]:
+        self._enforce_local_bc_guard()
+        return self._local.compile_batch(specs)
+
+
 def _verify_benched_hbm_sha(parsed: Mapping[str, Any], expected_sha: str, trial_id: str) -> None:
     """Verify the HBM actually benchmarked by `bench.sh` matches `expected_sha` (Fail-Closed)."""
     bench_build = str(parsed.get("build") or "").strip()
@@ -519,9 +656,18 @@ def _verify_benched_hbm_sha(parsed: Mapping[str, Any], expected_sha: str, trial_
 class WorkspaceBenchBoardBackend(BaseBoardEvalBackend):
     """Real AKO workspace board evaluator delegating to `scripts/bench.sh` with HBM SHA verification."""
 
-    def __init__(self, workspace: str, allow_mock: bool = False) -> None:
+    def __init__(
+        self,
+        workspace: str,
+        allow_mock: bool = False,
+        *,
+        chip: str = "j6p",
+        allow_tight_retry_2: bool = False,
+    ) -> None:
         self.workspace = os.path.abspath(workspace)
         self.allow_mock = allow_mock
+        self.chip = str(chip or "j6p").strip()
+        self.allow_tight_retry_2 = bool(allow_tight_retry_2)
 
     def measure_single(self, trial_id: str, board_ip: str, spec: Optional[TrialSpec] = None) -> BoardEvalResult:
         bdir = os.path.join(self.workspace, "build", f"deep_{trial_id}")
@@ -533,13 +679,20 @@ class WorkspaceBenchBoardBackend(BaseBoardEvalBackend):
         sol_dir = os.path.join(self.workspace, "solution")
         explicit_env = (spec.compile_opts.get("explicit_env") if spec is not None else None) or {}
         tier = _normalize_env_tier(spec.tier if spec is not None else "E0")
-        env, _, _ = cp.scrub_and_apply_explicit_env(os.environ, explicit_env, tier=tier)
+        eff_allow_tr2 = bool(self.allow_tight_retry_2 or (spec.allow_tight_retry_2 if spec is not None else False))
+        env, _, clean_env = cp.scrub_and_apply_explicit_env(
+            os.environ,
+            explicit_env,
+            tier=tier,
+            strict=True,
+            allow_tight_retry_2=eff_allow_tr2,
+        )
         env["AKO_BOARD_IP"] = board_ip
         env["AKO_PREBUILT_HBM"] = hbm_p
         cmd = ["bash", os.path.join(self.workspace, "scripts", "bench.sh"), trial_id]
         with _snapshot_and_restore_solution(sol_dir):
             if spec is not None:
-                _stage_spec_into_solution(sol_dir, spec)
+                _stage_spec_into_solution(sol_dir, spec, chip_or_march=self.chip, clean_env=clean_env)
             subprocess.run(cmd, cwd=self.workspace, env=env, check=True)
 
         cands = sorted(glob.glob(os.path.join(self.workspace, "trajectory", f"*_{trial_id}", "result.txt")))

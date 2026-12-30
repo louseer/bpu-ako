@@ -207,8 +207,13 @@ def extract_core_occupancy(
     hw_idx = {u: 0 for u in hw_intervals}
     l1m_events: List[tuple] = []
     l2m_events: List[tuple] = []
+    if np is None:
+        raise RuntimeError(
+            "numpy is required by extract_mem_occupancy.extract_occupancy(); install numpy before running Layer-2 ACU extraction."
+        )
     heap_events_by_reg: Dict[tuple[str, str], List[tuple]] = defaultdict(list)
     heap_reg_sizes: Dict[tuple[str, str], int] = {}
+    non_heap_l2m_bytes = 0.0
     t_seq = 0
 
     nbins = int(lat_us / eff_bin_us) + 2
@@ -229,19 +234,23 @@ def extract_core_occupancy(
     raw_timeline: List[tuple] = []
     cat_totals: Counter = Counter()
 
-    def add_bytes_to_bins(arr: np.ndarray, t_s: float, t_e: float, nbytes: float) -> None:
-        if nbytes <= 0:
+    def add_bytes_to_bins(arr: Any, t_s: float, t_e: float, nbytes: float) -> None:
+        # HWPERF-10: Use exact `dur = t_e - t_s` without 50ns clamping so sub-50ns straddling transfers lose 0 bytes.
+        if nbytes <= 0 or nbins <= 0:
             return
-        dur = max(t_e - t_s, 0.05)
-        b0 = max(0, int(t_s / eff_bin_us))
-        b1 = min(nbins - 1, int(t_e / eff_bin_us))
-        if b0 == b1:
+        dur = t_e - t_s
+        b0 = max(0, min(nbins - 1, int(t_s / eff_bin_us)))
+        if dur <= 0.0:
             arr[b0] += nbytes
-        else:
-            for b in range(b0, b1 + 1):
-                ov = min(t_e, (b + 1) * eff_bin_us) - max(t_s, b * eff_bin_us)
-                if ov > 0:
-                    arr[b] += nbytes * (ov / dur)
+            return
+        b1 = max(0, min(nbins - 1, int(t_e / eff_bin_us)))
+        if b0 >= b1:
+            arr[b0] += nbytes
+            return
+        for b in range(b0, b1 + 1):
+            ov = min(t_e, (b + 1) * eff_bin_us) - max(t_s, b * eff_bin_us)
+            if ov > 0.0:
+                arr[b] += nbytes * (ov / dur)
 
     for (fc_name, buf), gmap in zip(funccalls, gmaps):
         iv_off = dbg_index[fc_name][0] if (has_dbg and fc_name in dbg_index) else -1
@@ -342,11 +351,16 @@ def extract_core_occupancy(
                     ext5 -= 32
                 addr_b = (ext5 << 32) + off27 * 32
                 rn, cat, loc = gmap.get(gpr, ("?", "?", "?"))
-                if cat == "Heap" or loc == "L2m":
+                # HWPERF-10: Only Heap allocations belong in `heap_events_by_reg`; non-Heap L2m
+                # transfers (e.g. pinned Param weights / ModelInput) are tracked in `non_heap_l2m_bytes`
+                # so L2M What-If preserves 100% of traffic across all simulated quotas.
+                if cat == "Heap":
                     hkey = (rn, loc)
                     heap_events_by_reg[hkey].append(
                         (t_seq, t_s, t_e, False, addr_b, inner_b, sz0, sz1, s0, s1, tot_b)
                     )
+                elif loc == "L2m":
+                    non_heap_l2m_bytes += tot_b
                 if loc == "L2m":
                     key = "l2m_ld"
                     l2m_events.append((t_s, t_e, False, addr_b, inner_b, sz0, s0, tot_b, layer_str, sz1, s1))
@@ -385,11 +399,13 @@ def extract_core_occupancy(
                     ext5 -= 32
                 addr_b = (ext5 << 32) + off27 * 32
                 rn, cat, loc = gmap.get(gpr, ("?", "?", "?"))
-                if cat == "Heap" or loc == "L2m":
+                if cat == "Heap":
                     hkey = (rn, loc)
                     heap_events_by_reg[hkey].append(
                         (t_seq, t_s, t_e, True, addr_b, inner_b, sz0, sz1, s0, s1, tot_b)
                     )
+                elif loc == "L2m":
+                    non_heap_l2m_bytes += tot_b
                 if loc == "L2m":
                     key = "l2m_st"
                     l2m_events.append((t_s, t_e, True, addr_b, inner_b, sz0, s0, tot_b, layer_str, sz1, s1))
@@ -679,7 +695,7 @@ def extract_core_occupancy(
     scale_tops = 1.0 / (eff_bin_us * 1e6)
     scale_gops = 1.0 / (eff_bin_us * 1000.0)
 
-    def arr_r(a: np.ndarray, sc: float, nd: int = 2) -> List[float]:
+    def arr_r(a: Any, sc: float, nd: int = 2) -> List[float]:
         return [round(float(x * sc), nd) for x in a[:n_valid_bins]]
 
     def unit_util_per_bin(ivs: List[tuple]) -> List[float]:
@@ -869,7 +885,7 @@ def extract_core_occupancy(
         }
     elif heap_events_by_reg:
         non_heap_ddr_bytes = float(
-            cat_totals["ddr_ld_wt"] + cat_totals["ddr_ld_in"] + cat_totals["ddr_st_out"]
+            cat_totals["ddr_ld_wt"] + cat_totals["ddr_ld_in"] + cat_totals["ddr_st_out"] + non_heap_l2m_bytes
         )
         # Note: any non-Heap Intermediate DDR activations remain fixed inside non_heap_ddr_bytes
         heap_ddr_bytes = sum(
