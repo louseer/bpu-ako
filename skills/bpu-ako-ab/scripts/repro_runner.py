@@ -22,6 +22,7 @@ import argparse
 import hashlib
 import json
 import os
+import resource
 import shutil
 import subprocess
 import sys
@@ -43,6 +44,62 @@ EXIT_SHA_MISMATCH = 6
 EXIT_TOPOLOGY_DRIFT = 7
 EXIT_ANCHOR_UNSUPPORTED = 8
 EXIT_CONFIG_ERROR = 2
+
+DEFAULT_STACK_LIMIT_BYTES = 64 * 1024 * 1024  # 64 MiB (equivalent to `ulimit -s 65536`)
+DEFAULT_OMP_STACKSIZE = "64M"
+
+# Self-contained mirror of `compiler_presets.HARD_FORBIDDEN_ENVS` (zero skill-dir dependency).
+# Default behavior during zero-agent replay: strip any matching forbidden env, log [G1.5 SAFETY-STRIP],
+# record in `repro_receipt.json`, and relax Gate G4 old HBM SHA check (`requires_board_revalidation=True`)
+# unless the caller explicitly sets `--allow-forbidden-env` / `ALLOW_FORBIDDEN_ENV=1`.
+_HARD_FORBIDDEN_ENVS: Dict[str, Tuple[Tuple[str, ...], str]] = {
+    "DEV_B30_ENABLE_OUT_OF_ORDER_LOAD": (
+        ("1", "true", "on", "yes"),
+        "neg-fillback-b30-ooo-load-hang (Feishu TF8Xd7WW9oopZPxyUA9cumggnAc): BPU 557 / silent hang",
+    ),
+    "COMPRESS_ENABLE": (("1", "true", "on"), "L2 negative: B30P severe regression"),
+    "HBDK_VPU_PREFETCH": (("1", "true", "on"), "L2 negative: VPU prefetch regression"),
+    "HBDK_VPU_PRELOAD": (("1", "true", "on"), "L2 negative: VPU preload regression"),
+    "DEV_B30_TRANS_AAE_SHARE_PORT": (("0", "false", "off"), "L2 negative: disables TRANS/AAE port sharing"),
+    "HBDK_FORCE_F32_SOFTMAX": (("1", "true", "on"), "L2 negative: severe latency blowup"),
+}
+
+
+def _raise_stack_limit_best_effort() -> Tuple[int, str]:
+    """Raise RLIMIT_STACK toward 64 MiB (`ulimit -s 65536`) & set `OMP_STACKSIZE=64M` for large-LG safety."""
+    os.environ.setdefault("OMP_STACKSIZE", DEFAULT_OMP_STACKSIZE)
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
+        target = DEFAULT_STACK_LIMIT_BYTES
+        if hard != resource.RLIM_INFINITY:
+            target = min(target, hard)
+        if soft != resource.RLIM_INFINITY and soft < target:
+            resource.setrlimit(resource.RLIMIT_STACK, (target, hard))
+            soft = target
+        return int(soft), os.environ.get("OMP_STACKSIZE", DEFAULT_OMP_STACKSIZE)
+    except Exception:
+        return -1, os.environ.get("OMP_STACKSIZE", DEFAULT_OMP_STACKSIZE)
+
+
+def _strip_hard_forbidden_envs(
+    explicit_env: Dict[str, Any],
+    *,
+    allow_forbidden_env: bool = False,
+) -> Tuple[Dict[str, str], List[Dict[str, str]]]:
+    """Strip hard-forbidden compiler envs (e.g. `DEV_B30_ENABLE_OUT_OF_ORDER_LOAD=1`) unless opted in."""
+    clean: Dict[str, str] = {}
+    stripped: List[Dict[str, str]] = []
+    for raw_k, raw_v in explicit_env.items():
+        k = str(raw_k).strip()
+        v = str(raw_v).strip()
+        rule = _HARD_FORBIDDEN_ENVS.get(k)
+        if rule is not None and not allow_forbidden_env:
+            bad_vals, reason = rule
+            if v.lower() in bad_vals:
+                stripped.append({"env": k, "value": v, "reason": reason})
+                continue
+        clean[k] = v
+    return clean, stripped
 
 
 def sha256_file(path: str) -> str:
@@ -603,10 +660,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--work-dir", default=None)
     ap.add_argument("--allow-toolchain-drift", action="store_true", default=False)
     ap.add_argument("--allow-topology-drift", action="store_true", default=False)
+    ap.add_argument(
+        "--allow-forbidden-env",
+        action="store_true",
+        default=False,
+        help="Audit-only override: retain hard-forbidden envs (e.g. DEV_B30_ENABLE_OUT_OF_ORDER_LOAD=1) from legacy recipes.",
+    )
     ap.add_argument("--dry-run", action="store_true", default=False)
     args = ap.parse_args(argv)
 
     t0 = time.time()
+    allow_forbidden_env = bool(
+        args.allow_forbidden_env or str(os.environ.get("ALLOW_FORBIDDEN_ENV", "")).strip().lower() in ("1", "true", "yes")
+    )
+    stack_limit_bytes, omp_stacksize = _raise_stack_limit_best_effort()
     recipes_root = os.path.abspath(args.recipes_root)
     recipe_json_path = os.path.abspath(args.recipe_json)
     if not os.path.isfile(recipe_json_path):
@@ -786,11 +853,26 @@ def main(argv: Optional[List[str]] = None) -> int:
         if _ek in _bare_scrub or _ek.startswith(("HBDK_", "DEV_B30_", "DEV_B30P_", "DEV_B30G_", "DEV_ENABLE_", "DEV_DISABLE_")):
             os.environ.pop(_ek, None)
     raw_explicit_env = stage2.get("explicit_env") or ((recipe_doc.get("pipeline") or {}).get("frozen_hbdk_opt") or {}).get("explicit_env") or {}
-    explicit_env = (
+    drifted_env = (
         _filter_drifted_explicit_env(raw_explicit_env)
         if ("toolchain_drift" in override_reasons and raw_explicit_env)
         else {str(k): str(v) for k, v in raw_explicit_env.items()}
     )
+    explicit_env, stripped_forbidden_envs = _strip_hard_forbidden_envs(
+        drifted_env,
+        allow_forbidden_env=allow_forbidden_env,
+    )
+    if stripped_forbidden_envs:
+        if "forbidden_env_stripped" not in override_reasons:
+            override_reasons.append("forbidden_env_stripped")
+        is_override = True
+        print(
+            f"[G1.5 SAFETY-STRIP] Stripped {len(stripped_forbidden_envs)} hard-forbidden env(s) from recipe explicit_env "
+            f"(pass ALLOW_FORBIDDEN_ENV=1 ONLY for legacy SHA audit):",
+            file=sys.stderr,
+        )
+        for item in stripped_forbidden_envs:
+            print(f"  - {item['env']}={item['value']}: {item['reason']}", file=sys.stderr)
     for k, v in explicit_env.items():
         os.environ[str(k)] = str(v)
 
@@ -859,6 +941,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "repro_mode": eff_mode,
                 "override_mode": is_override,
                 "override_reasons": override_reasons,
+                "stripped_forbidden_envs": stripped_forbidden_envs,
+                "stack_limit_bytes": stack_limit_bytes,
+                "omp_stacksize": omp_stacksize,
                 "toolchain_match": tc_match,
                 "toolchain_diffs": tc_diffs,
                 "topology_match": topology_match,
@@ -900,6 +985,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             "repro_mode": eff_mode,
             "override_mode": is_override,
             "override_reasons": override_reasons,
+            "stripped_forbidden_envs": stripped_forbidden_envs,
+            "stack_limit_bytes": stack_limit_bytes,
+            "omp_stacksize": omp_stacksize,
             "requires_board_revalidation": is_override,
             "revalidation_gate": (
                 "E0: 3-Seed (101,202,303) 0-Byte Bit-Exact + 5-run hwperf"

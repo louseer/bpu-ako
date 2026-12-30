@@ -22,7 +22,7 @@ import importlib
 import os
 import sys
 import time
-from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 _SCRIPTS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _SKILLS_ROOT = os.path.dirname(os.path.dirname(_SCRIPTS_DIR))
@@ -301,3 +301,105 @@ def patch_agentic_hbdk_board_lease(offline_lock_only: bool = False) -> bool:
 
     setattr(locking_mod, "BoardLease", _UnifiedBoardLeaseBridge)
     return True
+
+
+BOARD_MIN_FREE_DISK_MB = 1800.0
+E1_BORDERLINE_RESHUFFLE_LOW = 0.9990
+E1_BORDERLINE_RESHUFFLE_HIGH = 0.9993
+E1_NEAR_MISS_FORENSICS_LOW = 0.9970
+CONSTRUCTIVE_DRIFT_COS_THRESHOLD = 0.20
+
+_BOARD_SAFE_WORKDIRS: Dict[str, Tuple[str, ...]] = {
+    "10.64.32.237": ("/tmp/ako_bench", "/userdata/oe-skill-test/ako_bench"),
+    "10.68.6.101": ("/userdata/oe-skill-test/ako_bench",),
+}
+
+
+def resolve_safe_board_workdir_and_eval_plan(
+    board_ip: str,
+    free_mb_by_mount: Mapping[str, float],
+    *,
+    hbm_size_mb: float = 500.0,
+    inputs_same_schema: bool = True,
+) -> Dict[str, Any]:
+    """Select a safe board workdir + disk-safe sequential eval plan (upstream `.237` R3 fix).
+
+    Never writes `/map` on `10.64.32.237` or `10.68.6.101`; enforces sequential `base -> delete -> cand`
+    upload and content-hash input deduplication (`inputs_same_schema=True`) to cap peak board disk.
+    """
+    candidates = _BOARD_SAFE_WORKDIRS.get(board_ip) or ("/map/oe-skill-test/ako_bench", "/tmp/ako_bench")
+    min_needed_mb = max(BOARD_MIN_FREE_DISK_MB, 2.2 * float(hbm_size_mb))
+    chosen: Optional[str] = None
+    chosen_free_mb = 0.0
+    for path in candidates:
+        mount = "/" + path.strip("/").split("/", 1)[0]
+        free_mb = float(free_mb_by_mount.get(path) or free_mb_by_mount.get(mount) or 0.0)
+        if free_mb >= min_needed_mb:
+            chosen = path
+            chosen_free_mb = free_mb
+            break
+    if chosen is None:
+        # Pick the highest-free whitelisted path and flag pre-cleanup required
+        best_p = max(
+            candidates,
+            key=lambda p: float(free_mb_by_mount.get(p) or free_mb_by_mount.get("/" + p.strip("/").split("/", 1)[0]) or 0.0),
+        )
+        chosen = best_p
+        chosen_free_mb = float(
+            free_mb_by_mount.get(best_p) or free_mb_by_mount.get("/" + best_p.strip("/").split("/", 1)[0]) or 0.0
+        )
+
+    return {
+        "board_ip": board_ip,
+        "remote_workdir": chosen,
+        "free_mb": round(chosen_free_mb, 1),
+        "min_needed_mb": round(min_needed_mb, 1),
+        "needs_stale_cleanup": chosen_free_mb < min_needed_mb,
+        "upload_mode": "sequential_base_delete_cand",
+        "dedup_shared_inputs": bool(inputs_same_schema),
+        "delete_tar_after_extract": True,
+        "cleanup_on_exit": True,
+    }
+
+
+def plan_adaptive_e1_seed_gate(
+    min_cos: float,
+    *,
+    primary_seeds: Sequence[int] = (101, 202, 303),
+    unseen_seeds: Sequence[int] = (404, 505),
+) -> Dict[str, Any]:
+    """Trigger unseen-seed reshuffle on borderline E1 passes & drift forensics on near-misses."""
+    cos_v = float(min_cos)
+    borderline = E1_BORDERLINE_RESHUFFLE_LOW <= cos_v < E1_BORDERLINE_RESHUFFLE_HIGH
+    near_miss = E1_NEAR_MISS_FORENSICS_LOW <= cos_v < E1_BORDERLINE_RESHUFFLE_LOW
+    return {
+        "min_cos": cos_v,
+        "primary_e1_pass": cos_v >= E1_BORDERLINE_RESHUFFLE_LOW,
+        "run_unseen_reshuffle": borderline,
+        "unseen_seeds": list(unseen_seeds) if borderline else [],
+        "run_drift_correlation": near_miss,
+        "primary_seeds": list(primary_seeds),
+    }
+
+
+def compute_e1_drift_correlation(
+    base_vec: Sequence[float],
+    e1_base_vec: Sequence[float],
+    cand_vec: Sequence[float],
+) -> Dict[str, Any]:
+    """Measure cosine alignment between `(cand - e1_base)` and `(e1_base - base)` E1 error vectors."""
+    if not (len(base_vec) == len(e1_base_vec) == len(cand_vec)) or len(base_vec) == 0:
+        raise ValueError("Vectors must be non-empty and of equal length")
+    d_prev = [float(e) - float(b) for b, e in zip(base_vec, e1_base_vec)]
+    d_new = [float(c) - float(e) for e, c in zip(e1_base_vec, cand_vec)]
+    dot = sum(a * b for a, b in zip(d_prev, d_new))
+    n1 = sum(a * a for a in d_prev) ** 0.5
+    n2 = sum(b * b for b in d_new) ** 0.5
+    cos_align = (dot / (n1 * n2)) if (n1 > 0.0 and n2 > 0.0) else 0.0
+    return {
+        "drift_cos_alignment": round(cos_align, 4),
+        "constructive_interference": cos_align >= CONSTRUCTIVE_DRIFT_COS_THRESHOLD,
+        "norm_e1_base_drift": round(n1, 6),
+        "norm_cand_incremental_drift": round(n2, 6),
+    }
+

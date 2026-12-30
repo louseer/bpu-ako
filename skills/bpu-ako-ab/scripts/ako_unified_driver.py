@@ -651,8 +651,8 @@ def generate_candidates_from_scan(
             "levels": ["B"],
             "target_metric": "span_us",
             "hypothesis": (
-                f"Apply AKO v3.4 Compiler Preset B1 Safe Core ({len(b1_env)} E0 flags: Post-DP Coalesce 800/16, "
-                f"WARP_SPLIT_AT_HW=0, OOO-Load, VPU Warp2D Fast) @ lg={primary_lg}, bal={base_bal}"
+                f"Apply AKO v4.5 Compiler Preset B1 Safe Core ({len(b1_env)} E0 flags: Post-DP Coalesce 800/16, "
+                f"WARP_SPLIT_AT_HW=0, VPU Warp2D Fast; OOO-Load permanently forbidden) @ lg={primary_lg}, bal={base_bal}"
             ),
             "equiv_spec": copy.deepcopy(cur_equiv),
             "recipe": copy.deepcopy(cur_recipe),

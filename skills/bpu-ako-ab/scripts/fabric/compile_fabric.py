@@ -35,12 +35,27 @@ if _SCRIPTS_DIR not in sys.path:
 from fabric.state_store import DualModeStateStore, exclusive_file_lock  # noqa: E402
 from substrate.agentic_hbdk_bridge import enforce_locked_compile_contract  # noqa: E402
 
+# Canonical 3-tier AIDI CPU pack sizes aligned with `aidi-inf-cli/scripts/aidi_queue_pool.py`:
+#   Tier-1 = 36C (3x36=108/111), Tier-2 = 55C (2x55=110/111), Tier-3 = 110C (1x110=110/111).
+# Platform worker ceilings: `project` max=111C (360m hard kill), `elastic` max=96C (480m hard cap).
+# Thus Tier-3 (110C) routed to `elastic` is automatically clamped to `min(110, 96) = 96C`.
+AIDI_TIER_SIZES = (36, 55, 110)
 AIDI_PRIMARY_CORES = 36
 AIDI_HEAVY_CORES = 55
+AIDI_GIANT_TIER_CORES = 110
+AIDI_ELASTIC_MAX_WORKER_CORES = 96
+AIDI_PROJECT_MAX_WORKER_CORES = 111
+AIDI_ELASTIC_GIANT_CORES = AIDI_ELASTIC_MAX_WORKER_CORES  # backwards-compatible alias
 AIDI_PRIMARY_MIN_RATIO = 0.75
 AIDI_CPU_MEM_RATIO_MAX = 7.0
 AIDI_DEFAULT_MEM_PER_36C_GB = 216
 AIDI_DEFAULT_MEM_PER_55C_GB = 330
+AIDI_DEFAULT_MEM_PER_96C_GB = 576
+AIDI_DEFAULT_MEM_PER_110C_GB = 660
+AIDI_PROJECT_HARD_WALL_MIN = 360.0
+AIDI_WALLTIME_PROMOTE_RATIO = 0.70  # >252 min predicted @ 36C -> promote to Tier-3 (110C) on `elastic` (clamped 96C)
+DEFAULT_STACK_ULIMIT_KB = 65536
+DEFAULT_OMP_STACKSIZE = "64M"
 LOCAL_COLD_BC_SIZE_LIMIT_BYTES = 180 * 1024 * 1024  # 180 MiB cold full-graph local guard
 VICTORIA_ZOMBIE_CPU_FLOOR_PCT = 1.0
 VICTORIA_ZOMBIE_IDLE_MIN_SEC = 900.0
@@ -59,6 +74,37 @@ class CompileJobSpec:
     custom_wheels: Tuple[str, ...] = ()
     oe_cache_dir: Optional[str] = None
     timeout_sec: int = 3600
+    est_36c_p90_min: Optional[float] = None
+    emit_pfir_inline: bool = False
+
+
+def estimate_env_compile_multiplier(explicit_env: Optional[Mapping[str, Any]]) -> float:
+    """Estimate compile-time inflation factor from heavy HBDK4 search/scheduling env flags."""
+    if not explicit_env:
+        return 1.0
+    env = {str(k).strip(): str(v).strip() for k, v in explicit_env.items()}
+    mult = 1.0
+    if env.get("HBDK_GENERIC_ADAPTIVE_L1M") == "1":
+        mult *= 1.35
+    try:
+        if int(env.get("HBDK_SCHED_L1M_TIGHT_RETRY") or "0") >= 2:
+            mult *= 1.40
+    except ValueError:
+        pass
+    try:
+        tiling = int(env.get("CODEGEN_MAX_TILING_NUM") or "0")
+        if tiling >= 24000:
+            mult *= 1.45
+        elif tiling >= 12000:
+            mult *= 1.18
+    except ValueError:
+        pass
+    try:
+        if int(env.get("HBDK_POST_DP_LG_COALESCE_MAX_OPS") or "0") >= 1200:
+            mult *= 1.25
+    except ValueError:
+        pass
+    return round(min(2.60, mult), 3)
 
 
 @dataclass(frozen=True)
@@ -75,13 +121,84 @@ class CompileJobResult:
     zombie_reaped: bool = False
 
 
+def resolve_aidi_warm_cache_plan(
+    spec: CompileJobSpec,
+    *,
+    index_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Resolve OE-bucket + hviz warm compile cache plan for a `CompileJobSpec`.
+
+    Connects `spec.oe_cache_dir` (e.g. `dmpv2://OE-bucket/users/<user>/aidi_codegen_cache`
+    or a direct `hviz` URL) to `~/.claude/skills/aidi-inf-cli/scripts/aidi_cache_manager.py`
+    when available, degrading gracefully to `mode="off"` if unset or manager unavailable.
+    """
+    if not spec.oe_cache_dir:
+        return {"warm_cache_mode": "off", "warm_cache_key": "", "warm_cache_hviz_url": ""}
+
+    aidi_scripts = os.path.expanduser("~/.claude/skills/aidi-inf-cli/scripts")
+    if aidi_scripts not in sys.path and os.path.isdir(aidi_scripts):
+        sys.path.insert(0, aidi_scripts)
+    try:
+        import pathlib as _pl
+        import aidi_cache_manager as acm  # type: ignore
+    except Exception:
+        return {
+            "warm_cache_mode": "auto",
+            "warm_cache_key": "",
+            "warm_cache_hviz_url": spec.oe_cache_dir if spec.oe_cache_dir.startswith("http") else "",
+        }
+
+    opts = dict(spec.compile_opts or {})
+    raw_envs = opts.get("explicit_env") or opts.get("envs") or {}
+    envs = {str(k): str(v) for k, v in raw_envs.items()} if isinstance(raw_envs, Mapping) else {}
+    lg = opts.get("max_layer_group_size")
+    hbdk_tag = str(opts.get("hbdk_version") or opts.get("toolchain_tag") or "default")
+    model_bucket = str(opts.get("model") or spec.job_id)
+    key_info = acm.build_cache_key(
+        march=spec.march,
+        hbdk_tag=hbdk_tag,
+        model_bucket=model_bucket,
+        lg=lg,
+        envs=envs,
+    )
+    key = key_info["cache_key"]
+    idx_p = _pl.Path(index_path).expanduser() if index_path else None
+    hit = acm.lookup_cache(key, index_path=idx_p)
+    if hit and hit.get("hviz_url"):
+        return {
+            "warm_cache_mode": "readonly",
+            "warm_cache_scope": "same_env_bc_only",
+            "warm_cache_key": key,
+            "warm_cache_hviz_url": str(hit["hviz_url"]),
+            "warm_cache_sha256": str(hit.get("sha256") or ""),
+            "warm_cache_rev": int(hit.get("rev") or 0),
+        }
+    return {
+        "warm_cache_mode": "seed" if spec.heavy_graph else "auto",
+        "warm_cache_scope": "same_env_bc_only",
+        "warm_cache_key": key,
+        "warm_cache_hviz_url": (
+            spec.oe_cache_dir
+            if spec.oe_cache_dir.startswith("http")
+            else (acm.build_hviz_url(spec.oe_cache_dir) if spec.oe_cache_dir.endswith(".json") else "")
+        ),
+    }
+
+
 def plan_aidi_dual_queue_wave(
     jobs: Sequence[CompileJobSpec],
     *,
     elastic_free_cores: int = 222,
     project_free_cores: int = 222,
 ) -> List[Dict[str, Any]]:
-    """Pack compile jobs into `36C` (>=75%) and `55C` (<=25%) slots across `elastic` + `project`."""
+    """Pack compile jobs into the canonical `aidi-inf-cli` 3-tier sizes (`36C / 55C / 110C`).
+
+    - Normal wave: `36C` (>=75%) / `55C` (<=25%) across `elastic` + `project`.
+    - Wall-time protection: whenever `est_36c_p90_min * env_mult > 0.70 * 360m` (252m),
+      promotes the job to **Tier-3 (`tier_cpu=110`)** and routes it to **`elastic`** (480m cap,
+      avoiding `project`'s 360m hard kill), where `elastic`'s platform limit (`max_cpu_per_worker=96`)
+      automatically clamps `cpu_cores = min(110, 96) = 96` (`clamped_by_queue_cap=True`).
+    """
     n_total = len(jobs)
     if n_total == 0:
         return []
@@ -89,33 +206,60 @@ def plan_aidi_dual_queue_wave(
     heavy_used = 0
     rem_elastic = max(0, int(elastic_free_cores))
     rem_project = max(0, int(project_free_cores))
+    wall_promote_floor = AIDI_PROJECT_HARD_WALL_MIN * AIDI_WALLTIME_PROMOTE_RATIO
 
     plan: List[Dict[str, Any]] = []
     for idx, job in enumerate(jobs):
-        use_55 = bool(job.heavy_graph and heavy_used < max_heavy)
-        cores = AIDI_HEAVY_CORES if use_55 else AIDI_PRIMARY_CORES
-        mem_gb = AIDI_DEFAULT_MEM_PER_55C_GB if use_55 else AIDI_DEFAULT_MEM_PER_36C_GB
-        if use_55:
-            heavy_used += 1
+        opts = job.compile_opts or {}
+        raw_env = opts.get("explicit_env") or opts.get("envs") or {}
+        env_mult = estimate_env_compile_multiplier(raw_env if isinstance(raw_env, Mapping) else None)
+        est_36c_eff = (float(job.est_36c_p90_min) * env_mult) if job.est_36c_p90_min is not None else None
+        walltime_promoted = bool(est_36c_eff is not None and est_36c_eff > wall_promote_floor)
 
-        if rem_elastic >= cores and (rem_elastic >= rem_project or idx % 2 == 0):
-            q_type = "elastic"
-            rem_elastic -= cores
-        elif rem_project >= cores:
-            q_type = "project"
-            rem_project -= cores
+        if walltime_promoted:
+            tier_cpu = AIDI_GIANT_TIER_CORES  # canonical Tier-3 = 110C
+            q_type = "elastic"                # avoid `project` 360m hard kill -> elastic (480m cap)
+            cores = min(tier_cpu, AIDI_ELASTIC_MAX_WORKER_CORES)  # elastic max_cpu_per_worker=96
+            clamped_by_cap = cores < tier_cpu
+            mem_gb = AIDI_DEFAULT_MEM_PER_96C_GB if cores == 96 else AIDI_DEFAULT_MEM_PER_110C_GB
+            rem_elastic = max(0, rem_elastic - cores)
         else:
-            q_type = "elastic" if idx % 2 == 0 else "project"
+            use_55 = bool(job.heavy_graph and heavy_used < max_heavy)
+            tier_cpu = AIDI_HEAVY_CORES if use_55 else AIDI_PRIMARY_CORES
+            cores = tier_cpu
+            clamped_by_cap = False
+            mem_gb = AIDI_DEFAULT_MEM_PER_55C_GB if use_55 else AIDI_DEFAULT_MEM_PER_36C_GB
+            if use_55:
+                heavy_used += 1
+
+            if rem_elastic >= cores and (rem_elastic >= rem_project or idx % 2 == 0):
+                q_type = "elastic"
+                rem_elastic -= cores
+            elif rem_project >= cores:
+                q_type = "project"
+                rem_project -= cores
+            else:
+                q_type = "elastic" if idx % 2 == 0 else "project"
 
         assert (mem_gb / float(cores)) <= AIDI_CPU_MEM_RATIO_MAX
+        wc_info = resolve_aidi_warm_cache_plan(job)
         plan.append({
             "job_id": job.job_id,
             "queue_pool": q_type,
+            "tier_cpu": tier_cpu,
             "cpu_cores": cores,
+            "clamped_by_queue_cap": clamped_by_cap,
             "compile_jobs": max(1, cores - 4),
             "memory_gb": mem_gb,
+            "stack_ulimit_kb": DEFAULT_STACK_ULIMIT_KB,
+            "omp_stacksize": DEFAULT_OMP_STACKSIZE,
+            "env_compile_multiplier": env_mult,
+            "est_36c_effective_p90_min": round(est_36c_eff, 1) if est_36c_eff is not None else None,
+            "walltime_promoted": walltime_promoted,
+            "emit_pfir_inline": bool(job.emit_pfir_inline),
             "custom_wheels": list(job.custom_wheels),
             "oe_cache_dir": job.oe_cache_dir,
+            **wc_info,
         })
     return plan
 

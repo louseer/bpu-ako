@@ -77,7 +77,6 @@ B1_SAFE_CORE: Dict[str, str] = {
     "HBDK_VPU_FUSION_FOLD_TRAILING_SLICE": "1",
     "HBDK_VPU_WARP2D_SI16_FAST": "1",
     "DEV_B30_DISABLE_WARP_SPLIT_AT_HW": "0",
-    "DEV_B30_ENABLE_OUT_OF_ORDER_LOAD": "1",
 }
 
 # Tier B2: Graph Cleanup + Attention Pre-Layout (E0 Bit-Exact)
@@ -92,6 +91,16 @@ B2_GRAPH_CLEANUP: Dict[str, str] = {
     "HBDK_UNFOLD_SMALL_Q_SDPA_MAX_Q": "256",
     "HBDK_FOLD_MULTIUSE_SLICE": "1",
     "HBDK_SPLIT_DISJOINT_LOAD_SLICES": "1",
+}
+
+# Tier B1.5: Universal Single/Multi-Core L1M + VPU Core (E0 Bit-Exact, non-L2M)
+# Rescued from PV DT R4 (`pv_r4_e1_tok2d_e0flags`: -855.5 us, -28.5 MB DDR, -34.0 MB L2M, -12,686 ACU insts):
+# `HBDK_MLP_POST_SPLIT_FUSE_QUANT=1` was previously trapped inside `B2_MULTICORE_SYNC_FA` (`core_num > 1` only).
+B1_5_L1M_VPU_CORE: Dict[str, str] = {
+    "HBDK_MLP_POST_SPLIT_FUSE_QUANT": "1",
+    "HBDK_GENERIC_ADAPTIVE_L1M": "1",
+    "DEV_B30_ENABLE_VPU_EXTRA_OP": "1",
+    "HBDK_SPLAT_LOAD_TO_CONST_GEN": "4096",
 }
 
 # Tier B2-MC: Multi-Core Sync Elision & FlashAttention Track-1 Stack (`core_num > 1`, E0)
@@ -225,6 +234,13 @@ HARD_FORBIDDEN_ENVS: Dict[str, Tuple[Tuple[str, ...], str]] = {
         ("1", "true", "on", "yes"),
         "neg-seed-mix-softmax-split-tail-and-zp-bitexact: permanently blocklisted accuracy hazard",
     ),
+    "DEV_B30_ENABLE_OUT_OF_ORDER_LOAD": (
+        ("1", "true", "on", "yes"),
+        "neg-fillback-b30-ooo-load-hang (Feishu TF8Xd7WW9oopZPxyUA9cumggnAc, 2026-12-30): "
+        "triggers BPU exception 557 w/ view_ddr (all_stage1) AND standalone silent infinite hang "
+        "even without view_ddr (all_stage1_dt) in one_perception fillback app (256B DDR alignment & OOO hazard); "
+        "permanently removed from AKO search space",
+    ),
 }
 
 E1_ONLY_ENV_KEYS: Dict[str, str] = {
@@ -333,11 +349,41 @@ def resolve_pairwise_env_mutexes(
         })
 
     if out.get("HBDK_SPLIT_DISJOINT_LOAD_SLICES") == "1" and out.get("HBDK_MLP_POST_SPLIT_FUSE_QUANT") == "1":
-        out.pop("HBDK_SPLIT_DISJOINT_LOAD_SLICES", None)
+        if int(core_num) > 1 or enforce_soft_mutexes:
+            out.pop("HBDK_SPLIT_DISJOINT_LOAD_SLICES", None)
+            notes.append({
+                "rule": "mutex_disjoint_load_vs_mlp_fuse_quant",
+                "severity": "hard_multicore" if int(core_num) > 1 else "soft_dropped",
+                "dropped": "HBDK_SPLIT_DISJOINT_LOAD_SLICES",
+                "reason": "neg-seed-disjoint-load-plus-mlp-quant-non-additive: prefer MlpUp fuse-quant alone on multi-core/cold-start",
+            })
+        else:
+            notes.append({
+                "rule": "mutex_disjoint_load_vs_mlp_fuse_quant",
+                "severity": "soft_warning",
+                "dropped": None,
+                "reason": "1-core PV DT R4 (`pv_r4_e1_tok2d_e0flags`: -855.5 us, -28.5 MB DDR) proved SPLIT_DISJOINT_LOAD_SLICES=1 + MLP_POST_SPLIT_FUSE_QUANT=1 additive on single-core; preserved for A/B",
+            })
+
+    # Hard crash guard from PV DT R5 (`pv_r5_e0_tok2d_coal1200_t24k` SIGSEGV ExitCode139 at 242m):
+    # Combining CODEGEN_MAX_TILING_NUM >= 24000 + COALESCE_MAX_OPS >= 1200 + POST_SPLIT_HOIST_SMALL_INPUTS=1
+    # overflows deep recursive tiling/codegen search on large graphs.
+    try:
+        tiling_num = int(str(out.get("CODEGEN_MAX_TILING_NUM") or "0").strip() or "0")
+    except ValueError:
+        tiling_num = 0
+    try:
+        coal_ops = int(str(out.get("HBDK_POST_DP_LG_COALESCE_MAX_OPS") or "0").strip() or "0")
+    except ValueError:
+        coal_ops = 0
+    hoist_on = str(out.get("HBDK_POST_SPLIT_HOIST_SMALL_INPUTS") or "").strip().lower() not in _FALSY_ENV_VALUES
+    if tiling_num >= 24000 and coal_ops >= 1200 and hoist_on:
+        out.pop("HBDK_POST_SPLIT_HOIST_SMALL_INPUTS", None)
         notes.append({
-            "rule": "mutex_disjoint_load_vs_mlp_fuse_quant",
-            "dropped": "HBDK_SPLIT_DISJOINT_LOAD_SLICES",
-            "reason": "neg-seed-disjoint-load-plus-mlp-quant-non-additive: prefer MlpUp fuse-quant alone",
+            "rule": "mutex_tiling24k_coalesce1200_hoist_segfault",
+            "severity": "hard_safety",
+            "dropped": "HBDK_POST_SPLIT_HOIST_SMALL_INPUTS",
+            "reason": "neg-pvdt-r5-sigsegv-rc139: CODEGEN_MAX_TILING_NUM>=24000 + COALESCE_MAX_OPS>=1200 + POST_SPLIT_HOIST_SMALL_INPUTS=1 triggers ExitCode139 SIGSEGV",
         })
 
     gen_val = out.get("HBDK_POST_SPLIT_GENERIC_FUSION")
@@ -603,11 +649,45 @@ def evaluate_b3_conditional_envs(
     return enabled, decisions
 
 
-def _check_numeric_guard(key: str, val: str, allow_large_dp_search: bool) -> Optional[str]:
+SI16_MIX_SOFTMAX_UNSAFE_MIN_Q = 1024
+MAX_OPTIN_L1M_TIGHT_RETRY = 2
+
+
+def is_si16_long_q_mix_softmax_unsafe(signals: Optional[Mapping[str, Any]]) -> Tuple[bool, str]:
+    """Block `B_E1_MIX_SOFTMAX_SDPA` on SI16 long-Q attention (`MixSoftmaxPushComposePV.cpp:401-525`).
+
+    PV DT R3/R4 empirical proof (`Q=2035`, SI16 `P@V` `I16F_CONV`):
+      - `PUSH_COMPOSE_PV=1` clones `P@V` across pieces (`177 -> 593` TAE tiles, `+4.20 ms`, E1 FAIL);
+      - `PUSH_COMPOSE_PV=0` exposes `+2.23 ms` `ComposeOp` serialization bubble and `min_cos=0.995-0.996` (E1 FAIL).
+    """
+    sig = signals or {}
+    pv_dtype = str(sig.get("sdpa_pv_dtype") or "").strip().lower()
+    try:
+        max_q = int(sig.get("sdpa_max_q") or sig.get("i16f_sdpa_max_q") or 0)
+    except (TypeError, ValueError):
+        max_q = 0
+    explicit_flag = bool(sig.get("has_si16_long_q_sdpa"))
+    if explicit_flag or (pv_dtype in ("si16", "i16", "i16f", "int16") and max_q >= SI16_MIX_SOFTMAX_UNSAFE_MIN_Q):
+        return (
+            True,
+            f"neg-pvdt-r3-si16-mix-softmax: SI16 P@V with Q={max_q or '>=1024'} triggers MixSoftmaxPushComposePV "
+            "tile cloning (+4.20 ms) or ComposeOp bubble (+2.23 ms & E1 FAIL); fall back to B_E1_SAFE_SDPA",
+        )
+    return False, ""
+
+
+def _check_numeric_guard(
+    key: str,
+    val: str,
+    allow_large_dp_search: bool,
+    *,
+    allow_tight_retry_2: bool = False,
+) -> Optional[str]:
     if key == "HBDK_SCHED_L1M_TIGHT_RETRY":
         try:
-            if int(val) > MAX_SAFE_L1M_TIGHT_RETRY:
-                return f"neg-5fdc9be82eda: HBDK_SCHED_L1M_TIGHT_RETRY={val} > {MAX_SAFE_L1M_TIGHT_RETRY} risks codegen segfault"
+            retry_cap = MAX_OPTIN_L1M_TIGHT_RETRY if allow_tight_retry_2 else MAX_SAFE_L1M_TIGHT_RETRY
+            if int(val) > retry_cap:
+                return f"neg-5fdc9be82eda: HBDK_SCHED_L1M_TIGHT_RETRY={val} > {retry_cap} risks codegen segfault"
         except ValueError:
             return f"Invalid integer for {key}: {val}"
     if key == "MAX_LAYER_GROUP_SIZE" and not allow_large_dp_search:
@@ -640,6 +720,7 @@ def validate_explicit_env(
     tier: str = "E0",
     *,
     allow_large_dp_search: bool = False,
+    allow_tight_retry_2: bool = False,
 ) -> Tuple[List[Dict[str, str]], Dict[str, str]]:
     """Validate an `explicit_env` mapping against shell-injection, forbidden, numeric & tier rules."""
     violations: List[Dict[str, str]] = []
@@ -661,7 +742,7 @@ def validate_explicit_env(
             if (forbid_falsy and is_falsy) or ((not forbid_falsy) and (not is_falsy)):
                 violations.append({"env": k, "value": v, "severity": "HARD_BLOCK", "reason": reason})
                 continue
-        num_err = _check_numeric_guard(k, v, allow_large_dp_search)
+        num_err = _check_numeric_guard(k, v, allow_large_dp_search, allow_tight_retry_2=allow_tight_retry_2)
         if num_err:
             violations.append({"env": k, "value": v, "severity": "HARD_BLOCK", "reason": num_err})
             continue
@@ -673,6 +754,56 @@ def validate_explicit_env(
     return violations, clean
 
 
+def merge_e0_champion_with_e1_overlay(
+    e0_champion_env: Optional[Mapping[str, Any]],
+    e1_overlay_env: Optional[Mapping[str, Any]],
+    *,
+    core_num: int = 1,
+    signals: Optional[Mapping[str, Any]] = None,
+    allow_tight_retry_2: bool = True,
+) -> Tuple[Dict[str, str], Dict[str, Any]]:
+    """Enforce strict E0 -> E1 env inheritance so Stage-4 E1 never silently drops winning E0 flags.
+
+    Returns `(clean_e1_env, audit)` where `audit` explicitly lists `dropped_from_e0`,
+    `added_or_overridden`, `mutex_notes`, `violations`, and `mix_softmax_blocked`.
+    """
+    base_e0 = {str(k).strip(): str(v).strip() for k, v in (e0_champion_env or {}).items() if str(k).strip()}
+    overlay = {str(k).strip(): str(v).strip() for k, v in (e1_overlay_env or {}).items() if str(k).strip()}
+
+    mix_unsafe, mix_reason = is_si16_long_q_mix_softmax_unsafe(signals)
+    stripped_mix_keys: List[str] = []
+    if mix_unsafe:
+        for mk in list(overlay.keys()):
+            if mk.startswith("MIX_SOFTMAX_") or mk.startswith("HBDK_MIX_SOFTMAX_"):
+                overlay.pop(mk, None)
+                stripped_mix_keys.append(mk)
+
+    # Preserve E0 champion keys by keeping soft mutexes in advisory mode (`enforce_soft_mutexes=False`)
+    merged_raw, mutex_notes = resolve_pairwise_env_mutexes(
+        {**base_e0, **overlay},
+        core_num=core_num,
+        enforce_soft_mutexes=False,
+    )
+    violations, clean_e1 = validate_explicit_env(
+        merged_raw,
+        tier="E1",
+        allow_tight_retry_2=allow_tight_retry_2,
+    )
+    dropped_from_e0 = sorted(k for k in base_e0 if k not in clean_e1)
+    added_or_overridden = sorted(k for k in clean_e1 if base_e0.get(k) != clean_e1.get(k))
+    audit = {
+        "inherited_e0_count": len(base_e0) - len(dropped_from_e0),
+        "dropped_from_e0": dropped_from_e0,
+        "added_or_overridden": added_or_overridden,
+        "mutex_notes": mutex_notes,
+        "violations": violations,
+        "mix_softmax_blocked": bool(mix_unsafe and stripped_mix_keys),
+        "mix_softmax_block_reason": mix_reason if stripped_mix_keys else "",
+        "stripped_mix_keys": sorted(stripped_mix_keys),
+    }
+    return clean_e1, audit
+
+
 def build_compiler_preset_envs(
     signals: Optional[Mapping[str, Any]] = None,
     preset_mode: str = "auto",
@@ -681,7 +812,7 @@ def build_compiler_preset_envs(
     probe_result: Optional[Mapping[str, Any]] = None,
     chip: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Build validated B1 / B1+B2 / B1+B2+B3 / Large-LG / MultiCore / E1 preset bundles."""
+    """Build validated B1 / B1.5 / B1+B2 / B1+B2+B3 / Large-LG / MultiCore / E1 preset bundles."""
     sig = dict(signals or {})
     is_j6m = _is_j6m_chip(chip or sig.get("chip"))
     if is_j6m:
@@ -697,17 +828,27 @@ def build_compiler_preset_envs(
     large_lg_raw = build_large_lg_fusion_envs(sig)
     mc_raw = {} if is_j6m else (dict(B2_MULTICORE_SYNC_FA) if core_num > 1 else {})
 
+    # AKO v4.5: enable B1.5 L1M+VPU core on non-J6M models with I16F/MLP/large-graph/VPU exposure
+    op_count = int(sig.get("op_count") or 0)
+    i16f_ffn_count = int(sig.get("i16f_ffn_count") or 0)
+    vpu_exposed = float(sig.get("vpu_exposed_us") or 0.0)
+    enable_b15 = (not is_j6m) and (i16f_ffn_count > 0 or op_count >= 2500 or vpu_exposed >= 200.0)
+    b15_raw = dict(B1_5_L1M_VPU_CORE) if enable_b15 else {}
+
     _, b1_raw = validate_explicit_env(b1_base, tier=tier)
     b1_b2_raw, mutex_b2 = resolve_pairwise_env_mutexes({**b1_base, **B2_GRAPH_CLEANUP}, core_num=core_num)
     _, b1_b2_val = validate_explicit_env(b1_b2_raw, tier=tier)
 
     full_raw, mutex_b3 = resolve_pairwise_env_mutexes(
-        {**b1_base, **B2_GRAPH_CLEANUP, **b3_env, **mc_raw},
+        {**b1_base, **b15_raw, **B2_GRAPH_CLEANUP, **b3_env, **mc_raw},
         core_num=core_num,
     )
     _, b1_b2_b3_val = validate_explicit_env(full_raw, tier=tier)
 
-    lg_merged, _ = resolve_pairwise_env_mutexes({**b1_b2_b3_val, **large_lg_raw}, core_num=core_num)
+    lg_merged, _ = resolve_pairwise_env_mutexes(
+        {**b1_b2_b3_val, **B1_5_L1M_VPU_CORE, **large_lg_raw},
+        core_num=core_num,
+    )
     _, large_lg_val = validate_explicit_env(lg_merged, tier=tier)
 
     e1_safe_merged, _ = resolve_pairwise_env_mutexes(
@@ -716,8 +857,11 @@ def build_compiler_preset_envs(
         enforce_soft_mutexes=True,
     )
     _, e1_safe_val = validate_explicit_env(e1_safe_merged, tier=tier)
+
+    mix_unsafe, mix_reason = is_si16_long_q_mix_softmax_unsafe(sig)
+    e1_max_overlay = B_E1_SAFE_SDPA if mix_unsafe else B_E1_MIX_SOFTMAX_SDPA
     e1_max_merged, _ = resolve_pairwise_env_mutexes(
-        {**b1_b2_b3_val, **B_E1_MIX_SOFTMAX_SDPA},
+        {**b1_b2_b3_val, **e1_max_overlay},
         core_num=core_num,
         enforce_soft_mutexes=True,
     )
@@ -732,6 +876,7 @@ def build_compiler_preset_envs(
         e1_max_val = filter_env_for_chip(e1_max_val, chip or "j6m")
 
     b1, _ = filter_env_for_toolchain(b1_raw, probe_result)
+    b1_5_l1m_vpu, _ = filter_env_for_toolchain(dict(B1_5_L1M_VPU_CORE) if not is_j6m else {}, probe_result)
     b1_b2, _ = filter_env_for_toolchain(b1_b2_val, probe_result)
     b1_b2_b3, _ = filter_env_for_toolchain(b1_b2_b3_val, probe_result)
     large_lg_bundle, _ = filter_env_for_toolchain(large_lg_val, probe_result)
@@ -754,11 +899,14 @@ def build_compiler_preset_envs(
     return {
         "mode": mode,
         "b1": b1,
+        "b1_5_l1m_vpu": b1_5_l1m_vpu,
         "b1_b2": b1_b2,
         "b1_b2_b3": b1_b2_b3,
         "large_lg": large_lg_bundle,
         "e1_safe": e1_safe,
         "e1_max_speed": e1_max,
+        "mix_softmax_guard_blocked": bool(mix_unsafe),
+        "mix_softmax_guard_reason": mix_reason,
         "selected_full": selected_full,
         "dropped_by_toolchain": dropped,
         "mutex_resolutions": mutex_b2 + mutex_b3,
@@ -775,6 +923,7 @@ def scrub_and_apply_explicit_env(
     tier: str = "E0",
     strict: bool = False,
     allow_large_dp_search: bool = False,
+    allow_tight_retry_2: bool = False,
 ) -> Tuple[Dict[str, str], List[str], List[Dict[str, str]]]:
     """Scrub all prefixed + bare compiler knobs from `base_env` and inject validated `explicit_env`."""
     child_env: Dict[str, str] = {}
@@ -789,6 +938,7 @@ def scrub_and_apply_explicit_env(
         explicit_env or {},
         tier=tier,
         allow_large_dp_search=allow_large_dp_search,
+        allow_tight_retry_2=allow_tight_retry_2,
     )
     if strict and violations:
         desc = "; ".join(f"{v['env']}={v['value']} ({v['reason']})" for v in violations)

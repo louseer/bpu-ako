@@ -39,6 +39,7 @@ for _p in (SCRIPT_DIR, POST_FOLD_DIR):
         sys.path.insert(0, _p)
 
 import check_gates as cg  # noqa: E402
+import compiler_presets as _cp  # noqa: E402
 import kb_config as _kb_config  # noqa: E402
 import pfir_ir_utils as pfir_u  # noqa: E402
 import toolchain_probe as tp  # noqa: E402
@@ -658,6 +659,7 @@ def _render_standalone_sh(
 #   HBDK_PYTHONPATH=<path>       Override PYTHONPATH entry for non-wheel hbdk4 installs
 #   ALLOW_TOOLCHAIN_DRIFT=1      Allow reproducing with a different hbdk4 version/digest
 #   ALLOW_TOPOLOGY_DRIFT=1       Override Gate G3.5 fail-fast if MODEL_BC topology/quant schema drifted
+#   ALLOW_FORBIDDEN_ENV=1        Audit-only override to retain hard-forbidden envs from legacy recipes
 #   MODEL_BC=<path>              Override pre-convert QAT .bc (forces full rule chain + Gate G3.5 check)
 #   REF_HBM=<path|none>          Override reference deploy .hbm ('none' disables IO alignment)
 #   REPRO_MODE=full|snapshot     Default 'full'; 'snapshot' uses bundled converted_snapshot.bc
@@ -674,6 +676,7 @@ USER_HBDK_PYTHON="${{HBDK_PYTHON:-}}"
 USER_HBDK_PYTHONPATH="${{HBDK_PYTHONPATH:-}}"
 USER_ALLOW_DRIFT="${{ALLOW_TOOLCHAIN_DRIFT:-0}}"
 USER_ALLOW_TOPOLOGY_DRIFT="${{ALLOW_TOPOLOGY_DRIFT:-0}}"
+USER_ALLOW_FORBIDDEN_ENV="${{ALLOW_FORBIDDEN_ENV:-0}}"
 USER_MODEL_BC="${{MODEL_BC:-}}"
 USER_REF_HBM="${{REF_HBM:-}}"
 USER_REPRO_MODE="${{REPRO_MODE:-full}}"
@@ -799,9 +802,37 @@ fi
 if [ "$USER_ALLOW_TOPOLOGY_DRIFT" = "1" ]; then
   CMD+=( "--allow-topology-drift" )
 fi
+if [ "$USER_ALLOW_FORBIDDEN_ENV" = "1" ]; then
+  CMD+=( "--allow-forbidden-env" )
+fi
+
+# Large-LG C++ stack safety guard (v4.5: prevents ExitCode 139 SIGSEGV on deep LayerGroups)
+ulimit -s 65536 2>/dev/null || true
+export OMP_STACKSIZE="${{OMP_STACKSIZE:-64M}}"
 
 exec "${{CMD[@]}}"
 """
+
+
+def _assert_no_hard_forbidden_envs(
+    explicit_env: Any,
+    *,
+    tier: str,
+    model_id: str,
+    allow_forbidden_env: bool = False,
+) -> None:
+    """Fail-closed admission guard preventing hard-forbidden envs (e.g. OOO_LOAD=1) from entering KB."""
+    if allow_forbidden_env or not isinstance(explicit_env, dict) or not explicit_env:
+        return
+    eff_tier = "E1" if str(tier).lower() == "e1" else "E0"
+    viols, _ = _cp.validate_explicit_env(explicit_env, tier=eff_tier, allow_tight_retry_2=True)
+    hard_viols = [v for v in viols if v.get("severity") == "HARD_BLOCK"]
+    if hard_viols:
+        desc = "; ".join(f"{v['env']}={v['value']} ({v['reason']})" for v in hard_viols)
+        raise ValueError(
+            f"[KB ADMISSION BLOCK] Recipe {model_id}__{tier} contains hard-forbidden compiler env(s): {desc}. "
+            f"Remove them before sealing, or pass --allow-forbidden-env ONLY for legacy audit migration."
+        )
 
 
 def export_one_tier(
@@ -815,6 +846,7 @@ def export_one_tier(
     bundle_ref_hbm: bool = False,
     bundle_converted_bc: bool = False,
     oe_source_uri: Optional[str] = None,
+    allow_forbidden_env: bool = False,
 ) -> Dict[str, Any]:
     """Export one `(workspace, tier)` into `<out_dir>/<model>__<tier>.{yaml,sh}` + `assets/`."""
     ws_abs = os.path.abspath(ws)
@@ -856,6 +888,12 @@ def export_one_tier(
     compile_opts = json.loads(sol_files.get("solution/compile_opts.json") or "{}")
     if "prebuilt_hbm" in compile_opts:
         compile_opts = {k: v for k, v in compile_opts.items() if k != "prebuilt_hbm"}
+    _assert_no_hard_forbidden_envs(
+        compile_opts.get("explicit_env"),
+        tier=tier_l,
+        model_id=model_id,
+        allow_forbidden_env=allow_forbidden_env,
+    )
     with open(os.path.join(asset_abs_dir, "compile_opts.json"), "w", encoding="utf-8") as fh:
         json.dump(compile_opts, fh, indent=2, ensure_ascii=False)
 
@@ -1429,6 +1467,7 @@ def export_recipes(
     merge: bool = False,
     sync_global_kb: bool = True,
     global_kb_dir: Optional[str] = None,
+    allow_forbidden_env: bool = False,
 ) -> Dict[str, Any]:
     """Export one or more AKO workspaces (E0 trunk + optional E1 branch/worktree) and write `index.json`.
 
@@ -1463,6 +1502,7 @@ def export_recipes(
                     bundle_ref_hbm=bundle_ref_hbm,
                     bundle_converted_bc=bundle_converted_bc,
                     oe_source_uri=oe_source_uri,
+                    allow_forbidden_env=allow_forbidden_env,
                 )
             )
 
@@ -1483,6 +1523,7 @@ def export_recipes(
                             bundle_ref_hbm=bundle_ref_hbm,
                             bundle_converted_bc=bundle_converted_bc,
                             oe_source_uri=oe_source_uri,
+                            allow_forbidden_env=allow_forbidden_env,
                         )
                     )
                 except RuntimeError:
@@ -1525,6 +1566,7 @@ def export_recipes(
                             bundle_ref_hbm=bundle_ref_hbm,
                             bundle_converted_bc=bundle_converted_bc,
                             oe_source_uri=oe_source_uri,
+                            allow_forbidden_env=allow_forbidden_env,
                         )
                     )
                 except RuntimeError:
@@ -1615,6 +1657,7 @@ def register_recipe_from_manifest(
     merge: bool = True,
     sync_global_kb: bool = True,
     global_kb_dir: Optional[str] = None,
+    allow_forbidden_env: bool = False,
 ) -> Dict[str, Any]:
     """Register one or more board-verified E0/E1 winners from a structured manifest JSON
     into a standard Gate G1–G5 + G3.5 KB package (`<model>__<tier>.{yaml,sh}`, `assets/`, `index.json`).
@@ -1681,6 +1724,12 @@ def register_recipe_from_manifest(
             merged_env = dict(compile_opts.get("explicit_env") or {})
             merged_env.update({str(k): str(v) for k, v in m["explicit_env"].items()})
             compile_opts["explicit_env"] = merged_env
+        _assert_no_hard_forbidden_envs(
+            compile_opts.get("explicit_env"),
+            tier=tier_l,
+            model_id=model_id,
+            allow_forbidden_env=allow_forbidden_env,
+        )
 
         equiv_spec = _load_dict_or_file(m.get("equiv_spec") or m.get("equiv_spec_file"), ws_abs)
         hpc_recipe = _load_dict_or_file(m.get("hpc_recipe") or m.get("hpc_recipe_file"), ws_abs)
@@ -2057,6 +2106,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Do not automatically merge newly exported ACCEPTED non-mock recipes into the shared global KB",
     )
+    ap.add_argument(
+        "--allow-forbidden-env",
+        action="store_true",
+        default=False,
+        help="Audit/migration only: allow exporting/registering legacy recipes containing HARD_FORBIDDEN_ENVS",
+    )
     return ap
 
 
@@ -2077,6 +2132,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             bundle_ref_hbm=args.bundle_ref_hbm,
             merge=eff_merge,
             sync_global_kb=not bool(args.no_global_kb),
+            allow_forbidden_env=bool(args.allow_forbidden_env),
         )
     else:
         ws_list: List[str] = []
@@ -2100,6 +2156,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             oe_source_uri=args.oe_source_uri,
             merge=eff_merge,
             sync_global_kb=not bool(args.no_global_kb),
+            allow_forbidden_env=bool(args.allow_forbidden_env),
         )
     print(
         f"Exported {idx['total_recipes']} recipe(s) {idx['tiers_summary']} -> "

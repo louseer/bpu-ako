@@ -701,7 +701,7 @@ def identify_opportunities(
             "evidence": ", ".join(f"{k}={v}" for k, v in ev.items() if v) or "prof_summary.json",
             "hypothesis": (
                 f"High off-chip DDR traffic / activation spill while on-chip {l1m_cap_mb:g} MiB L1M is under-utilized; "
-                "eliminate repeated reads via E-CSE/E-FUSE, apply B1/B2/B3 coalesce + OOO-load, and gate HpcContext on spill."
+                "eliminate repeated reads via E-CSE/E-FUSE, apply B1/B1.5/B2/B3 coalesce (OOO-load forbidden), and gate HpcContext on spill."
             ),
             "candidate_layers": layers,
             "estimated_gain_us": est_gain_us,

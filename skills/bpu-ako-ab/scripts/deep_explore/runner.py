@@ -540,7 +540,13 @@ class DeepExploreRunner:
             ),
         ]
         self._evaluate_wave(s1a_specs)
-        self.store.set_state("stage1a_locked_champion", self._champion_row()["trial_id"])
+        s1a_champ_id = str(self._champion_row()["trial_id"])
+        self.store.set_state("stage1a_locked_champion", s1a_champ_id)
+        # AKO v4.5: retain Top-2 Pareto BC beam (BASE + best passing equiv BC) for downstream Stage-4 crossover
+        beam_ids = [s1a_champ_id]
+        if "BASE" not in beam_ids:
+            beam_ids.append("BASE")
+        self.store.set_state("stage1a_bc_beam", json.dumps(beam_ids[:2]))
 
     def _run_stage1b_preset_grid(self) -> None:
         champ = self._champion_row()
@@ -874,27 +880,75 @@ class DeepExploreRunner:
             return
         pre_id = str(self.store.get_state("stage3_pre_convert_champion", "") or "")
         champ = (self.store.get_trial(pre_id) if pre_id else None) or self._champion_row()
-        merged_e1, _ = cp.resolve_pairwise_env_mutexes(
-            {**(champ["compile_opts"].get("explicit_env") or {}), **cp.B_E1_SAFE_SDPA},
+        signals = self._load_workspace_signals()
+        ir_prof = _read_json_if_exists(os.path.join(self.state_dir, "ir_knob_profile.json"))
+        if isinstance(ir_prof, Mapping) and isinstance(ir_prof.get("signals_patch"), Mapping):
+            signals = {**signals, **dict(ir_prof["signals_patch"])}
+
+        # AKO v4.5: strict E0 -> E1 env inheritance invariant (never silently drop winning E0 flags)
+        clean_e1, inherit_audit = cp.merge_e0_champion_with_e1_overlay(
+            champ["compile_opts"].get("explicit_env") or {},
+            cp.B_E1_SAFE_SDPA,
             core_num=self.cfg.core_num,
+            signals=signals,
+            allow_tight_retry_2=True,
         )
-        _, clean_e1 = cp.validate_explicit_env(merged_e1, tier="E1")
-        e1_spec = TrialSpec(
-            trial_id="S4_E1_SAFE_STACK",
-            stage="STAGE_4_E1_OPT",
-            family="e1_sdpa",
-            tier="E1",
-            parent_trial_id=str(champ["trial_id"]),
-            equiv_spec={
-                **copy.deepcopy(champ["equiv_spec"]),
-                "allow_e1_rmsnorm_fusion": True,
-                "enable_token_2d_balance": True,
-            },
-            hpc_recipe=copy.deepcopy(champ["hpc_recipe"]),
-            compile_opts={**copy.deepcopy(champ["compile_opts"]), "explicit_env": clean_e1},
-            description="Stage 4 opt-in E1 safe SDPA + RMSNorm + Token-2D balance (`min_cos >= 0.999`)",
+        print(
+            f"[AKO-E0-E1-INHERIT] inherited={inherit_audit['inherited_e0_count']} "
+            f"dropped_from_e0={inherit_audit['dropped_from_e0']} "
+            f"mix_softmax_blocked={inherit_audit['mix_softmax_blocked']}",
+            flush=True,
         )
-        self._evaluate_wave([e1_spec])
+        stage4_specs: List[TrialSpec] = [
+            TrialSpec(
+                trial_id="S4_E1_SAFE_STACK",
+                stage="STAGE_4_E1_OPT",
+                family="e1_sdpa",
+                tier="E1",
+                parent_trial_id=str(champ["trial_id"]),
+                equiv_spec={
+                    **copy.deepcopy(champ["equiv_spec"]),
+                    "allow_e1_rmsnorm_fusion": True,
+                    "enable_token_2d_balance": True,
+                },
+                hpc_recipe=copy.deepcopy(champ["hpc_recipe"]),
+                compile_opts={**copy.deepcopy(champ["compile_opts"]), "explicit_env": clean_e1},
+                description="Stage 4 opt-in E1 safe SDPA + E0 inherited flags + RMSNorm + Token-2D (`min_cos >= 0.999`)",
+            )
+        ]
+
+        # AKO v4.5: auto-append IR-synthesized discrete Split-K arms if `ir_knob_profile.json` exists
+        split_k_vals = (
+            ((ir_prof.get("split_k_plan") or {}).get("recommended_values") or [])
+            if isinstance(ir_prof, Mapping)
+            else []
+        )
+        for sk_val in list(split_k_vals)[:2]:
+            sk_env, _ = cp.merge_e0_champion_with_e1_overlay(
+                clean_e1,
+                {"HBDK_I16F_FFN_SPLIT_K_SIZE": str(int(sk_val))},
+                core_num=self.cfg.core_num,
+                signals=signals,
+                allow_tight_retry_2=True,
+            )
+            stage4_specs.append(
+                TrialSpec(
+                    trial_id=f"S4_E1_SPLITK_{int(sk_val)}",
+                    stage="STAGE_4_E1_OPT",
+                    family="e1_splitk",
+                    tier="E1",
+                    parent_trial_id=str(champ["trial_id"]),
+                    equiv_spec={
+                        **copy.deepcopy(champ["equiv_spec"]),
+                        "allow_e1_rmsnorm_fusion": True,
+                        "enable_token_2d_balance": True,
+                    },
+                    hpc_recipe=copy.deepcopy(champ["hpc_recipe"]),
+                    compile_opts={**copy.deepcopy(champ["compile_opts"]), "explicit_env": sk_env},
+                    description=f"Stage 4 IR-synthesized E1 Split-K={int(sk_val)} (FP24 <=3-chunk budget)",
+                )
+            )
+        self._evaluate_wave(stage4_specs)
 
     def run(self) -> Dict[str, Any]:
         try:

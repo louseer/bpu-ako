@@ -79,6 +79,43 @@ GAP_TEMPLATES: Dict[str, Dict[str, Any]] = {
             "默认通过显式环境变量门控（Opt-In）启用，并保持 `E0 0-Byte Bit-Exact` 硬件输出逐字节一致。",
         ],
     },
+    "gap-i16f-ffn-per-op-splitk-l1m-guard": {
+        "slug": "i16f-ffn-per-op-splitk-l1m-guard",
+        "title": "I16F FFN Per-Op L1M-Spill & Max-FP24-Chunk Guarded Split-K (`Track B2-3`)",
+        "cpp_anchors": [
+            "hbdk/lib/Dialect/B30Fusion/Transforms/Patterns/Opt/I16FFfnSplitKPatterns.cpp:220-260",
+            "hbdk/lib/Dialect/B30/IR/Target/ConvConfig.cpp:170-188",
+        ],
+        "design_constraints": [
+            "`I16FFfnSplitKPatterns.cpp:226` 当前仅按全局标量 `HBDK_I16F_FFN_SPLIT_K_SIZE` 判断 `hiddenSize <= splitK`，无法区分 L1M 溢出 FFN（如 ATE `2035x2048 = 8.34 MB > 8 MiB`）与 L1M 内 FFN（如 DiT `240x4096 = 1.97 MB`），导致拆分 ATE 到 `2x1024` 时顺带把 DiT 拆成 `4x1024` 并触发 B30P `FP24 sumin` E1 漂移（`0.99786`）。",
+            "新增按算子门控：`HBDK_I16F_FFN_SPLIT_K_MAX_CHUNKS`（如 `3`）或 `HBDK_I16F_FFN_SPLIT_K_MIN_INTERMEDIATE_BYTES`（如 `4194304`），使溢出 FFN 拆 `2x1024`（拿满 `-1.1 ms`）而大 K 小 M FFN 保持 `<=2-3` 段（守住 `min_cos >= 0.9993`）。",
+            "保持默认关闭（Opt-In），严禁触碰 L2M 配额或多核切分。",
+        ],
+    },
+    "gap-vpu-warp2d-si16-fast-blockc": {
+        "slug": "warp2d-si16-fast-blockc-gen",
+        "title": "B30Vpu Warp2dSI16Fast Generalization Beyond C=4 (`blockC`, E0 Bit-Exact)",
+        "cpp_anchors": [
+            "hbdk/lib/Dialect/B30Vpu/IR/B30VpuPerf.cpp:1875-1925",
+            "hbdk/include/hbdk/Support/EnvVarSetup.h:315-399",
+        ],
+        "design_constraints": [
+            "当前 `HBDK_VPU_WARP2D_SI16_FAST=1` 仅命中 `C=4` 通道，遗漏 PV DT / BEV 模型中大量 `C=16/32/64` SI16 warp（`~1.28 ms` 暴露 VPU 热点）。",
+            "将快路径按 `blockC` 泛化到 `C > 4`，严格保持 `E0 0-Byte Bit-Exact` 逐字节硬件等价，不改变基线 L2M 或核数契约。",
+        ],
+    },
+    "gap-codegen-cache-op-scoped-env-key": {
+        "slug": "codegen-cache-op-scoped-env-key",
+        "title": "CodegenCache Operator-Scoped Env Var Hashing for 70-90% Env-Sweep Reuse",
+        "cpp_anchors": [
+            "hbdk/lib/Transforms/CodegenPass/CodegenCache.cpp:89-112",
+            "hbdk/lib/Support/EnvVarSetup.cpp:497-505",
+        ],
+        "design_constraints": [
+            "`CodegenCache.cpp:96` 当前无条件将全局 `EnvVarSetup::getEnvVarList()` 写入每个 LayerGroup 的 Blake3 key，导致只修改算子局部环境变量（如 `HBDK_I16F_FFN_SPLIT_K_SIZE`、`HBDK_VPU_WARP2D_SI16_FAST`、`HBDK_SDPA_*`）时全图 100% LG 缓存失效。",
+            "引入显式 `EnvVarScope`（`Global` vs `I16FFfn` / `Warp2d` / `Sdpa` / `Softmax`），仅当 `func::FuncOp` 内包含匹配算子时才将该局部 env 写入 `getBinaryForLayerGroup` 哈希；对未声明 scope 的 env 严格 Fail-Closed 归为 `Global` 确保零错误复用。",
+        ],
+    },
 }
 
 
