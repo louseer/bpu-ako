@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AKO v4.0 Substrate Adapter to `hbdk_agent_optimizer` (`agentic HBDK` >= 0.3.1).
+"""AKO v4.5 Substrate Adapter to `hbdk_agent_optimizer` (`agentic HBDK` >= 0.3.1).
 
 Provides typed Python interfaces over `hbdk_agent_optimizer` under strict AKO invariants:
   - Multi-core schemes are OUT OF SCOPE (core topology is locked to baseline).

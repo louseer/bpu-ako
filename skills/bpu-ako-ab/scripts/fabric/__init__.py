@@ -1,4 +1,4 @@
-"""AKO v4.0 Unified Resource Fabric (`CompileFabric`, `BoardFabric`, `DualModeStateStore`)."""
+"""AKO v4.5 Unified Resource Fabric (`CompileFabric`, `BoardFabric`, `DualModeStateStore`)."""
 from __future__ import annotations
 
 import os

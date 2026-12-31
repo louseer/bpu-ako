@@ -1,4 +1,4 @@
-"""AKO v4.0 Substrate Layer — Typed bridges to `hbdk_agent_optimizer` (`agentic HBDK` >= 0.3.1).
+"""AKO v4.5 Substrate Layer — Typed bridges to `hbdk_agent_optimizer` (`agentic HBDK` >= 0.3.1).
 
 Scope invariants:
   - Single-contract core lock: Multi-core partitioning (`A4` / `DEV_SPLITINFO_PATH` / SoC core

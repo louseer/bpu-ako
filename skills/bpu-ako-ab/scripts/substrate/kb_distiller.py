@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AKO v4.0 Automated Negative/Failure/Ablation Distiller (`kb_distiller.py`).
+"""AKO v4.5 Automated Negative/Failure/Ablation Distiller (`kb_distiller.py`).
 
 Bridges `deep-explore` / Campaign trial records into `hbdk-kb` (`StagingKnowledgePool`)-compatible
 Layer-2 YAML cards (`negative_patterns` & `repair_rules`) WITH machine-executable `guard_rule`

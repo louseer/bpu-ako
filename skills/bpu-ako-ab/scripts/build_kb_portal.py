@@ -364,11 +364,11 @@ _L2M_SEARCH_CARD_MARKERS = (
 
 
 def _classify_v4_card_scope(card: Dict[str, Any]) -> str:
-    """Classify whether a card belongs to AKO v4.0 active single-core/locked-L2M scope.
+    """Classify whether a card belongs to AKO v4.5 active single-core/locked-L2M scope.
 
     Negative guardrail cards (`negative_patterns`) remain `active` because they prevent bad moves;
     candidate/gap/repair cards proposing multi-core splitting or L2M budget search are tagged so
-    engineers see at a glance that AKO v4.0 locks baseline core count & L2M contract.
+    engineers see at a glance that AKO v4.5 locks baseline core count & L2M contract.
     """
     kind = str(card.get("kind") or "candidate_cards")
     if kind == "negative_patterns":
@@ -755,7 +755,7 @@ def collect_portal_data(
     oe_base = _infer_oe_uri_base(kb_abs, oe_uri_base)
     meta = {
         "schema_version": PORTAL_SCHEMA_VERSION,
-        "ako_version": "4.0",
+        "ako_version": "4.5",
         "scope_policy": {
             "multicore_schemes": "excluded (single/baseline core count locked)",
             "l2m_compile_params": "locked_to_baseline_contract (removed from search space)",

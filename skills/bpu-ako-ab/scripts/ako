@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AKO v4.0 Unified CLI Entrypoint (`ako`)."""
+"""AKO v4.5 Unified CLI Entrypoint (`ako`)."""
 from __future__ import annotations
 
 import os

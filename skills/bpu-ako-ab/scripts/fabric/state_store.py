@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AKO v4.0 Dual-Mode Concurrent State Store (`state_store.py`).
+"""AKO v4.5 Dual-Mode Concurrent State Store (`state_store.py`).
 
 Supports both:
   1. `sqlite_wal` mode when Python `_sqlite3` C-extension is available (`rtx5090`, container, Mac);

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AKO v4.0 Unified Board Fabric (`board_fabric.py`).
+"""AKO v4.5 Unified Board Fabric (`board_fabric.py`).
 
 Solves the 3-way board lock fragmentation & mid-campaign board-failure drift discovered in audit:
   1. Single authoritative board-side lease `/tmp/.bpu_board_unified.lease` + host fair queue

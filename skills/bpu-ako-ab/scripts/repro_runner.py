@@ -507,7 +507,7 @@ def _run_frozen_hbdk_opt_repro(
     work_dir: str,
     dry_run: bool,
 ) -> List[List[str]]:
-    """AKO v4.0 (`ako-recipe-v2`) dual-engine replay for `hbdk-opt -> hbdk-lld` frozen pipelines."""
+    """AKO v4.5 (`ako-recipe-v2`) dual-engine replay for `hbdk-opt -> hbdk-lld` frozen pipelines."""
     pipeline = recipe_doc.get("pipeline") or {}
     frozen = pipeline.get("frozen_hbdk_opt") or {}
     contract = recipe_doc.get("contract") or {}

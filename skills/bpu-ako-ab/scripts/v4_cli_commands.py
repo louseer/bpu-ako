@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AKO v4.0 Unified Top-Level User Interface (`v4_cli_commands.py`).
+"""AKO v4.5 Unified Top-Level User Interface (`v4_cli_commands.py`).
 
 Exposes 7 cohesive, task-oriented verbs backed by `substrate/` (`agentic HBDK` >= 0.3.1) and `fabric/`:
   1. `onboard`     — Static IO / NV12 / Output-FQ / Baseline-L2M contract audit + KB 4-tier routing
@@ -238,7 +238,7 @@ def cmd_v4_explore(args: argparse.Namespace) -> None:
     _bder.generate_deep_explore_html(
         db_path=summary["db_path"],
         out_html=out_html,
-        title=f"{os.path.basename(os.path.abspath(args.workspace))} · AKO v4.0 Explore",
+        title=f"{os.path.basename(os.path.abspath(args.workspace))} · AKO v4.5 Explore",
         oe_bucket_dir=args.oe_bucket_dir,
     )
     _write_or_print(summary, args.out_json)
@@ -556,8 +556,8 @@ def register_v4_subcommands(
     *,
     legacy_export_fn: Callable[[argparse.Namespace], None],
 ) -> None:
-    """Mount AKO v4.0 unified verbs onto `ako_unified_driver.py`'s `ArgumentParser`."""
-    p_onb = sub.add_parser("onboard", help="AKO v4.0: Audit IO/NV12/Locked-L2M contract, route KB & select board")
+    """Mount AKO v4.5 unified verbs onto `ako_unified_driver.py`'s `ArgumentParser`."""
+    p_onb = sub.add_parser("onboard", help="AKO v4.5: Audit IO/NV12/Locked-L2M contract, route KB & select board")
     p_onb.add_argument("--bc", default=None, help="Pre-convert QAT .bc path")
     p_onb.add_argument("--ref-hbm", default=None, help="Reference .hbm path")
     p_onb.add_argument("--bc-meta-json", default=None, help="Optional pre-extracted BC IO metadata JSON")
@@ -571,7 +571,7 @@ def register_v4_subcommands(
     p_onb.add_argument("--out-json", default=None)
     p_onb.set_defaults(func=cmd_v4_onboard)
 
-    p_diag = sub.add_parser("diagnose", help="AKO v4.0: Unified 3-ledger + HPM bubbles + CAPI capabilities + L2 advice")
+    p_diag = sub.add_parser("diagnose", help="AKO v4.5: Unified 3-ledger + HPM bubbles + CAPI capabilities + L2 advice")
     p_diag.add_argument("--perf-json", default=None)
     p_diag.add_argument("--hpm-json", default=None)
     p_diag.add_argument("--compiler-root", default=None)
@@ -584,7 +584,7 @@ def register_v4_subcommands(
     p_diag.add_argument("--out-json", default=None)
     p_diag.set_defaults(func=cmd_v4_diagnose)
 
-    p_exp = sub.add_parser("explore", help="AKO v4.0: Autonomous exploration (baseline core & L2M strictly locked)")
+    p_exp = sub.add_parser("explore", help="AKO v4.5: Autonomous exploration (baseline core & L2M strictly locked)")
     p_exp.add_argument("--workspace", default=".")
     p_exp.add_argument("--compile-fabric", choices=("local", "aidi", "lsf"), default="local")
     p_exp.add_argument("--budget-hours", type=float, default=2.0)
@@ -602,7 +602,7 @@ def register_v4_subcommands(
     p_exp.add_argument("--out-json", default=None)
     p_exp.set_defaults(func=cmd_v4_explore)
 
-    p_rpl = sub.add_parser("replay", help="AKO v4.0: Zero-agent replay (`python_hbdk4` & `frozen_hbdk_opt` dual engines)")
+    p_rpl = sub.add_parser("replay", help="AKO v4.5: Zero-agent replay (`python_hbdk4` & `frozen_hbdk_opt` dual engines)")
     p_rpl.add_argument("--recipe", required=True, help="Path to recipe_resolved.json, .yaml, .sh, or <model>__<tier>")
     p_rpl.add_argument("--recipes-root", default=None)
     p_rpl.add_argument("--out-hbm", default=None)
@@ -618,7 +618,7 @@ def register_v4_subcommands(
     p_rpl.add_argument("--dry-run", action="store_true", default=False)
     p_rpl.set_defaults(func=cmd_v4_replay)
 
-    p_con = sub.add_parser("consolidate", help="AKO v4.0: Distill negative/LOO L2 cards & export accepted winner to KB")
+    p_con = sub.add_parser("consolidate", help="AKO v4.5: Distill negative/LOO L2 cards & export accepted winner to KB")
     p_con.add_argument("--workspace", default=".")
     p_con.add_argument("--e1-workspace", default=None)
     p_con.add_argument("--kb", default=None)
@@ -629,14 +629,14 @@ def register_v4_subcommands(
     p_con.add_argument("--out-json", default=None)
     p_con.set_defaults(func=lambda a: cmd_v4_consolidate(a, legacy_export_fn))
 
-    p_kb = sub.add_parser("kb", help="AKO v4.0: Unified KB lifecycle (`status` | `sanitize` | `sync` | `refresh-runtime`)")
+    p_kb = sub.add_parser("kb", help="AKO v4.5: Unified KB lifecycle (`status` | `sanitize` | `sync` | `refresh-runtime`)")
     p_kb.add_argument("action", choices=("status", "sanitize", "sync", "refresh-runtime"))
     p_kb.add_argument("--kb", default=None)
     p_kb.add_argument("--direction", choices=("pull", "push"), default="pull")
     p_kb.add_argument("--out-json", default=None)
     p_kb.set_defaults(func=cmd_v4_kb)
 
-    p_gtb = sub.add_parser("gap-trackb", help="AKO v4.0: Verify C++ anchors, extract minimal `lit` & wheel regression plan")
+    p_gtb = sub.add_parser("gap-trackb", help="AKO v4.5: Verify C++ anchors, extract minimal `lit` & wheel regression plan")
     p_gtb.add_argument("--gap-id", default="gap-seed-i16f-hilo-weight-reuse")
     p_gtb.add_argument("--target-pass", default="hbdk-fold-ddr-compose-subview")
     p_gtb.add_argument("--chip", default=None)

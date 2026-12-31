@@ -812,7 +812,7 @@ PORTAL_BODY = r"""
 <div class="app-shell">
   <aside class="sidebar">
     <div class="brand">
-      <div class="brand-title"><span class="brand-dot"></span>AKO v4.0 KB Portal</div>
+      <div class="brand-title"><span class="brand-dot"></span>AKO v4.5 KB Portal</div>
       <div class="brand-sub">单核定额 · L2M 契约硬锁 · agentic HBDK</div>
     </div>
     <nav class="nav-list" id="navList">
@@ -1005,8 +1005,8 @@ PORTAL_BODY = r"""
           <select id="cfTier"><option value="">全部数值分级</option><option value="bit_exact">bit_exact (E0)</option><option value="near_exact">near_exact (E1)</option><option value="unspecified">unspecified</option></select>
           <select id="cfScope">
             <option value="">全部范围 (含历史多核/L2M)</option>
-            <option value="active">v4.0 单核/定额适用</option>
-            <option value="excluded">v4.0 范围外 (多核/L2M锁定拦截)</option>
+            <option value="active">v4.5 单核/定额适用</option>
+            <option value="excluded">v4.5 范围外 (多核/L2M锁定拦截)</option>
           </select>
           <select id="cfReview">
             <option value="">全部审阅标记</option>
@@ -1234,7 +1234,7 @@ PORTAL_BODY = r"""
 
         <div class="panel">
           <div class="panel-head">
-            <h2 class="panel-title">AKO v4.0 统一 CLI 与五端同步命令手册</h2>
+            <h2 class="panel-title">AKO v4.5 统一 CLI 与五端同步命令手册</h2>
           </div>
           <pre class="code-block" id="opsCliBox"></pre>
           <button class="btn btn-sm" onclick="copyText(document.getElementById('opsCliBox').textContent,'已复制运维命令')">复制全部运维命令</button>
@@ -1246,7 +1246,7 @@ PORTAL_BODY = r"""
         <div class="page-head">
           <div>
             <h1>编译器开关可见性表与能力矩阵（agentic HBDK v0.3.1）</h1>
-            <p>内嵌 HBDK4 编译器环境变量可见性表与结构化 CapabilityRegistry；明确标识单核 E0 Bit-Exact / E1 Near-Exact 可搜旋钮，以及 AKO v4.0 硬锁定排除的多核与 L2M 编译参数。</p>
+            <p>内嵌 HBDK4 编译器环境变量可见性表与结构化 CapabilityRegistry；明确标识单核 E0 Bit-Exact / E1 Near-Exact 可搜旋钮，以及 AKO v4.5 硬锁定排除的多核与 L2M 编译参数。</p>
           </div>
         </div>
         <div class="kpi-grid" id="compilerKpiGrid"></div>
@@ -1255,7 +1255,7 @@ PORTAL_BODY = r"""
             <option value="">全部环境变量</option>
             <option value="e0_bit_exact">E0 Bit-Exact 可搜旋钮</option>
             <option value="e1_near_exact">E1 Near-Exact 可搜旋钮</option>
-            <option value="excluded_scope">v4.0 范围外已锁定 (多核 / L2M)</option>
+            <option value="excluded_scope">v4.5 范围外已锁定 (多核 / L2M)</option>
             <option value="quarantined">已隔离禁用 (Quarantined)</option>
             <option value="internal_or_diagnostic">内部 / 诊断开关</option>
           </select>
@@ -1273,7 +1273,7 @@ PORTAL_BODY = r"""
               <thead>
                 <tr>
                   <th>环境变量名</th>
-                  <th>AKO v4.0 角色状态</th>
+                  <th>AKO v4.5 角色状态</th>
                   <th>编译器可见性</th>
                   <th>关联 Capability / Pass</th>
                   <th>数值等级</th>
@@ -1527,7 +1527,7 @@ PORTAL_JS = r"""
     updateManageBadge();
 
     document.getElementById("sidebarFoot").innerHTML = `
-      <div class="meta-kv"><span>AKO 架构</span><span>v4.0 (单核·锁L2M)</span></div>
+      <div class="meta-kv"><span>AKO 架构</span><span>v4.5 (单核·锁L2M)</span></div>
       <div class="meta-kv"><span>Portal 构建</span><span>${esc((m.built_at_utc || "").replace("T", " ").replace("Z", ""))}</span></div>
       <div class="meta-kv"><span>Recipe Index</span><span>${esc(shortSha(m.recipe_index_sha256, 10))}</span></div>
       <div class="meta-kv"><span>Cards Index</span><span>${esc(shortSha(m.cards_index_sha256, 10))}</span></div>
@@ -2017,10 +2017,10 @@ PORTAL_JS = r"""
   function cardScopeBadge(c) {
     const sc = c.v4_scope_status || "active";
     if (sc === "excluded_multicore") {
-      return `<span class="st-badge" title="AKO v4.0 锁定基线核数，不执行多核搜索"><span class="chip-dot st-dot-warn"></span>⊘ v4.0 范围外: 多核锁定</span>`;
+      return `<span class="st-badge" title="AKO v4.5 锁定基线核数，不执行多核搜索"><span class="chip-dot st-dot-warn"></span>⊘ v4.5 范围外: 多核锁定</span>`;
     }
     if (sc === "excluded_l2m_search") {
-      return `<span class="st-badge" title="AKO v4.0 将 L2M 编译参数移出搜索空间并硬锁基线契约"><span class="chip-dot st-dot-warn"></span>⊘ v4.0 范围外: L2M锁定</span>`;
+      return `<span class="st-badge" title="AKO v4.5 将 L2M 编译参数移出搜索空间并硬锁基线契约"><span class="chip-dot st-dot-warn"></span>⊘ v4.5 范围外: L2M锁定</span>`;
     }
     return "";
   }
@@ -2255,7 +2255,7 @@ PORTAL_JS = r"""
     const topPos = relCards.filter(c => c.kind === "candidate_cards").sort((a, b) => (a.origin === "staging_L2" ? -1 : 1)).slice(0, 5);
     const topNeg = relCards.filter(c => c.kind === "negative_patterns").sort((a, b) => (a.origin === "staging_L2" ? -1 : 1)).slice(0, 4);
 
-    const cliCmd = `# 1. AKO v4.0 统一准入审计与 4 层配方路由（自动硬锁基线核数与 L2M 契约）
+    const cliCmd = `# 1. AKO v4.5 统一准入审计与 4 层配方路由（自动硬锁基线核数与 L2M 契约）
 ~/.claude/skills/bpu-ako-ab/scripts/ako onboard \\
   --bc "${bcPath}" --chip ${plat} --march ${march}
 
@@ -2449,7 +2449,7 @@ python3 /horizon-bucket/OE-bucket/users/qiang01.liu/ako_recipes_kb/knowledge_car
 python3 ~/.claude/skills/bpu-ako-ab/scripts/ako_unified_driver.py kb-portal --verify-hviz`;
 
     document.getElementById("opsCliBox").textContent =
-`# 1. AKO v4.0 七大统一 CLI 动作（单核定额 · L2M 编译参数硬锁基线契约）：
+`# 1. AKO v4.5 七大统一 CLI 动作（单核定额 · L2M 编译参数硬锁基线契约）：
 ~/.claude/skills/bpu-ako-ab/scripts/ako onboard     --bc /path/to/model_qat.bc --ref-hbm /path/to/ref.hbm --chip J6P
 ~/.claude/skills/bpu-ako-ab/scripts/ako diagnose    --perf-json ./perf.json --hpm-json ./hpm.json --chip J6P
 ~/.claude/skills/bpu-ako-ab/scripts/ako explore     --workspace ~/ako/exp_ws --compile-fabric aidi
@@ -2716,7 +2716,7 @@ ${esc(warmStart)}</pre>
   function envRoleBadge(role) {
     if (role === "e0_bit_exact") return `<span class="st-badge"><span class="chip-dot st-dot-good"></span>✓ E0 Bit-Exact</span>`;
     if (role === "e1_near_exact") return `<span class="st-badge"><span class="chip-dot" style="background:var(--series-2)"></span>◆ E1 Near-Exact</span>`;
-    if (role === "excluded_scope") return `<span class="st-badge"><span class="chip-dot st-dot-warn"></span>⊘ v4.0 锁定排除 (多核/L2M)</span>`;
+    if (role === "excluded_scope") return `<span class="st-badge"><span class="chip-dot st-dot-warn"></span>⊘ v4.5 锁定排除 (多核/L2M)</span>`;
     if (role === "quarantined") return `<span class="st-badge"><span class="chip-dot st-dot-crit"></span>✕ Quarantined</span>`;
     return `<span class="chip">内部 / 诊断</span>`;
   }
@@ -2730,7 +2730,7 @@ ${esc(warmStart)}</pre>
       { label: "编译器环境变量可见性总表", val: String(sum.env_visibility_total || allEnvs.length), sub: `agentic HBDK v${cc.agentic_hbdk_version || "-"}` },
       { label: "单核 E0 Bit-Exact 候选旋钮", val: String(sum.e0_bit_exact_count || 0), sub: "允许进入 Phase-1 E0 搜索" },
       { label: "单核 E1 Near-Exact 候选旋钮", val: String(sum.e1_near_exact_count || 0), sub: "仅限独立 ako/e1-opt 分支" },
-      { label: "v4.0 范围外硬锁拦截项", val: String(sum.excluded_scope_count || 0), sub: "多核方案与 L2M 编译参数" },
+      { label: "v4.5 范围外硬锁拦截项", val: String(sum.excluded_scope_count || 0), sub: "多核方案与 L2M 编译参数" },
       { label: "CapabilityRegistry 能力项", val: String(sum.capability_entries_count || 0), sub: "结构化编译器 Pass 映射" }
     ].map(k => `<div class="kpi-card"><div class="kpi-label">${esc(k.label)}</div><div class="kpi-val">${esc(k.val)}</div><div class="kpi-sub">${esc(k.sub)}</div></div>`).join("");
 

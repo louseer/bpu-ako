@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AKO v4.0 Unified Compile Fabric (`compile_fabric.py`).
+"""AKO v4.5 Unified Compile Fabric (`compile_fabric.py`).
 
 Unifies 3 execution backends behind a single deterministic contract:
   1. `aidi` (`AidiDualQueueExecutor`): Dual-pool (`elastic` + `project`) 36C (>=75%) / 55C (<=25%)

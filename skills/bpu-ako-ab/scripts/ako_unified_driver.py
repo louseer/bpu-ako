@@ -2117,7 +2117,7 @@ def main() -> None:
 
     p_bref = sub.add_parser(
         "plan-balance-refine",
-        help="AKO v3.4 Wave B: emit 4-point balance refine {85,88,91,92} ONLY if bal=90 beat bal=100 by > 2*noise",
+        help="AKO v4.5 Wave B: emit 4-point balance refine {85,88,91,92} ONLY if bal=90 beat bal=100 by > 2*noise",
     )
     p_bref.add_argument("--workspace", default=".")
     p_bref.add_argument("--bal100-us", type=float, required=True, help="Measured median latency (us) at balance=100")
@@ -2129,7 +2129,7 @@ def main() -> None:
 
     p_adv = sub.add_parser(
         "advise-kb",
-        help="AKO v3.4: Query Layer-2 knowledge_cards for family/bottleneck advice & executable guard rules",
+        help="AKO v4.5: Query Layer-2 knowledge_cards for family/bottleneck advice & executable guard rules",
     )
     p_adv.add_argument("--workspace", default=None, help="Optional AKO workspace for auto signal extraction")
     p_adv.add_argument("--kb", default=None, help="Optional KB path (default: auto-resolved global KB)")
@@ -2145,7 +2145,7 @@ def main() -> None:
 
     p_pe1 = sub.add_parser(
         "probe-e1",
-        help="AKO v3.4: Pre-compile 3-Seed CPU HBIR E1 sensitivity probe + automatic per-branch prefix isolation",
+        help="AKO v4.5: Pre-compile 3-Seed CPU HBIR E1 sensitivity probe + automatic per-branch prefix isolation",
     )
     p_pe1.add_argument("--workspace", default=".", help="AKO workspace directory")
     p_pe1.add_argument("--base-bc", default=None, help="Baseline pre-convert QAT .bc (default: <ws>/shared/qat_source/model_qat.bc)")
@@ -2337,13 +2337,13 @@ def main() -> None:
         _bder.generate_deep_explore_html(
             db_path=summary["db_path"],
             out_html=out_html,
-            title=f"{os.path.basename(os.path.abspath(a.workspace))} · AKO v3.5 Deep-Explore",
+            title=f"{os.path.basename(os.path.abspath(a.workspace))} · AKO v4.5 Deep-Explore",
             oe_bucket_dir=a.oe_bucket_dir,
         )
 
     p_deep = sub.add_parser(
         "deep-explore",
-        help="AKO v3.5r2: Long-running autonomous multi-stage optimization engine (SQLite WAL + 4D Pareto + UCB1 + LOO)",
+        help="AKO v4.5: Long-running autonomous multi-stage optimization engine (SQLite WAL + 4D Pareto + UCB1 + LOO)",
     )
     p_deep.add_argument("--workspace", default=".")
     p_deep.add_argument("--budget-hours", type=float, default=2.0)
@@ -2370,7 +2370,7 @@ def main() -> None:
 
     p_hsl = sub.add_parser(
         "hotspot-slice-loop",
-        help="AKO v3.5r2 Phase 3A: Plan/verify hotspot subgraph slices with R-11 single-region warm-cache gate",
+        help="AKO v4.5 Phase 3A: Plan/verify hotspot subgraph slices with R-11 single-region warm-cache gate",
     )
     p_hsl.add_argument("--mac-waterfall", required=True)
     p_hsl.add_argument("--out-json", required=True)
@@ -2388,7 +2388,7 @@ def main() -> None:
 
     p_gap = sub.add_parser(
         "package-compiler-gaps",
-        help="AKO v3.5r2 Phase 3B: Generate unticked feature-flow spec.md drafts from detected compiler gaps",
+        help="AKO v4.5 Phase 3B: Generate unticked feature-flow spec.md drafts from detected compiler gaps",
     )
     p_gap.add_argument("--mac-waterfall", required=True)
     p_gap.add_argument("--out-dir", required=True)

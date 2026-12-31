@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AKO v4.0 Track-B Compiler Gap Anchor Verifier, Minimal `lit` Extractor & Wheel Regression Planner.
+"""AKO v4.5 Track-B Compiler Gap Anchor Verifier, Minimal `lit` Extractor & Wheel Regression Planner.
 
 Closes the Track-B loop between AKO empirical model findings and `~/hbdk_repo/src` C++ fixes:
   1. `verify_hbdk_cpp_anchors()` — Pre-flight check that every `file.cpp:line` anchor exists
